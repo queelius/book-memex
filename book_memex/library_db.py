@@ -9,8 +9,8 @@ from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import logging
 
-from sqlalchemy import func, or_, and_, text, update
-from sqlalchemy.orm import Session
+from sqlalchemy import column, func, literal_column, or_, and_, table, text, update
+from sqlalchemy.orm import Query, Session
 
 from .db.models import Book, Author, Subject, File, PersonalMetadata
 from .core.soft_delete import archive as _archive_row, filter_active
@@ -206,6 +206,16 @@ class Library:
         """Start a fluent query."""
         return QueryBuilder(self.session)
 
+    def _ranked_search_query(self, fts_query: Optional[str] = None) -> Query:
+        """Build a live-book query, joining FTS before any result bounds."""
+        books = self.session.query(Book).filter(Book.archived_at.is_(None))
+        if fts_query:
+            fts = table("books_fts", column("book_id"), column("rank"))
+            books = books.join(fts, Book.id == fts.c.book_id).filter(
+                literal_column("books_fts").match(fts_query)
+            ).order_by(fts.c.rank)
+        return books.order_by(Book.id)
+
     def search(self, query: str, limit: int = 50, offset: int = 0) -> List[Book]:
         """
         Advanced search across books with field-specific queries and boolean logic.
@@ -238,90 +248,25 @@ class Library:
             if not parsed.has_fts_terms() and not parsed.has_filters():
                 return []
 
-            # Build the query
-            book_ids = []
-
-            # If we have FTS terms, search FTS5 first
-            if parsed.has_fts_terms():
-                result = self.session.execute(
-                    text("""
-                    SELECT book_id, rank
-                    FROM books_fts
-                    WHERE books_fts MATCH :query
-                    ORDER BY rank
-                    LIMIT :limit OFFSET :offset
-                    """),
-                    {"query": parsed.fts_query, "limit": limit + offset + limit, "offset": 0}  # Get more for filtering
-                )
-                book_ids = [row[0] for row in result]
-
-                if not book_ids:
-                    return []
-
-            # Build filter conditions
+            # Build one query so metadata/lifecycle filters run before the
+            # result bounds. No overfetch factor can guarantee complete
+            # filtered pages, and ghost FTS rows must not consume slots.
+            books_query = self._ranked_search_query(parsed.fts_query)
             from .search_parser import SearchQueryParser
             parser = SearchQueryParser()
             where_clause, params = parser.to_sql_conditions(parsed)
-
-            # If we have both FTS and filters, combine them
-            if book_ids and where_clause:
-                # Start with FTS results and apply filters. Exclude
-                # soft-deleted books (and any books_fts ghost rows left by a
-                # hard delete, which join back to no live Book).
-                books_query = self.session.query(Book).filter(
-                    Book.id.in_(book_ids), Book.archived_at.is_(None)
-                )
-
-                # Apply additional SQL filters
+            if not parsed.has_fts_terms() and not where_clause:
+                return []
+            if where_clause:
                 books_query = books_query.filter(text(where_clause).bindparams(**params))
-
-                books = books_query.all()
-
-                # Maintain FTS ranking order and apply offset/limit
-                books_dict = {b.id: b for b in books}
-                ordered = [books_dict[bid] for bid in book_ids if bid in books_dict]
-                return ordered[offset:offset + limit]
-
-            # If only FTS (no additional filters)
-            elif book_ids:
-                books = self.session.query(Book).filter(
-                    Book.id.in_(book_ids), Book.archived_at.is_(None)
-                ).all()
-                books_dict = {b.id: b for b in books}
-                ordered = [books_dict[bid] for bid in book_ids if bid in books_dict]
-                return ordered[offset:offset + limit]
-
-            # If only filters (no FTS)
-            elif where_clause:
-                books_query = self.session.query(Book).filter(
-                    Book.archived_at.is_(None)
-                )
-                books_query = books_query.filter(text(where_clause).bindparams(**params))
-                return books_query.offset(offset).limit(limit).all()
-
-            return []
+            return books_query.offset(offset).limit(limit).all()
 
         except Exception as e:
             logger.error(f"Search error: {e}")
             logger.exception(e)
             # Fallback to original simple FTS search
             try:
-                result = self.session.execute(
-                    text("""
-                    SELECT book_id, rank
-                    FROM books_fts
-                    WHERE books_fts MATCH :query
-                    ORDER BY rank
-                    LIMIT :limit
-                    """),
-                    {"query": query, "limit": limit}
-                )
-                book_ids = [row[0] for row in result]
-                if not book_ids:
-                    return []
-                books = self.session.query(Book).filter(Book.id.in_(book_ids)).all()
-                books_dict = {b.id: b for b in books}
-                return [books_dict[bid] for bid in book_ids if bid in books_dict]
+                return self._ranked_search_query(query).offset(offset).limit(limit).all()
             except Exception as fallback_error:
                 logger.error(f"Fallback search also failed: {fallback_error}")
                 return []
