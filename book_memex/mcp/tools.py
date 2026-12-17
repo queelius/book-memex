@@ -125,7 +125,9 @@ def _coerce_scalar(model, key: str, value: Any) -> Any:
     MCP arguments arrive as JSON, so DateTime columns (archived_at,
     date_started, date_finished, ...) get ISO strings, which SQLite's
     DateTime type rejects at flush. Parse them; aware times are stored as
-    naive UTC like every other timestamp in the library.
+    naive UTC like every other timestamp in the library. A trailing ``Z``
+    (the usual JSON form) is rewritten as ``+00:00`` first, because
+    ``fromisoformat`` only accepts it from Python 3.11.
     """
     column = sa_inspect(model).columns.get(key)
     if (
@@ -133,8 +135,9 @@ def _coerce_scalar(model, key: str, value: Any) -> Any:
         and isinstance(column.type, DateTime)
         and isinstance(value, str)
     ):
+        text = value[:-1] + "+00:00" if value[-1:] in ("Z", "z") else value
         try:
-            parsed = datetime.fromisoformat(value)
+            parsed = datetime.fromisoformat(text)
         except ValueError:
             raise ValueError(f"{key}: expected an ISO 8601 date or datetime, got {value!r}")
         if parsed.tzinfo is not None:

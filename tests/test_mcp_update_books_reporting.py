@@ -56,6 +56,29 @@ def test_iso_strings_are_accepted_for_datetime_columns(lib_book):
     assert pm.date_started == datetime(2025, 12, 1, 8, 30)  # stored as naive UTC
 
 
+
+class _Py310Datetime(datetime):
+    """``datetime`` whose ``fromisoformat`` rejects a trailing ``Z``, as
+    Python 3.10 does (3.11 relaxed it). pyproject allows >=3.10."""
+
+    @classmethod
+    def fromisoformat(cls, value):
+        if value[-1:] in ("Z", "z"):
+            raise ValueError(f"Invalid isoformat string: {value!r}")
+        return super().fromisoformat(value)
+
+
+@pytest.mark.parametrize("stamp", ["2025-12-01T08:30:00Z", "2025-12-01T08:30:00z"])
+def test_zulu_suffix_is_accepted_on_python_310(lib_book, monkeypatch, stamp):
+    import book_memex.mcp.tools as tools
+
+    monkeypatch.setattr(tools, "datetime", _Py310Datetime)
+    lib, bid = lib_book
+    r = update_books_impl(lib.session, {str(bid): {"date_started": stamp}})
+    assert r == {"updated": [bid], "errors": {}}
+    lib.session.expire_all()
+    assert lib.session.get(Book, bid).personal.date_started == datetime(2025, 12, 1, 8, 30)
+
 def test_unparseable_datetime_is_an_error(lib_book):
     lib, bid = lib_book
     r = update_books_impl(lib.session, {str(bid): {"date_finished": "last tuesday"}})
