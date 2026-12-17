@@ -22,7 +22,7 @@ make setup              # Create venv and install all deps
 make install-dev        # Dev deps only
 
 # Testing
-pytest                                              # All tests (~1290)
+pytest                                              # All tests (~1300)
 pytest tests/test_server_marginalia.py -v           # Single file
 make test-file FILE=tests/test_server_marginalia.py # Same, via Makefile
 pytest -k "marginalia or reading" -v                # Keyword filter
@@ -120,7 +120,7 @@ Key test files:
 - `tests/test_phase1_e2e.py` (REST ↔ MCP round-trip)
 - `tests/test_exports.py::TestArkivExport`
 
-Total: about 1,290 tests (2026-12-17). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
+Total: about 1,300 tests (2026-12-17). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
 
 ## Entry points
 
