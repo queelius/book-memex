@@ -28,6 +28,7 @@ from .services.reading_session_service import ReadingSessionService
 from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
 from .exports.html_safety import json_for_script
+from .web_security import GuardConfig, LocalRequestGuard, LOOPBACK_NAMES, is_loopback_host
 from . import opds
 
 
@@ -314,8 +315,21 @@ def set_library(library: Library):
     _library_path = library.library_path
 
 
-def create_app(library_path: Path) -> FastAPI:
-    """Create FastAPI application with initialized library."""
+def create_app(
+    library_path: Path,
+    *,
+    allow_remote: bool = False,
+    bind_host: Optional[str] = None,
+) -> FastAPI:
+    """Create FastAPI application with initialized library.
+
+    ``allow_remote`` lifts the Host-header check (the server was deliberately
+    exposed to the network). Otherwise only loopback host names, plus the
+    loopback ``bind_host`` itself, are accepted. The Origin check on
+    state-changing requests applies in both modes.
+    """
+    configure_guard(allow_remote=allow_remote, bind_host=bind_host)
+
     # Initialize library
     init_library(library_path)
 
@@ -326,6 +340,27 @@ def create_app(library_path: Path) -> FastAPI:
     return app
 
 
+# Environment variables the `serve --reload` factory reads (uvicorn's reloader
+# re-imports the app in a child process, so it needs an import string).
+ENV_SERVE_LIBRARY = "BOOK_MEMEX_SERVE_LIBRARY"
+ENV_SERVE_ALLOW_REMOTE = "BOOK_MEMEX_SERVE_ALLOW_REMOTE"
+ENV_SERVE_HOST = "BOOK_MEMEX_SERVE_HOST"
+
+
+def create_app_from_env() -> FastAPI:
+    """App factory for ``uvicorn --factory`` (used by ``serve --reload``)."""
+    import os
+
+    library = os.environ.get(ENV_SERVE_LIBRARY)
+    if not library:
+        raise RuntimeError(f"{ENV_SERVE_LIBRARY} is not set")
+    return create_app(
+        Path(library),
+        allow_remote=os.environ.get(ENV_SERVE_ALLOW_REMOTE) == "1",
+        bind_host=os.environ.get(ENV_SERVE_HOST) or None,
+    )
+
+
 # Create FastAPI app
 app = FastAPI(
     title="book-memex Library Manager",
@@ -333,24 +368,38 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Enable CORS with a localhost origin allowlist. NOTE: CORS only constrains
-# *browser* requests; it is NOT an access-control boundary for direct HTTP
-# clients (curl, scripts, other hosts). The actual boundary is the network
-# bind address, which defaults to loopback (see ServerConfig.host) and
-# requires `book-memex serve --allow-remote` to expose. The origin allowlist
-# below avoids the wildcard-origins-with-credentials footgun for browsers.
+# Origins allowed to call the API from a browser. NOTE: CORS only constrains
+# which responses a browser script may *read*; a cross-origin "simple" request
+# (form POST, multipart upload) still runs. The actual protection is the
+# LocalRequestGuard below (Host allowlist against DNS rebinding, Origin check
+# on state-changing requests against CSRF) plus the loopback bind default
+# (`book-memex serve --allow-remote` is required to expose the API).
+_BROWSER_ORIGINS = [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
+    allow_origins=_BROWSER_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+guard_config = GuardConfig(trusted_origins=set(_BROWSER_ORIGINS))
+# Added last, so it runs first (outermost).
+app.add_middleware(LocalRequestGuard, config=guard_config)
+
+
+def configure_guard(*, allow_remote: bool = False, bind_host: Optional[str] = None) -> None:
+    """Reset the request guard for a launch (see :mod:`book_memex.web_security`)."""
+    guard_config.allowed_hosts = set(LOOPBACK_NAMES)
+    guard_config.any_host = bool(allow_remote)
+    if bind_host and is_loopback_host(bind_host):
+        guard_config.allowed_hosts.add(bind_host.strip().lower().strip("[]"))
+
 
 # Include OPDS router
 app.include_router(opds.router)

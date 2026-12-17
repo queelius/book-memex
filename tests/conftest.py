@@ -4,6 +4,26 @@ import pytest
 from pathlib import Path
 
 
+@pytest.fixture(autouse=True)
+def _admit_testclient_host():
+    """Admit Starlette TestClient's default ``Host: testserver``.
+
+    The web server's request guard (book_memex.web_security) only accepts
+    loopback host names, to stop DNS rebinding. Tests that exercise the guard
+    itself send explicit Host headers.
+    """
+    try:
+        from book_memex import server
+    except ImportError:  # server extra (fastapi) not installed
+        yield
+        return
+    server.guard_config.extra_hosts.add("testserver")
+    try:
+        yield
+    finally:
+        server.guard_config.extra_hosts.discard("testserver")
+
+
 @pytest.fixture
 def sample_epub(tmp_path):
     """A 3-chapter EPUB constructed in-memory for extractor tests."""

@@ -4728,8 +4728,11 @@ def serve(
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
-    # Resolve host and port
-    server_host = host if host is not None else config.server.host
+    # Resolve host and port. An empty host means loopback: uvicorn would bind
+    # "" to every interface (book-B-B11).
+    from .web_security import is_loopback_host, normalize_bind_host
+
+    server_host = normalize_bind_host(host if host is not None else config.server.host)
     server_port = port if port is not None else config.server.port
     auto_open = config.server.auto_open_browser and not no_open
 
@@ -4738,8 +4741,8 @@ def serve(
     # uploads). Binding a non-loopback host puts all of that on the network,
     # so require a conscious opt-in rather than letting a config edit do it
     # silently. CORS does not protect here (it only constrains browsers).
-    _loopback = {"127.0.0.1", "localhost", "::1", ""}
-    if server_host not in _loopback and not allow_remote:
+    loopback = is_loopback_host(server_host)
+    if not loopback and not allow_remote:
         console.print(
             f"[red]Refusing to bind {server_host!r}: the REST API is unauthenticated "
             f"and includes destructive routes (delete, file unlink, upload).[/red]"
@@ -4749,7 +4752,7 @@ def serve(
             "trusted network.[/yellow]"
         )
         raise typer.Exit(code=1)
-    if server_host not in _loopback:
+    if not loopback:
         console.print(
             "[yellow]⚠ Bound to a non-loopback host: the unauthenticated REST API "
             "(including DELETE with file unlink) is reachable by any host that can "
@@ -4760,11 +4763,11 @@ def serve(
         import uvicorn
     except ImportError:
         console.print("[red]Error: uvicorn is not installed[/red]")
-        console.print("[yellow]Install with: pip install uvicorn[/yellow]")
+        console.print("[yellow]Install with: pip install 'book-memex[server]'[/yellow]")
         raise typer.Exit(code=1)
 
     try:
-        from .server import create_app
+        from . import server as server_module
 
         console.print(f"[blue]Starting book-memex server...[/blue]")
         console.print(f"[blue]Library: {library_path}[/blue]")
@@ -4774,22 +4777,36 @@ def serve(
         # Auto-open browser
         if auto_open:
             # Use localhost for browser even if binding to 0.0.0.0
-            browser_host = "localhost" if server_host == "0.0.0.0" else server_host
+            browser_host = "localhost" if server_host in ("0.0.0.0", "::") else server_host
             url = f"http://{browser_host}:{server_port}"
             console.print(f"[dim]Opening browser to {url}...[/dim]")
             webbrowser.open(url)
 
-        # Create app with library
-        app_instance = create_app(library_path)
-
-        # Run server
-        uvicorn.run(
-            app_instance,
-            host=server_host,
-            port=server_port,
-            reload=reload,
-            log_level="info"
-        )
+        if reload:
+            # uvicorn's reloader re-imports the app in a child process, so it
+            # needs an import string plus the launch settings in the
+            # environment (book-B-B10).
+            os.environ[server_module.ENV_SERVE_LIBRARY] = str(library_path.resolve())
+            os.environ[server_module.ENV_SERVE_ALLOW_REMOTE] = "1" if allow_remote else "0"
+            os.environ[server_module.ENV_SERVE_HOST] = server_host
+            uvicorn.run(
+                "book_memex.server:create_app_from_env",
+                factory=True,
+                host=server_host,
+                port=server_port,
+                reload=True,
+                log_level="info",
+            )
+        else:
+            app_instance = server_module.create_app(
+                library_path, allow_remote=allow_remote, bind_host=server_host
+            )
+            uvicorn.run(
+                app_instance,
+                host=server_host,
+                port=server_port,
+                log_level="info"
+            )
 
     except KeyboardInterrupt:
         console.print("\n[yellow]Server stopped[/yellow]")
