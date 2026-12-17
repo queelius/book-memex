@@ -27,6 +27,7 @@ from .services.marginalia_service import MarginaliaService
 from .services.reading_session_service import ReadingSessionService
 from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
+from .exports.html_safety import json_for_script
 from . import opds
 
 
@@ -370,21 +371,10 @@ _READER_MIME = {
 def _safe_json_for_script(obj) -> str:
     """JSON-encode for inline embedding inside an HTML <script> block.
 
-    json.dumps does not escape `<`, `>`, or `&`, so a user-controlled
-    string containing `</script>` would break out of the script element
-    into the HTML context. Book titles reach this endpoint via OPDS
-    feeds, URL imports, and imported EPUB/PDF metadata, so this is a
-    reachable XSS surface. U+2028 and U+2029 also terminate JS strings
-    and must be escaped to JSON escape sequences.
+    Thin alias of the shared :func:`book_memex.exports.html_safety.json_for_script`
+    so the reader and every HTML exporter escape the same way.
     """
-    return (
-        _json.dumps(obj)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    return json_for_script(obj)
 
 
 @app.get("/read/{book_id}")
@@ -446,10 +436,35 @@ async def reader_file(book_id: int):
     return FileResponse(str(file_path), media_type=mime)
 
 
+# Content-Security-Policy for the management SPA. The SPA is still one inline
+# document with inline event handlers, so scripts need 'unsafe-inline' until it
+# moves to static files (Wave 2b). The policy still blocks loading scripts,
+# frames or objects from elsewhere, sending data to other origins
+# (connect-src/img-src/form-action), <base> hijacking, and being framed.
+SPA_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def root():
     """Serve the main web interface."""
-    return get_web_interface()
+    return HTMLResponse(
+        get_web_interface(),
+        headers={
+            "Content-Security-Policy": SPA_CSP,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 @app.get("/api/books", response_model=PaginatedBooksResponse)
@@ -3638,8 +3653,8 @@ def get_web_interface() -> str:
                     '<div class="book-title">' + escapeHtml(book.title) + '</div>' +
                     '<div class="book-author">' + escapeHtml(author) + '</div>' +
                     '<div class="book-meta">' +
-                        book.files.map(f => '<span class="badge badge-format">' + f.format.toUpperCase() + '</span>').join('') +
-                        (book.language ? '<span class="badge badge-language">' + book.language.toUpperCase() + '</span>' : '') +
+                        book.files.map(f => '<span class="badge badge-format">' + escapeHtml(f.format.toUpperCase()) + '</span>').join('') +
+                        (book.language ? '<span class="badge badge-language">' + escapeHtml(book.language.toUpperCase()) + '</span>' : '') +
                     '</div>' +
                     (rating ? '<div class="book-rating">' + rating + '</div>' : '') +
                 '</div>' +
@@ -3656,10 +3671,10 @@ def get_web_interface() -> str:
                     '<div class="book-list-title">' + (book.favorite ? '&#11088; ' : '') + escapeHtml(book.title) + '</div>' +
                     '<div class="book-list-author">' + escapeHtml(author) + '</div>' +
                     '<div class="book-list-meta">' +
-                        (book.publication_date ? '<span>&#128197; ' + book.publication_date + '</span>' : '') +
-                        (book.language ? '<span>&#127760; ' + book.language.toUpperCase() + '</span>' : '') +
-                        book.files.map(f => '<span>&#128196; ' + f.format.toUpperCase() + '</span>').join('') +
-                        (book.rating ? '<span>&#11088; ' + book.rating + '</span>' : '') +
+                        (book.publication_date ? '<span>&#128197; ' + escapeHtml(book.publication_date) + '</span>' : '') +
+                        (book.language ? '<span>&#127760; ' + escapeHtml(book.language.toUpperCase()) + '</span>' : '') +
+                        book.files.map(f => '<span>&#128196; ' + escapeHtml(f.format.toUpperCase()) + '</span>').join('') +
+                        (book.rating ? '<span>&#11088; ' + escapeHtml(book.rating) + '</span>' : '') +
                     '</div>' +
                 '</div>' +
             '</div>';
@@ -3679,8 +3694,8 @@ def get_web_interface() -> str:
                     '<td><span class="table-title" onclick="showBookDetails(' + book.id + ')">' +
                         (book.favorite ? '&#11088; ' : '') + escapeHtml(book.title) + '</span></td>' +
                     '<td>' + escapeHtml(book.authors.join(', ') || '-') + '</td>' +
-                    '<td>' + (book.publication_date ? book.publication_date.substring(0,4) : '-') + '</td>' +
-                    '<td>' + book.files.map(f => f.format.toUpperCase()).join(', ') + '</td>' +
+                    '<td>' + escapeHtml(book.publication_date ? book.publication_date.substring(0,4) : '-') + '</td>' +
+                    '<td>' + escapeHtml(book.files.map(f => f.format.toUpperCase()).join(', ')) + '</td>' +
                     '<td>' + (book.rating ? '&#9733;'.repeat(Math.round(book.rating)) : '-') + '</td>' +
                 '</tr>').join('') +
                 '</tbody></table>';
@@ -3749,11 +3764,11 @@ def get_web_interface() -> str:
             container.innerHTML = userViews.map(view => `
                 <div class="nav-item ${currentFilter === 'view' && currentViewName === view.name ? 'active' : ''}"
                      data-view="${escapeHtml(view.name)}"
-                     onclick="setViewFilter('${escapeHtml(view.name)}')"
+                     onclick="setViewFilter(this.dataset.view)"
                      title="${escapeHtml(view.description || '')}">
                     <span class="nav-item-icon">&#128209;</span>
                     ${escapeHtml(view.name)}
-                    ${view.count !== null ? `<span class="nav-item-count">${view.count}</span>` : ''}
+                    ${view.count !== null ? `<span class="nav-item-count">${escapeHtml(view.count)}</span>` : ''}
                 </div>
             `).join('');
         }
@@ -3893,13 +3908,13 @@ def get_web_interface() -> str:
                     }
                     html += '<div class="detail-section"><div class="detail-label">Download</div><div class="detail-tags">' +
                         book.files.map(f =>
-                            '<a href="/api/books/' + book.id + '/files/' + f.format.toLowerCase() + '" target="_blank" class="file-btn">' +
-                            '&#128196; ' + f.format.toUpperCase() + ' <span style="opacity:0.7">(' + formatBytes(f.size_bytes) + ')</span></a>'
+                            '<a href="/api/books/' + book.id + '/files/' + encodeURIComponent(f.format.toLowerCase()) + '" target="_blank" class="file-btn">' +
+                            '&#128196; ' + escapeHtml(f.format.toUpperCase()) + ' <span style="opacity:0.7">(' + formatBytes(f.size_bytes) + ')</span></a>'
                         ).join('') + '</div></div>';
                 }
 
                 if (book.authors && book.authors.length > 0) {
-                    html += '<div class="detail-section"><div class="detail-label">Authors</div><div class="detail-value">' + book.authors.join(', ') + '</div></div>';
+                    html += '<div class="detail-section"><div class="detail-label">Authors</div><div class="detail-value">' + escapeHtml(book.authors.join(', ')) + '</div></div>';
                 }
 
                 if (book.subtitle) {
@@ -3907,15 +3922,15 @@ def get_web_interface() -> str:
                 }
 
                 if (book.description) {
-                    html += '<div class="detail-section"><div class="detail-label">Description</div><div class="detail-value">' + book.description + '</div></div>';
+                    html += '<div class="detail-section"><div class="detail-label">Description</div><div class="detail-value">' + sanitizeDescription(book.description) + '</div></div>';
                 }
 
                 const meta = [];
-                if (book.publisher) meta.push('Publisher: ' + book.publisher);
-                if (book.publication_date) meta.push('Published: ' + book.publication_date);
-                if (book.language) meta.push('Language: ' + book.language.toUpperCase());
-                if (book.rating) meta.push('Rating: ' + '&#9733;'.repeat(Math.round(book.rating)) + ' (' + book.rating + '/5)');
-                if (book.reading_status) meta.push('Status: ' + book.reading_status);
+                if (book.publisher) meta.push('Publisher: ' + escapeHtml(book.publisher));
+                if (book.publication_date) meta.push('Published: ' + escapeHtml(book.publication_date));
+                if (book.language) meta.push('Language: ' + escapeHtml(book.language.toUpperCase()));
+                if (book.rating) meta.push('Rating: ' + '&#9733;'.repeat(Math.round(book.rating)) + ' (' + escapeHtml(book.rating) + '/5)');
+                if (book.reading_status) meta.push('Status: ' + escapeHtml(book.reading_status));
 
                 if (meta.length > 0) {
                     html += '<div class="detail-section"><div class="detail-label">Details</div><div class="detail-value">' + meta.join(' &bull; ') + '</div></div>';
@@ -4277,10 +4292,43 @@ def get_web_interface() -> str:
         }
 
         function escapeHtml(text) {
-            if (!text) return '';
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            // Safe for text nodes and quoted attribute values. Book metadata
+            // comes from EPUB/PDF files and remote feeds, so every value that
+            // reaches innerHTML goes through here (book-B-B3).
+            if (text === null || text === undefined) return '';
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        // Book descriptions often carry simple HTML (paragraphs, emphasis).
+        // Keep a small allowlist of formatting tags with no attributes and
+        // turn everything else into text. DOMParser builds an inert document:
+        // nothing in it runs or loads while it is being parsed.
+        const DESCRIPTION_TAGS = new Set(['P', 'BR', 'B', 'I', 'EM', 'STRONG', 'UL', 'OL', 'LI', 'BLOCKQUOTE']);
+        const DESCRIPTION_DROP = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'IFRAME', 'OBJECT', 'EMBED', 'NOSCRIPT', 'SVG', 'MATH']);
+        function sanitizeDescription(raw) {
+            const doc = new DOMParser().parseFromString(String(raw), 'text/html');
+            const out = document.createElement('div');
+            (function copy(src, dest) {
+                for (const node of Array.from(src.childNodes)) {
+                    if (node.nodeType === Node.TEXT_NODE) {
+                        dest.appendChild(document.createTextNode(node.textContent));
+                    } else if (node.nodeType === Node.ELEMENT_NODE) {
+                        if (DESCRIPTION_TAGS.has(node.tagName)) {
+                            const el = document.createElement(node.tagName.toLowerCase());
+                            copy(node, el);
+                            dest.appendChild(el);
+                        } else if (!DESCRIPTION_DROP.has(node.tagName)) {
+                            copy(node, dest);
+                        }
+                    }
+                }
+            })(doc.body, out);
+            return out.innerHTML;
         }
 
         function formatBytes(bytes) {
