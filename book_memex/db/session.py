@@ -10,7 +10,7 @@ from contextlib import contextmanager
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import sessionmaker, scoped_session, Session
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, URL
 
 from .models import Base
 
@@ -27,6 +27,17 @@ from .models import Base
 # see identical behaviour: one thread always resolves to one session.
 _SessionFactory: Optional[scoped_session] = None
 _engine: Optional[Engine] = None
+
+
+def sqlite_url(db_path: Path) -> URL:
+    """SQLAlchemy URL for a SQLite file, safe for any path.
+
+    An f-string ``sqlite:///{path}`` is parsed as a URL, so a library path
+    containing ``?`` or ``#`` loses everything after that character (the
+    database lands in the wrong directory under the wrong name).
+    ``URL.create`` keeps the path verbatim.
+    """
+    return URL.create('sqlite', database=str(db_path))
 
 
 def init_db(library_path: Path, echo: bool = False) -> Engine:
@@ -46,9 +57,7 @@ def init_db(library_path: Path, echo: bool = False) -> Engine:
     library_path.mkdir(parents=True, exist_ok=True)
 
     db_path = library_path / 'library.db'
-    db_url = f'sqlite:///{db_path}'
-
-    _engine = create_engine(db_url, echo=echo)
+    _engine = create_engine(sqlite_url(db_path), echo=echo)
 
     # Enable foreign keys for SQLite
     @event.listens_for(_engine, "connect")

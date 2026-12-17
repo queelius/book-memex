@@ -30,8 +30,8 @@ def get_engine(library_path: Path) -> Engine:
     if not db_path.exists():
         raise FileNotFoundError(f"Database not found at {db_path}")
 
-    db_url = f'sqlite:///{db_path}'
-    return create_engine(db_url, echo=False)
+    from .session import sqlite_url
+    return create_engine(sqlite_url(db_path), echo=False)
 
 
 def table_exists(engine: Engine, table_name: str) -> bool:

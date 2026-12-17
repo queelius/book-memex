@@ -15,6 +15,16 @@ _SELECT_PREFIX = re.compile(r"^\s*SELECT\b", re.IGNORECASE)
 DEFAULT_MAX_ROWS = 1000
 
 
+def readonly_uri(db_path: Path) -> str:
+    """SQLite ``mode=ro`` URI for *db_path*, percent-encoding the path.
+
+    Formatting the raw path into ``file:{path}?mode=ro`` breaks on ``#``
+    (starts the URI fragment, dropping ``?mode=ro`` and opening read-write),
+    ``?`` and ``%``. ``Path.as_uri()`` encodes all three.
+    """
+    return Path(db_path).absolute().as_uri() + "?mode=ro"
+
+
 def _sqlite_authorizer(action, arg1, arg2, db_name, trigger_name):
     """SQLite authorizer callback — only allows SELECT/READ/FUNCTION."""
     if action in _AUTHORIZER_ALLOWED:
@@ -41,7 +51,7 @@ class ReadOnlySQLExecutor:
 
         try:
             # Layer 2: Read-only connection
-            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            conn = sqlite3.connect(readonly_uri(self.db_path), uri=True)
             try:
                 # Layer 3: Authorizer callback
                 conn.set_authorizer(_sqlite_authorizer)
