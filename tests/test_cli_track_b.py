@@ -358,6 +358,32 @@ def test_config_honours_xdg_and_legacy(tmp_path, monkeypatch):
     assert config.get_config_path().is_relative_to(home)
 
 
+def test_config_finds_old_dot_config_ebk_when_xdg_points_elsewhere(tmp_path, monkeypatch):
+    """Review R6: the pre-rename code always read ~/.config/ebk, ignoring
+    XDG_CONFIG_HOME, so a user with XDG_CONFIG_HOME set elsewhere must not
+    silently lose that config."""
+    from book_memex import config
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    old = home / ".config" / "ebk" / "config.json"
+    old.parent.mkdir(parents=True)
+    old.write_text('{"library": {"default_path": "/synthetic/books"}}')
+    assert config.get_config_path() == old
+    assert config.load_config().library.default_path == "/synthetic/books"
+
+    # An XDG-located ebk config still wins over it, and the new file over both.
+    xdg_legacy = tmp_path / "xdg" / "ebk" / "config.json"
+    xdg_legacy.parent.mkdir(parents=True)
+    xdg_legacy.write_text("{}")
+    assert config.get_config_path() == xdg_legacy
+    current = tmp_path / "xdg" / "book-memex" / "config.json"
+    current.parent.mkdir(parents=True)
+    current.write_text("{}")
+    assert config.get_config_path() == current
+
+
 def test_config_warnings_go_to_stderr(tmp_path, monkeypatch, capsys):
     from book_memex import config
 

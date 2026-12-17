@@ -4,7 +4,8 @@ Configuration management for EBK.
 Handles loading and saving user configuration from:
 - ``$XDG_CONFIG_HOME/book-memex/config.json`` (default ``~/.config/book-memex/``)
 - Legacy, used only when the file above does not exist:
-  ``$XDG_CONFIG_HOME/ebk/config.json`` or ``~/.ebk/config.json``
+  ``$XDG_CONFIG_HOME/ebk/config.json``, ``~/.config/ebk/config.json`` or
+  ``~/.ebk/config.json``
 """
 
 import json
@@ -87,9 +88,10 @@ def get_config_path() -> Path:
     1. ``$XDG_CONFIG_HOME/book-memex/config.json`` (default
        ``~/.config/book-memex/config.json``).
     2. If that file does not exist but a pre-rename config does
-       (``$XDG_CONFIG_HOME/ebk/config.json`` or ``~/.ebk/config.json``), the
-       legacy file is used for reading and saving, so an existing setup keeps
-       working and is never split across two files. Nothing is moved.
+       (``$XDG_CONFIG_HOME/ebk/config.json``, ``~/.config/ebk/config.json``
+       or ``~/.ebk/config.json``, in that order), the legacy file is used for
+       reading and saving, so an existing setup keeps working and is never
+       split across two files. Nothing is moved.
 
     Returns:
         Path to config file
@@ -98,7 +100,15 @@ def get_config_path() -> Path:
     current = config_home / "book-memex" / "config.json"
     if current.exists():
         return current
-    for legacy in (config_home / "ebk" / "config.json", Path.home() / ".ebk" / "config.json"):
+    # The pre-rename code always used ~/.config/ebk, whatever XDG_CONFIG_HOME
+    # said, so that path stays a candidate when XDG_CONFIG_HOME points
+    # elsewhere (book-B review R6).
+    legacy_candidates = (
+        config_home / "ebk" / "config.json",
+        Path.home() / ".config" / "ebk" / "config.json",
+        Path.home() / ".ebk" / "config.json",
+    )
+    for legacy in legacy_candidates:
         if legacy.exists():
             return legacy
     return current
