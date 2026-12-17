@@ -22,7 +22,7 @@ make setup              # Create venv and install all deps
 make install-dev        # Dev deps only
 
 # Testing
-pytest                                              # All tests (~1211)
+pytest                                              # All tests (~1221)
 pytest tests/test_server_marginalia.py -v           # Single file
 make test-file FILE=tests/test_server_marginalia.py # Same, via Makefile
 pytest -k "marginalia or reading" -v                # Keyword filter
@@ -48,7 +48,7 @@ Top-level `book_memex/` mixes a few single-file modules with a handful of packag
 - **`core/`**: pure-Python building blocks with no DB dependency. `uri.py` (URI builder/parser), `soft_delete.py` (`filter_active` / `archive` / `restore` / `hard_delete`), `fts.py` (FTS5 query sanitizer: `safe_fts_query`).
 - **`db/`**: `models.py` (all SQLAlchemy ORM), `session.py` (init, FTS5 trigger setup, `run_all_migrations` hook; `sqlite_url()` builds engine URLs with `URL.create`, never an f-string, so `?`/`#`/`%` in a library path are safe), `migrations.py` (`CURRENT_SCHEMA_VERSION = 12` plus the `MIGRATIONS` list).
 - **`services/`**: one module per domain operation. `marginalia_service`, `reading_session_service`, `personal_metadata_service`, `tag_service`, `queue_service`, `view_service`, `import_service` (`ImportOutcome` / `last_outcome` say whether an import created a book, added a format, or hit a duplicate or a soft-deleted book's file), `export_service`, `text_extraction` (full-file), `content_extraction/{epub,pdf,txt}.py` (per-segment adapters), `content_indexer` (persists segments inside a SAVEPOINT, maintains `book_content_fts`), `content_search` (the one content-search SQL + hit shaper, soft-delete aware), `book_merge` (reviews and view overrides a merge must move), `annotation_extraction` (imports EPUB/PDF annotations).
-- **`mcp/`**: `server.py` registers FastMCP tools (`execute_sql`, `get_schema`, `update_books`, plus ~20 domain tools), each wrapped so a failing call rolls back and every call releases the scoped session (one failed write used to poison the long-lived server); `tools.py` holds the `*_impl` functions that REST and MCP both call; `sql_executor.py` is the read-only SQL runner.
+- **`mcp/`**: `server.py` registers FastMCP tools (`execute_sql`, `get_schema`, `update_books`, plus ~20 domain tools), each wrapped so a failing call rolls back and every call releases the scoped session (one failed write used to poison the long-lived server); `tools.py` holds the `*_impl` functions that REST and MCP both call; `sql_executor.py` is the read-only SQL runner (`readonly_uri()` builds the `mode=ro` URI from a path; the views DSL `{sql: ...}` selector uses it too).
 - **`server/static/` + `server/templates/`**: reader assets only (`reader.{js,css,html}`, `reader_error.html`). Everything else the web server needs lives inline in `server.py`.
 - **`exports/`**: one exporter per target. `arkiv.py` (JSONL + `schema.yaml`), `hugo.py`, `jinja_export.py`, `html_library.py` + `html_utils.py` + `templates/`, `opds_export.py`, `echo_export.py`, `multi_facet_export.py`, `symlink_dag.py`, `zip.py`; `base_exporter.py` is the shared ABC.
 - **`views/`**: SICP-style composable DSL (`{select, transform, order}` over `selector` / `predicate` / `transform` / `ordering` primitives) evaluated by `dsl.py` against the library. See the `views/dsl.py` docstring for the grammar; `view_service.py` persists saved views.
@@ -118,7 +118,7 @@ Key test files:
 - `tests/test_phase1_e2e.py` (REST ↔ MCP round-trip)
 - `tests/test_exports.py::TestArkivExport`
 
-Total: 1211 tests (1208 pass, 3 skip as of 2026-12-17). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
+Total: 1221 tests (1218 pass, 3 skip as of 2026-12-17). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
 
 ## Entry points
 
