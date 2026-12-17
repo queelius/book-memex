@@ -22,7 +22,7 @@ make setup              # Create venv and install all deps
 make install-dev        # Dev deps only
 
 # Testing
-pytest                                              # All tests (~1089)
+pytest                                              # All tests (~1200)
 pytest tests/test_server_marginalia.py -v           # Single file
 make test-file FILE=tests/test_server_marginalia.py # Same, via Makefile
 pytest -k "marginalia or reading" -v                # Keyword filter
@@ -46,9 +46,9 @@ Top-level `book_memex/` mixes a few single-file modules with a handful of packag
 - **Entrypoints.** `cli.py` (Typer, `book-memex <group> <cmd>`), `library_db.py` (the `Library` class + fluent query API), `server.py` (FastAPI app: all REST endpoints, the `/read/{book_id}` reader shell, OPDS routes).
 - **Single-purpose helpers.** `ident.py` (content hashing for durable IDs), `opds.py` (OPDS 1.2 catalog, ~750 LOC), `search_parser.py`, `extract_metadata.py`, `calibre_import.py`, `config.py` (reads `~/.config/ebk/config.json`; path unchanged for backcompat), `_ebk_alias.py` (legacy `ebk` CLI shim; remove post-v1).
 - **`core/`**: pure-Python building blocks with no DB dependency. `uri.py` (URI builder/parser), `soft_delete.py` (`filter_active` / `archive` / `restore` / `hard_delete`), `fts.py` (FTS5 query sanitizer: `safe_fts_query`).
-- **`db/`**: `models.py` (all SQLAlchemy ORM), `session.py` (init, FTS5 trigger setup, `run_all_migrations` hook), `migrations.py` (`CURRENT_SCHEMA_VERSION = 12` plus the `MIGRATIONS` list).
-- **`services/`**: one module per domain operation. `marginalia_service`, `reading_session_service`, `personal_metadata_service`, `tag_service`, `queue_service`, `view_service`, `import_service`, `export_service`, `text_extraction` (full-file), `content_extraction/{epub,pdf,txt}.py` (per-segment adapters), `content_indexer` (persists segments, maintains `book_content_fts`), `annotation_extraction` (imports EPUB/PDF annotations).
-- **`mcp/`**: `server.py` registers FastMCP tools (`execute_sql`, `get_schema`, `update_books`, plus ~20 domain tools); `tools.py` holds the `*_impl` functions that REST and MCP both call; `sql_executor.py` is the read-only SQL runner.
+- **`db/`**: `models.py` (all SQLAlchemy ORM), `session.py` (init, FTS5 trigger setup, `run_all_migrations` hook; `sqlite_url()` builds engine URLs with `URL.create`, never an f-string, so `?`/`#`/`%` in a library path are safe), `migrations.py` (`CURRENT_SCHEMA_VERSION = 12` plus the `MIGRATIONS` list).
+- **`services/`**: one module per domain operation. `marginalia_service`, `reading_session_service`, `personal_metadata_service`, `tag_service`, `queue_service`, `view_service`, `import_service` (`ImportOutcome` / `last_outcome` say whether an import created a book, added a format, or hit a duplicate or a soft-deleted book's file), `export_service`, `text_extraction` (full-file), `content_extraction/{epub,pdf,txt}.py` (per-segment adapters), `content_indexer` (persists segments inside a SAVEPOINT, maintains `book_content_fts`), `content_search` (the one content-search SQL + hit shaper, soft-delete aware), `book_merge` (reviews and view overrides a merge must move), `annotation_extraction` (imports EPUB/PDF annotations).
+- **`mcp/`**: `server.py` registers FastMCP tools (`execute_sql`, `get_schema`, `update_books`, plus ~20 domain tools), each wrapped so a failing call rolls back and every call releases the scoped session (one failed write used to poison the long-lived server); `tools.py` holds the `*_impl` functions that REST and MCP both call; `sql_executor.py` is the read-only SQL runner.
 - **`server/static/` + `server/templates/`**: reader assets only (`reader.{js,css,html}`, `reader_error.html`). Everything else the web server needs lives inline in `server.py`.
 - **`exports/`**: one exporter per target. `arkiv.py` (JSONL + `schema.yaml`), `hugo.py`, `jinja_export.py`, `html_library.py` + `html_utils.py` + `templates/`, `opds_export.py`, `echo_export.py`, `multi_facet_export.py`, `symlink_dag.py`, `zip.py`; `base_exporter.py` is the shared ABC.
 - **`views/`**: SICP-style composable DSL (`{select, transform, order}` over `selector` / `predicate` / `transform` / `ordering` primitives) evaluated by `dsl.py` against the library. See the `views/dsl.py` docstring for the grammar; `view_service.py` persists saved views.
@@ -63,7 +63,7 @@ parsed = parse_uri("book-memex://marginalia/abc123")  # → ParsedUri(kind="marg
 ```
 MCP tools accept either a bare uuid or a full URI (see `_extract_uuid` in `mcp/tools.py`). REST endpoints currently take integer book ids (cross-archive URI addressing is MCP-only for now).
 
-**Soft delete.** Add `archived_at TIMESTAMP NULL` to any new record table. Use `book_memex.core.soft_delete.filter_active(query, Model, include_archived=...)` in list queries. Service-layer `archive()` is idempotent (preserves original timestamp on re-archive). REST `DELETE ?hard=true` and MCP tools with `hard=True` opt into cascade delete.
+**Soft delete.** Add `archived_at TIMESTAMP NULL` to any new record table. Use `book_memex.core.soft_delete.filter_active(query, Model, include_archived=...)` in list queries. Service-layer `archive()` is idempotent (preserves original timestamp on re-archive). REST `DELETE ?hard=true` and MCP tools with `hard=True` opt into cascade delete. A soft-deleted book is hidden from `Library.search`, `get_all_books`, `stats`, the reading queue, virtual libraries, and the MCP content-search and segment tools (`include_archived=True` opts back in; `services.content_search.ACTIVE_CONTENT_SQL` is the segment/file/book predicate). It keeps its queue position, personal tags, reviews and marginalia, so a restore is lossless. `get_record` still resolves it.
 
 **Marginalia scope.** `Marginalia.scope` is a Python property (not SQL-queryable) derived from book linkage + location:
 - 0 books → `collection_note`
@@ -77,7 +77,7 @@ To filter by scope in list queries, the service fetches the DB-filtered rows the
 
 **FTS5.** Two independent FTS5 indexes, both porter + unicode61, maintained differently:
 - `books_fts` mirrors book metadata (columns: `book_id`, `title`, `description`, `extracted_text` truncated to 50k chars; no authors column). It is **not** trigger-maintained: it is populated only at text-extraction time (`text_extraction.py`), so metadata edits and deletes do not update it and ghost rows can linger after a delete (see "Deferred post-v1": books_fts reindex). Drives `Library.search()` and `/api/books?q=`.
-- `book_content_fts` is an external-content FTS5 virtual table (`content='book_content'`, `content_rowid='id'`). Indexed columns: `text` (mirrors `book_content.content`) and `title`; `book_id` and `content_id` are UNINDEXED join-back columns. Segment anchoring on `book_content` uses three source columns: `segment_type` (`chapter`, `page`, etc.), `segment_index` (ordinal within the book), and `anchor` (JSON: CFI for EPUB, page+bbox for PDF, byte offset for plain text). Drives `/api/books/{id}/search`, `/api/search/content`, and the `search_book_content` / `search_library_content` / `get_segments` MCP tools. Populated on import via `services/content_indexer.py`; re-indexable via `book-memex reindex-content`.
+- `book_content_fts` is an external-content FTS5 virtual table (`content='book_content'`, `content_rowid='id'`). Indexed columns: `text` (mirrors `book_content.content`) and `title`; `book_id` and `content_id` are UNINDEXED join-back columns. Segment anchoring on `book_content` uses three source columns: `segment_type` (`chapter`, `page`, etc.), `segment_index` (ordinal within the book), and `anchor` (JSON: CFI for EPUB, page+bbox for PDF, byte offset for plain text). Drives `/api/books/{id}/search`, `/api/search/content`, and the `search_book_content` / `search_library_content` / `get_segments` MCP tools. Populated on import via `services/content_indexer.py`; re-indexable via `book-memex reindex-content`. Caveat (audit 2026-12-17, book-A-B5): `book_content` has no `text`, `book_id` or `content_id` columns, so FTS5 cannot read those declared columns back: `snippet()` and the `'rebuild'` command fail, and snippets are built in Python (`services/content_search.make_snippet`). Join through `rowid` -> `book_content.id` -> `files.book_id` instead. The MCP tools use `services/content_search.py`; the REST routes in `server.py` still carry their own copy of that SQL.
 
 Always route user-supplied FTS5 queries through `book_memex.core.fts.safe_fts_query` before passing to SQLite; it escapes quotes and neutralizes special syntax.
 
@@ -148,7 +148,7 @@ Browser-based EPUB/PDF reader at `/read/{book_id}` served by `book_memex.server`
 
 ## Deferred post-v1
 
-- Book-level soft-delete propagation (archived_at exists on books/authors/etc. but is not yet filtered in `/api/books`, `Library.search`, non-arkiv exporters).
+- Book-level soft-delete propagation is partial: `Library.search`, stats, queue, virtual libraries and the MCP content tools filter archived books; the REST content-search copy in `server.py`, views, OPDS and the non-arkiv exporters are tracked separately (audit 2026-12-17, book-B-B6).
 - Simplify `MarginaliaService` verb surface (legacy `delete` + new `archive`/`restore`/`hard_delete`).
 - Migrate Concept graph to the federation layer (`memex`) once it exists.
 - PDF highlight overlay rendering (see limitations above).

@@ -47,7 +47,8 @@ consumes.
   PDFs, ebooklib for EPUBs, plus plaintext. Segments are anchored (EPUB CFI, PDF
   page+bbox, plaintext byte offset) and searchable via `book_content_fts`.
 - **Hash-based deduplication**: SHA-256 file hashing. Same file is skipped; the
-  same book in a different format is added as an additional format.
+  same book in a different format is added as an additional format. A file of a
+  soft-deleted book is reported as an archived duplicate; the book stays archived.
 - **Cover extraction** and thumbnail generation.
 - **FastAPI web server** with a REST API and a browser-based EPUB/PDF reader.
 - **Marginalia and reading sessions**: URI-addressable highlights, notes, and

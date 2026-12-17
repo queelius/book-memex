@@ -53,6 +53,10 @@ The server registers 22 tools.
 Tools that take a marginalia or reading-session `uuid` accept either the bare
 UUID or the full `book-memex://...` URI.
 
+Every tool call runs in its own database transaction: a call that fails is
+rolled back and the session is released, so one failed call (a constraint
+error, `database is locked`) cannot break later calls.
+
 ### `get_schema`
 
 Returns the database schema: tables, columns (types, nullability, primary keys),
@@ -83,11 +87,14 @@ opened with `?mode=ro`, and a SQLite authorizer allows only `SELECT`, `READ`, an
 Batch metadata updates: `{book_id: {field: value, ...}, ...}`.
 
 - **Scalar fields**: any column of `Book` or `PersonalMetadata` (for example
-  `title`, `language`, `rating`, `reading_status`, `favorite`).
+  `title`, `language`, `rating`, `reading_status`, `favorite`). Date-time
+  columns (`date_started`, `date_finished`, ...) take ISO 8601 strings; times
+  with an offset are stored as UTC.
 - **Collection operations**: `add_tags` / `remove_tags`, `add_authors` /
   `remove_authors`, `add_subjects` / `remove_subjects` (lists of strings).
 - **Merge**: `{"merge_into": target_id}` merges the book into the target; it
-  cannot be combined with other fields.
+  cannot be combined with other fields. Files, identifiers, sessions,
+  marginalia links, reviews and view overrides move to the target.
 
 ```json
 {
@@ -97,6 +104,9 @@ Batch metadata updates: `{book_id: {field: value, ...}, ...}`.
 ```
 
 **Returns:** `{"updated": [book_id, ...], "errors": {book_id: "message", ...}}`.
+Each book's changes are applied in their own savepoint: a book is listed under
+`updated` only if its changes were written, and a failing book is rolled back
+without affecting the others.
 
 ### `get_record`
 
@@ -145,28 +155,31 @@ use it. **Parameters:** none.
 | `delete_reading_session` | `uuid`, `hard=False` | Archives by default. |
 | `restore_reading_session` | `uuid` | |
 | `get_reading_progress` | `book_id` | Anchor plus percentage. |
-| `set_reading_progress` | `book_id`, `anchor`, `percentage=None`, `force=False` | Rejects backward progress unless `force=True`. |
+| `set_reading_progress` | `book_id`, `anchor`, `percentage=None`, `force=False` | Rejects backward progress unless `force=True`; an unknown `book_id` is a not-found error. |
 
 ### Content search and segment tools
 
 These are the RAG-ready surface: they operate on the per-segment
-`book_content` table (EPUB chapters, PDF pages, plaintext files).
+`book_content` table (EPUB chapters, PDF pages, plaintext files). Segments of
+soft-deleted books or files are hidden unless `include_archived=True`.
 
 | Tool | Parameters | Notes |
 |------|------------|-------|
-| `search_book_content` | `book_id`, `query`, `limit=20`, `advanced=False` | FTS5 search within one book. Returns ranked snippets, each with its anchor and a pre-built URI fragment. Queries are sanitized against FTS5 operator injection unless `advanced=True`. |
-| `search_library_content` | `query`, `limit=20`, `advanced=False` | Same, across all books; hits include `book_uri`. |
-| `get_segment` | `book_id`, `segment_type`, `segment_index` | One segment's full text, anchor, and extractor version. |
-| `get_segments` | `book_id`, `limit=50`, `offset=0` | Paginated segments with full text, ordered by `segment_index`. |
+| `search_book_content` | `book_id`, `query`, `limit=20`, `advanced=False`, `include_archived=False` | FTS5 search within one book. Returns ranked snippets, each with its anchor and a pre-built URI fragment. Queries are sanitized against FTS5 operator injection unless `advanced=True`. |
+| `search_library_content` | `query`, `limit=20`, `advanced=False`, `include_archived=False` | Same, across all books; hits include `book_uri`. |
+| `get_segment` | `book_id`, `segment_type`, `segment_index`, `include_archived=False` | One segment's full text, anchor, and extractor version. |
+| `get_segments` | `book_id`, `limit=50`, `offset=0`, `include_archived=False` | Paginated segments with full text, ordered by `segment_index`. |
 
 ## Architecture
 
 The server lives in `book_memex/mcp/`:
 
-- `server.py`: creates the FastMCP instance, registers the tools, runs stdio.
+- `server.py`: creates the FastMCP instance, registers the tools (each wrapped
+  to roll back on error and release the session after the call), runs stdio.
 - `tools.py`: the `*_impl` tool implementations. They sit on the same service
   layer (`MarginaliaService`, `ReadingSessionService`, ...) as the REST API, so the
-  two surfaces expose matching operations and serialization.
+  two surfaces expose matching operations and serialization. Content search uses
+  `services/content_search.py`.
 - `sql_executor.py`: `ReadOnlySQLExecutor`, the three-layer read-only SQL runner.
 
 ## See also
