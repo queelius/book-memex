@@ -56,6 +56,74 @@ def create_mock_pdf_content():
     return b"%PDF-1.4\n" + b"\x00" * 100
 
 
+def route_async_clients(handler):
+    """Patch httpx.AsyncClient so every instance uses a MockTransport.
+
+    The URL and OPDS imports stream downloads (``client.stream``), which a
+    MagicMock/AsyncMock client cannot serve: the request then fails inside
+    the endpoint and returns 500. Mocking the transport exercises the real
+    client code path.
+    """
+    import httpx
+
+    transport = httpx.MockTransport(handler)
+    orig_init = httpx.AsyncClient.__init__
+
+    def init(self, *a, **k):
+        k["transport"] = transport
+        orig_init(self, *a, **k)
+
+    return patch.object(httpx.AsyncClient, "__init__", init)
+
+
+@pytest.fixture
+def import_tmp(tmp_path, monkeypatch):
+    """Point tempfile at a private directory so a test can check that the
+    download directories are removed after the request."""
+    import tempfile as _tempfile
+
+    root = tmp_path / "tmp"
+    root.mkdir()
+    monkeypatch.setattr(_tempfile, "tempdir", str(root))
+    return root
+
+
+def leftover_downloads(root):
+    return [p.name for p in root.iterdir() if p.name.startswith("book-memex-import-")]
+
+
+def persisted_titles(lib):
+    """Titles committed to the library DB, read on a fresh connection (the
+    request ran on another thread with its own session)."""
+    import sqlite3
+
+    conn = sqlite3.connect(lib.db_path)
+    try:
+        return sorted(r[0] for r in conn.execute("SELECT title FROM books"))
+    finally:
+        conn.close()
+
+
+def recording_extractor(title, seen):
+    """An extract_metadata stand-in that records the file it was given."""
+    def extract(path):
+        seen.append(Path(path))
+        return {"title": title}
+    return extract
+
+
+OPDS_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+    <title>Test Catalog</title>
+    <entry>
+        <title>Test Book</title>
+        <link rel="http://opds-spec.org/acquisition"
+              href="https://example.com/book.epub"
+              type="application/epub+zip"/>
+    </entry>
+</feed>"""
+
+
 # ============================================================================
 # OPDS Export Module Unit Tests
 # ============================================================================
@@ -161,98 +229,97 @@ class TestURLImportValidation:
 
 
 class TestURLImportFromValidURL:
-    """Test URL import with mocked HTTP responses."""
+    """URL import through a mocked transport: the book must be created and
+    the download directory removed (review R7)."""
 
-    @patch('httpx.AsyncClient')
-    def test_imports_pdf_from_url(self, mock_client_class, client, temp_library):
-        """Test importing a PDF from a URL."""
-        # Given: A mock HTTP response with PDF content
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.headers = {
-            'content-type': 'application/pdf',
-            'content-disposition': 'attachment; filename="test_book.pdf"'
-        }
-        mock_response.content = create_mock_pdf_content()
+    def test_imports_pdf_from_url(self, client, temp_library, import_tmp, sample_pdf):
+        import httpx
 
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=None)
-        mock_client_class.return_value = mock_client
+        def handler(request):
+            assert str(request.url) == "https://example.com/test_book.pdf"
+            return httpx.Response(200, content=sample_pdf.read_bytes(), headers={
+                "content-type": "application/pdf",
+                "content-disposition": 'attachment; filename="test_book.pdf"',
+            })
 
-        # When: We import from URL
-        with patch('book_memex.server.extract_metadata', return_value={'title': 'Test PDF'}):
+        seen = []
+        with route_async_clients(handler), \
+                patch("book_memex.server.extract_metadata", recording_extractor("Test PDF", seen)):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/test_book.pdf"
             })
 
-        # Then: Should successfully import
-        # Note: This tests the endpoint structure even if mocking is imperfect
-        assert response.status_code in [200, 400, 500]  # Depends on mock setup
+        assert response.status_code == 200, response.text
+        assert response.json()["title"] == "Test PDF"
+        assert persisted_titles(temp_library) == ["Test PDF"]
+        assert [p.name for p in seen] == ["test_book.pdf"]
+        assert leftover_downloads(import_tmp) == []
 
-    @patch('httpx.AsyncClient')
-    def test_imports_epub_from_url(self, mock_client_class, client, temp_library):
-        """Test importing an EPUB from a URL."""
-        # Given: A mock HTTP response with EPUB content
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.headers = {
-            'content-type': 'application/epub+zip',
-        }
-        mock_response.content = create_mock_epub_content()
+    def test_imports_epub_from_url(self, client, temp_library, import_tmp, sample_epub):
+        import httpx
 
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=None)
-        mock_client_class.return_value = mock_client
-
-        # When: We import from URL
-        with patch('book_memex.server.extract_metadata', return_value={'title': 'Test EPUB'}):
+        handler = lambda request: httpx.Response(  # noqa: E731
+            200, content=sample_epub.read_bytes(),
+            headers={"content-type": "application/epub+zip"},
+        )
+        seen = []
+        with route_async_clients(handler), \
+                patch("book_memex.server.extract_metadata", recording_extractor("Test EPUB", seen)):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/book.epub"
             })
 
-        # Then: Should handle the request
-        assert response.status_code in [200, 400, 500]
+        assert response.status_code == 200, response.text
+        assert response.json()["title"] == "Test EPUB"
+        assert persisted_titles(temp_library) == ["Test EPUB"]
+        assert [p.name for p in seen] == ["book.epub"]
+        assert leftover_downloads(import_tmp) == []
 
-    def test_rejects_unsupported_file_type(self, client):
-        """Test that unsupported file types are rejected."""
-        # Note: This would require mocking to properly test content-type rejection
-        # For now, test URL validation only
-        pass
+    def test_rejects_unsupported_file_type(self, client, temp_library, import_tmp):
+        """No supported extension in the URL or Content-Type: 400, no book."""
+        import httpx
+
+        handler = lambda request: httpx.Response(  # noqa: E731
+            200, content=b"<html></html>", headers={"content-type": "text/html"},
+        )
+        with route_async_clients(handler):
+            response = client.post("/api/books/import/url", json={
+                "url": "https://example.com/page"
+            })
+
+        assert response.status_code == 400
+        assert "unsupported" in response.json()["detail"].lower()
+        assert temp_library.query().count() == 0
+        assert leftover_downloads(import_tmp) == []
 
 
 class TestURLImportFilenameExtraction:
     """Test filename extraction from URL and headers."""
 
-    @patch('httpx.AsyncClient')
-    def test_extracts_filename_from_content_disposition(self, mock_client_class, client, temp_library):
-        """Test extracting filename from Content-Disposition header."""
-        # Given: Response with Content-Disposition header
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.headers = {
-            'content-type': 'application/pdf',
-            'content-disposition': 'attachment; filename="my_book.pdf"'
-        }
-        mock_response.content = create_mock_pdf_content()
+    def test_extracts_filename_from_content_disposition(self, client, temp_library, import_tmp,
+                                                        sample_pdf):
+        import httpx
 
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(return_value=mock_response)
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=None)
-        mock_client_class.return_value = mock_client
-
-        # When: We import from URL
-        with patch('book_memex.server.extract_metadata', return_value={'title': 'My Book'}):
+        handler = lambda request: httpx.Response(  # noqa: E731
+            200, content=sample_pdf.read_bytes(), headers={
+                "content-type": "application/pdf",
+                "content-disposition": 'attachment; filename="my_book.pdf"',
+            },
+        )
+        seen = []
+        with route_async_clients(handler), \
+                patch("book_memex.server.extract_metadata", recording_extractor("My Book", seen)):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/download?id=123"
             })
 
-        # Then: Should extract filename from header
-        assert response.status_code in [200, 400, 500]
+        assert response.status_code == 200, response.text
+        assert response.json()["title"] == "My Book"
+        assert persisted_titles(temp_library) == ["My Book"]
+        # The file is saved under its Content-Disposition name, so the
+        # file-name title fallback sees "my_book", not "download".
+        assert [p.name for p in seen] == ["my_book.pdf"]
+        assert leftover_downloads(import_tmp) == []
 
 
 # ============================================================================
@@ -361,56 +428,33 @@ class TestOPDSFeedParsing:
 
 
 class TestOPDSImportWithMockedHTTP:
-    """Test OPDS import with mocked HTTP responses."""
+    """OPDS import through a mocked transport (review R7)."""
 
-    @patch('httpx.AsyncClient')
-    def test_imports_from_opds_catalog(self, mock_client_class, client, temp_library):
-        """Test importing books from an OPDS catalog."""
-        # Given: A mock OPDS feed and book file
-        opds_xml = b'''<?xml version="1.0" encoding="UTF-8"?>
-        <feed xmlns="http://www.w3.org/2005/Atom">
-            <title>Test Catalog</title>
-            <entry>
-                <title>Test Book</title>
-                <link rel="http://opds-spec.org/acquisition"
-                      href="https://example.com/book.epub"
-                      type="application/epub+zip"/>
-            </entry>
-        </feed>'''
+    def test_imports_from_opds_catalog(self, client, temp_library, import_tmp, sample_epub):
+        import httpx
 
-        mock_feed_response = MagicMock()
-        mock_feed_response.status_code = 200
-        mock_feed_response.content = opds_xml
+        def handler(request):
+            if request.url.path == "/opds/catalog.xml":
+                return httpx.Response(200, content=OPDS_FEED,
+                                      headers={"content-type": "application/atom+xml"})
+            assert str(request.url) == "https://example.com/book.epub"
+            return httpx.Response(200, content=sample_epub.read_bytes(),
+                                  headers={"content-type": "application/epub+zip"})
 
-        mock_file_response = MagicMock()
-        mock_file_response.status_code = 200
-        mock_file_response.headers = {'content-type': 'application/epub+zip'}
-        mock_file_response.content = create_mock_epub_content()
-
-        mock_client = AsyncMock()
-        mock_client.get = AsyncMock(side_effect=[mock_feed_response, mock_file_response])
-        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-        mock_client.__aexit__ = AsyncMock(return_value=None)
-        mock_client_class.return_value = mock_client
-
-        # When: We import from OPDS
-        with patch('book_memex.server.extract_metadata', return_value={'title': 'Test Book'}):
+        seen = []
+        with route_async_clients(handler), \
+                patch("book_memex.server.extract_metadata", recording_extractor("Test Book", seen)):
             response = client.post("/api/books/import/opds", json={
                 "opds_url": "https://example.com/opds/catalog.xml"
             })
 
-        # Then: Should process the request
-        assert response.status_code in [200, 400, 500]
-
-    def test_handles_empty_opds_feed(self, client):
-        """Test handling OPDS feed with no entries."""
-        # This requires proper mocking
-        pass
-
-    def test_respects_limit_parameter(self, client):
-        """Test that limit parameter restricts number of imports."""
-        # This requires proper mocking
-        pass
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert (data["total"], data["imported"], data["failed"]) == (1, 1, 0), data
+        assert [b["title"] for b in data["books"]] == ["Test Book"]
+        assert persisted_titles(temp_library) == ["Test Book"]
+        assert [p.name for p in seen] == ["book.epub"]
+        assert leftover_downloads(import_tmp) == []
 
 
 # ============================================================================
@@ -675,21 +719,22 @@ class TestCalibreImport:
 class TestImportErrorHandling:
     """Test error handling in import operations."""
 
-    def test_handles_network_error_gracefully(self, client):
-        """Test that network errors are handled gracefully."""
-        with patch('httpx.AsyncClient') as mock_client_class:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(side_effect=Exception("Network error"))
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            mock_client_class.return_value = mock_client
+    def test_handles_network_error_gracefully(self, client, temp_library, import_tmp):
+        """A connection failure is a 400 with a download error, not a 500."""
+        import httpx
 
+        def handler(request):
+            raise httpx.ConnectError("Network error", request=request)
+
+        with route_async_clients(handler):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/book.pdf"
             })
 
-            # Should return error, not crash
-            assert response.status_code in [400, 500]
+        assert response.status_code == 400
+        assert "failed to download" in response.json()["detail"].lower()
+        assert persisted_titles(temp_library) == []
+        assert leftover_downloads(import_tmp) == []
 
     def test_handles_invalid_xml_gracefully(self, client):
         """Test that invalid XML in OPDS feeds is handled gracefully."""
@@ -769,82 +814,57 @@ class TestRequestModels:
 # ============================================================================
 
 class TestURLImportContentTypeDetection:
-    """Test content type detection for URL imports."""
+    """The extension comes from Content-Type when the URL has none."""
 
-    def test_detects_pdf_from_content_type(self, client, temp_library):
-        """Test that PDF is detected from content-type header."""
-        # Given: Response with PDF content type but no extension in URL
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.headers = {'content-type': 'application/pdf'}
-        mock_response.content = create_mock_pdf_content()
+    @pytest.mark.parametrize("content_type,url,expected", [
+        ("application/pdf", "https://example.com/download?id=123", "download.pdf"),
+        ("application/epub+zip", "https://example.com/book", "book.epub"),
+    ])
+    def test_detects_extension_from_content_type(self, client, temp_library, import_tmp,
+                                                 content_type, url, expected):
+        import httpx
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
+        handler = lambda request: httpx.Response(  # noqa: E731
+            200, content=b"synthetic", headers={"content-type": content_type},
+        )
+        seen = []
+        with route_async_clients(handler), \
+                patch("book_memex.server.extract_metadata", recording_extractor("Test", seen)):
+            response = client.post("/api/books/import/url", json={"url": url})
 
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
-            with patch('book_memex.server.extract_metadata', return_value={'title': 'Test'}):
-                response = client.post("/api/books/import/url", json={
-                    "url": "https://example.com/download?id=123"
-                })
-
-        # Should not fail for missing extension
-        assert response.status_code in [200, 400, 500]
-
-    def test_detects_epub_from_content_type(self, client, temp_library):
-        """Test that EPUB is detected from content-type header."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.headers = {'content-type': 'application/epub+zip'}
-        mock_response.content = create_mock_epub_content()
-
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
-
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
-            with patch('book_memex.server.extract_metadata', return_value={'title': 'Test'}):
-                response = client.post("/api/books/import/url", json={
-                    "url": "https://example.com/book"  # No extension
-                })
-
-        assert response.status_code in [200, 400, 500]
+        assert response.status_code == 200, response.text
+        assert [p.name for p in seen] == [expected]
+        assert leftover_downloads(import_tmp) == []
 
 
 class TestURLImportOptions:
     """Test URL import options like extract_text and extract_cover."""
 
-    def test_respects_no_text_extraction_option(self, client, temp_library):
-        """Test that extract_text=False is passed correctly."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.headers = {'content-type': 'application/pdf'}
-        mock_response.content = create_mock_pdf_content()
+    def test_respects_no_text_extraction_option(self, client, temp_library, import_tmp):
+        import httpx
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
+        handler = lambda request: httpx.Response(  # noqa: E731
+            200, content=create_mock_pdf_content(), headers={"content-type": "application/pdf"},
+        )
+        calls = []
+        real_add = temp_library.add_book
 
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
+        def add_book(path, **kwargs):
+            calls.append(kwargs)
+            return real_add(path, **kwargs)
 
-        with patch('httpx.AsyncClient', mock_client_class):
-            with patch('book_memex.server.extract_metadata', return_value={'title': 'Test'}):
-                response = client.post("/api/books/import/url", json={
-                    "url": "https://example.com/book.pdf",
-                    "extract_text": False,
-                    "extract_cover": False
-                })
+        with route_async_clients(handler), \
+                patch.object(temp_library, "add_book", add_book), \
+                patch("book_memex.server.extract_metadata", recording_extractor("Test", [])):
+            response = client.post("/api/books/import/url", json={
+                "url": "https://example.com/book.pdf",
+                "extract_text": False,
+                "extract_cover": False
+            })
 
-        # Request should be accepted
-        assert response.status_code in [200, 400, 500]
+        assert response.status_code == 200, response.text
+        assert [(c["extract_text"], c["extract_cover"]) for c in calls] == [(False, False)]
+        assert leftover_downloads(import_tmp) == []
 
 
 # ============================================================================
@@ -854,42 +874,30 @@ class TestURLImportOptions:
 class TestOPDSImportEdgeCases:
     """Test OPDS import edge cases."""
 
-    def test_handles_opds_feed_without_namespace(self, client, temp_library):
-        """Test parsing OPDS feed that doesn't use Atom namespace."""
-        opds_xml = b'''<?xml version="1.0" encoding="UTF-8"?>
-        <feed>
-            <title>Test Catalog</title>
-            <entry>
-                <title>Test Book</title>
-                <link rel="http://opds-spec.org/acquisition"
-                      href="https://example.com/book.epub"
-                      type="application/epub+zip"/>
-            </entry>
-        </feed>'''
+    def test_handles_opds_feed_without_namespace(self, client, temp_library, import_tmp,
+                                                 sample_epub):
+        """A feed that does not use the Atom namespace still imports."""
+        import httpx
 
-        mock_feed_response = MagicMock()
-        mock_feed_response.status_code = 200
-        mock_feed_response.content = opds_xml
+        opds_xml = OPDS_FEED.replace(b' xmlns="http://www.w3.org/2005/Atom"', b"")
+        assert b"xmlns" not in opds_xml
 
-        mock_file_response = MagicMock()
-        mock_file_response.status_code = 200
-        mock_file_response.headers = {'content-type': 'application/epub+zip'}
-        mock_file_response.content = create_mock_epub_content()
+        def handler(request):
+            if request.url.path == "/opds/catalog.xml":
+                return httpx.Response(200, content=opds_xml)
+            return httpx.Response(200, content=sample_epub.read_bytes(),
+                                  headers={"content-type": "application/epub+zip"})
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(side_effect=[mock_feed_response, mock_file_response])
+        with route_async_clients(handler), \
+                patch("book_memex.server.extract_metadata", recording_extractor("Test Book", [])):
+            response = client.post("/api/books/import/opds", json={
+                "opds_url": "https://example.com/opds/catalog.xml"
+            })
 
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
-            with patch('book_memex.server.extract_metadata', return_value={'title': 'Test Book'}):
-                response = client.post("/api/books/import/opds", json={
-                    "opds_url": "https://example.com/opds/catalog.xml"
-                })
-
-        assert response.status_code in [200, 400, 500]
+        assert response.status_code == 200, response.text
+        assert response.json()["imported"] == 1
+        assert persisted_titles(temp_library) == ["Test Book"]
+        assert leftover_downloads(import_tmp) == []
 
     def test_handles_relative_acquisition_links(self):
         """Test that relative acquisition links are made absolute."""
@@ -942,9 +950,11 @@ class TestOPDSImportEdgeCases:
 class TestOPDSImportLimits:
     """Test OPDS import limit parameter."""
 
-    def test_respects_import_limit(self, client, temp_library):
-        """Test that limit parameter restricts number of imports."""
-        # Given: An OPDS feed with multiple entries
+    def test_respects_import_limit(self, client, temp_library, import_tmp, sample_epub):
+        """limit=1 downloads and imports only the first entry; relative
+        acquisition links resolve against the feed URL."""
+        import httpx
+
         opds_xml = b'''<?xml version="1.0" encoding="UTF-8"?>
         <feed xmlns="http://www.w3.org/2005/Atom">
             <title>Test Catalog</title>
@@ -962,27 +972,28 @@ class TestOPDSImportLimits:
             </entry>
         </feed>'''
 
-        mock_feed_response = MagicMock()
-        mock_feed_response.status_code = 200
-        mock_feed_response.content = opds_xml
+        requested = []
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_feed_response)
+        def handler(request):
+            requested.append(str(request.url))
+            if request.url.path == "/opds":
+                return httpx.Response(200, content=opds_xml)
+            return httpx.Response(200, content=sample_epub.read_bytes(),
+                                  headers={"content-type": "application/epub+zip"})
 
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
+        with route_async_clients(handler), \
+                patch("book_memex.server.extract_metadata", recording_extractor("Book 1", [])):
             response = client.post("/api/books/import/opds", json={
                 "opds_url": "https://example.com/opds",
                 "limit": 1
             })
 
-        # Should only process 1 entry
-        assert response.status_code == 200
+        assert response.status_code == 200, response.text
         data = response.json()
-        assert data["total"] == 1
+        assert (data["total"], data["imported"]) == (1, 1), data
+        assert persisted_titles(temp_library) == ["Book 1"]
+        assert requested == ["https://example.com/opds", "https://example.com/book1.epub"]
+        assert leftover_downloads(import_tmp) == []
 
 
 # ============================================================================
@@ -1129,24 +1140,6 @@ class TestISBNValidation:
 class TestHTTPErrorHandling:
     """Test HTTP error handling for all import types."""
 
-    @staticmethod
-    def _route_async_clients(handler):
-        """Patch httpx.AsyncClient so every instance uses a MockTransport.
-
-        The URL import streams its download (client.stream), so these tests
-        mock the transport rather than a particular client method.
-        """
-        import httpx
-
-        transport = httpx.MockTransport(handler)
-        orig_init = httpx.AsyncClient.__init__
-
-        def init(self, *a, **k):
-            k["transport"] = transport
-            orig_init(self, *a, **k)
-
-        return patch.object(httpx.AsyncClient, "__init__", init)
-
     def test_url_import_handles_timeout(self, client, temp_library):
         """Test that URL import handles connection timeout gracefully."""
         import httpx
@@ -1154,7 +1147,7 @@ class TestHTTPErrorHandling:
         def handler(request):
             raise httpx.TimeoutException("Connection timed out", request=request)
 
-        with self._route_async_clients(handler):
+        with route_async_clients(handler):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/book.pdf"
             })
@@ -1167,7 +1160,7 @@ class TestHTTPErrorHandling:
         """Test that URL import handles 404 responses gracefully."""
         import httpx
 
-        with self._route_async_clients(lambda request: httpx.Response(404)):
+        with route_async_clients(lambda request: httpx.Response(404)):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/nonexistent.pdf"
             })
