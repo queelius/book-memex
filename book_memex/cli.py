@@ -418,6 +418,21 @@ def _extract_backup(backup_file: Path, dest: Path) -> None:
         raise ValueError("backup must be a .tar.gz, .tgz or .zip file")
 
 
+def _free_backup_name(target: Path) -> Path:
+    """``<target>.bak-<timestamp>``, with ``-2``, ``-3``... if that name is taken.
+
+    Two restores within one second used to pick the same name, and the
+    rename onto the existing ``.bak`` directory failed (book-B review R4).
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = target.with_name(f"{target.name}.bak-{stamp}")
+    n = 2
+    while os.path.lexists(candidate):
+        candidate = target.with_name(f"{target.name}.bak-{stamp}-{n}")
+        n += 1
+    return candidate
+
+
 @lib_app.command()
 def restore(
     backup_file: Path = typer.Argument(..., help="Backup file to restore (.tar.gz or .zip)"),
@@ -479,19 +494,40 @@ def restore(
 
     previous = None
     if target.exists():
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        previous = target.with_name(f"{target.name}.bak-{stamp}")
-        os.rename(target, previous)
+        previous = _free_backup_name(target)
+        try:
+            os.rename(target, previous)
+        except OSError as e:
+            # Nothing moved yet (EBUSY on a mount point, a name taken in a
+            # race...). The staging copy can be as large as the library, so
+            # never leave it behind.
+            shutil.rmtree(staging, ignore_errors=True)
+            console.print(f"[red]Error restoring backup: cannot move the existing library aside: {e}[/red]")
+            console.print("[yellow]Nothing was changed.[/yellow]")
+            raise typer.Exit(code=1)
         try:
             os.rename(staging, target)
         except OSError as e:
-            os.rename(previous, target)
             shutil.rmtree(staging, ignore_errors=True)
             console.print(f"[red]Error restoring backup: {e}[/red]")
-            console.print("[yellow]The existing library was put back unchanged.[/yellow]")
+            try:
+                os.rename(previous, target)
+            except OSError as back_err:
+                console.print(
+                    f"[red]Could not move the existing library back ({back_err}); "
+                    f"it is intact at {previous}[/red]"
+                )
+            else:
+                console.print("[yellow]The existing library was put back unchanged.[/yellow]")
             raise typer.Exit(code=1)
     else:
-        os.rename(staging, target)
+        try:
+            os.rename(staging, target)
+        except OSError as e:
+            shutil.rmtree(staging, ignore_errors=True)
+            console.print(f"[red]Error restoring backup: {e}[/red]")
+            console.print("[yellow]Nothing was changed.[/yellow]")
+            raise typer.Exit(code=1)
 
     console.print(f"\n[green]✓ Library restored to: {library_path}[/green]")
     if previous is not None:

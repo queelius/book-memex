@@ -173,3 +173,95 @@ def test_backup_snapshots_uncheckpointed_wal(tmp_path):
         assert sorted(zf.namelist()) == ["library.db"]
         zf.extractall(extracted)
     assert "Only In WAL" in _book_titles(extracted)
+
+
+class _FixedNow:
+    """Stand-in for ``datetime`` in book_memex.cli: every restore gets the
+    same timestamp, as two runs within one second do."""
+
+    @staticmethod
+    def now():
+        import datetime as _dt
+        return _dt.datetime(2026, 12, 17, 12, 0, 0)
+
+
+def _staging_dirs(parent: Path):
+    return [p for p in parent.iterdir() if ".restore-" in p.name]
+
+
+def test_restore_force_twice_in_one_second_keeps_both_libraries(tmp_path, monkeypatch):
+    """Review R4: the second same-second `restore --force` tried to rename
+    onto the first run's .bak directory, raised a raw OSError and left the
+    whole staging copy behind."""
+    import book_memex.cli as cli
+
+    monkeypatch.setattr(cli, "datetime", _FixedNow)
+    source = _make_library(tmp_path / "source", titles=("From Backup",))
+    current = _make_library(tmp_path / "current", titles=("Current Only",))
+    out = tmp_path / "source.tar.gz"
+    assert runner.invoke(app, ["lib", "backup", str(source), "-o", str(out)]).exit_code == 0
+
+    for _ in range(2):
+        r = runner.invoke(app, ["lib", "restore", str(out), str(current), "--force"])
+        assert r.exit_code == 0, r.output
+
+    kept = sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("current.bak-"))
+    assert kept == ["current.bak-20261217-120000", "current.bak-20261217-120000-2"]
+    assert _book_titles(tmp_path / kept[0]) == ["Current Only"]
+    assert _book_titles(tmp_path / kept[1]) == ["From Backup"]
+    assert _book_titles(current) == ["From Backup"]
+    assert not _staging_dirs(tmp_path)
+
+
+def test_restore_force_cleans_staging_when_library_cannot_move(tmp_path, monkeypatch):
+    """If the existing library cannot be renamed aside (EBUSY on a mount
+    point...), nothing changes and the staging copy is removed."""
+    import errno
+    import book_memex.cli as cli
+
+    source = _make_library(tmp_path / "source", titles=("From Backup",))
+    current = _make_library(tmp_path / "current", titles=("Current Only",))
+    out = tmp_path / "source.zip"
+    assert runner.invoke(app, ["lib", "backup", str(source), "-o", str(out)]).exit_code == 0
+
+    real_rename = cli.os.rename
+
+    def busy_rename(src, dst):
+        if Path(src) == current.resolve():
+            raise OSError(errno.EBUSY, "Device or resource busy")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(cli.os, "rename", busy_rename)
+    r = runner.invoke(app, ["lib", "restore", str(out), str(current), "--force"])
+    assert r.exit_code == 1
+    assert r.exception is None or isinstance(r.exception, SystemExit)
+    assert "cannot move the existing library aside" in r.output
+    assert "Nothing was changed" in r.output
+    assert _book_titles(current) == ["Current Only"]
+    assert not _staging_dirs(tmp_path)
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("current.bak-")]
+
+
+def test_restore_puts_library_back_when_swap_fails(tmp_path, monkeypatch):
+    import errno
+    import book_memex.cli as cli
+
+    source = _make_library(tmp_path / "source", titles=("From Backup",))
+    current = _make_library(tmp_path / "current", titles=("Current Only",))
+    out = tmp_path / "source.zip"
+    assert runner.invoke(app, ["lib", "backup", str(source), "-o", str(out)]).exit_code == 0
+
+    real_rename = cli.os.rename
+
+    def failing_swap(src, dst):
+        if ".restore-" in Path(src).name:
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_rename(src, dst)
+
+    monkeypatch.setattr(cli.os, "rename", failing_swap)
+    r = runner.invoke(app, ["lib", "restore", str(out), str(current), "--force"])
+    assert r.exit_code == 1
+    assert "put back unchanged" in r.output
+    assert _book_titles(current) == ["Current Only"]
+    assert not _staging_dirs(tmp_path)
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("current.bak-")]
