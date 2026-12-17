@@ -122,6 +122,13 @@ class LocalRequestGuard:
             for k, v in scope.get("headers") or []
         }
         scheme = scope.get("scheme", "http")
+        # Behind a TLS-terminating proxy (only reachable with --allow-remote)
+        # the app sees http while the browser's Origin says https. A browser
+        # cannot set X-Forwarded-Proto on a cross-origin request without a
+        # CORS preflight, so trusting it here does not help an attacker.
+        forwarded = headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if forwarded in _DEFAULT_PORTS:
+            scheme = forwarded
         host_header = headers.get("host", "")
         hostname, port = split_host(host_header, _DEFAULT_PORTS.get(scheme))
 

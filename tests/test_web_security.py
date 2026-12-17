@@ -129,6 +129,18 @@ def test_same_origin_and_non_browser_mutations_pass(client):
     assert r.status_code != 403  # no Origin: curl / scripts
 
 
+def test_tls_proxy_origin_matches_forwarded_scheme(client):
+    c, _ = client
+    server.configure_guard(allow_remote=True)
+    body = {"yaml_content": "name: proxied\nselect: all\n"}
+    headers = {"Host": "books.example", "Origin": "https://books.example"}
+    assert c.post("/api/views/import", data=body, headers=headers).status_code == 403
+    headers["X-Forwarded-Proto"] = "https"
+    assert c.post("/api/views/import", data=body, headers=headers).status_code != 403
+    headers["Origin"] = "https://evil.example"
+    assert c.post("/api/views/import", data=body, headers=headers).status_code == 403
+
+
 def test_opds_get_ignores_origin(client):
     c, _ = client
     r = c.get("/opds/", headers={"Origin": EVIL})
