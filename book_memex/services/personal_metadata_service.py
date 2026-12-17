@@ -195,14 +195,17 @@ class PersonalMetadataService:
             Updated PersonalMetadata instance
         """
         personal = self.get_or_create(book_id)
-        existing_tags = personal.personal_tags or []
+        # Build a new list: appending to the loaded list in place is invisible
+        # to the (non-mutable) JSON column, so tags added to a book that
+        # already had some were silently never saved.
+        new_tags = list(personal.personal_tags or [])
 
         # Add new tags (avoiding duplicates)
         for tag in tags:
-            if tag and tag not in existing_tags:
-                existing_tags.append(tag)
+            if tag and tag not in new_tags:
+                new_tags.append(tag)
 
-        personal.personal_tags = existing_tags
+        personal.personal_tags = new_tags
         self.session.commit()
         logger.debug(f"Added personal tags to book {book_id}: {tags}")
         return personal
