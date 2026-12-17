@@ -141,10 +141,12 @@ class TestSqlCommand:
         assert "Only SELECT queries are allowed" in result.stdout
 
     def test_sql_rejects_drop_in_subquery(self, populated_library):
-        """Test that DROP in subquery is rejected."""
+        """DROP in a subquery fails: the query runs read-only (no keyword denylist)."""
         result = runner.invoke(app, ["query", "sql", "SELECT * FROM (DROP TABLE books)", str(populated_library)])
         assert result.exit_code == 1
-        assert "disallowed keyword" in result.stdout
+        assert "SQL Error" in result.stdout
+        check = runner.invoke(app, ["query", "sql", "SELECT COUNT(*) AS n FROM books", str(populated_library)])
+        assert check.exit_code == 0
 
 
 class TestBookCommands:
