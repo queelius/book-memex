@@ -956,7 +956,11 @@ def set_reading_progress_impl(
 
     Rejects backward progress (new percentage < current) with a ValueError
     unless force=True. Mirrors the POST/PATCH split in the REST API.
+    Raises LookupError for an unknown book_id (instead of failing the
+    PersonalMetadata insert on the foreign key).
     """
+    if session.get(Book, book_id) is None:
+        raise LookupError(f"Book {book_id} not found")
     pm = session.query(PersonalMetadata).filter_by(book_id=book_id).first()
     if pm is None:
         pm = PersonalMetadata(book_id=book_id)

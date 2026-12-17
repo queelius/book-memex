@@ -1,10 +1,53 @@
 """MCP server for book-memex library management."""
+import functools
+import logging
 from pathlib import Path
 
 from mcp.server import FastMCP
 
 from book_memex.library_db import Library
 from book_memex.mcp.tools import get_schema_impl, execute_sql_impl, update_books_impl
+
+logger = logging.getLogger(__name__)
+
+
+def _release_session(session) -> None:
+    """End the session's transaction and drop it (scoped_session.remove)."""
+    remove = getattr(session, "remove", None)
+    if callable(remove):
+        remove()
+    else:  # a plain Session handed to Library directly
+        session.close()
+
+
+def _session_guarded(library: Library, fn):
+    """Wrap a tool so every call leaves a clean session behind.
+
+    The server is long-lived and every tool shares ``library.session``. A
+    tool that failed mid-flush used to leave that session in
+    ``PendingRollbackError``, so every later call (get_record included)
+    failed until the server restarted (audit 2026-12-17, book-A-B3). Roll
+    back on any exception, and release the session after every call so the
+    next call starts a fresh transaction with no stale identity map.
+    """
+
+    @functools.wraps(fn)
+    def guarded(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except BaseException:
+            try:
+                library.session.rollback()
+            except Exception:  # noqa: BLE001 - never mask the tool's error
+                logger.exception("rollback after a failed MCP tool call failed")
+            raise
+        finally:
+            try:
+                _release_session(library.session)
+            except Exception:  # noqa: BLE001
+                logger.exception("releasing the session after an MCP tool call failed")
+
+    return guarded
 
 
 def create_mcp_server(library: Library) -> FastMCP:
@@ -14,8 +57,15 @@ def create_mcp_server(library: Library) -> FastMCP:
         instructions="book-memex ebook library manager. Use get_schema to understand the database, "
         "execute_sql for read queries, and update_books for modifications.",
     )
+    register_tool = mcp.tool
 
-    @mcp.tool(
+    def tool(**kwargs):
+        """``mcp.tool`` with per-call rollback and session release."""
+        def decorator(fn):
+            return register_tool(**kwargs)(_session_guarded(library, fn))
+        return decorator
+
+    @tool(
         name="get_schema",
         description="Get the library database schema: tables, columns, relationships, and enums. "
         "Use this to understand the data model before writing SQL queries.",
@@ -23,7 +73,7 @@ def create_mcp_server(library: Library) -> FastMCP:
     def get_schema() -> dict:
         return get_schema_impl(library.session)
 
-    @mcp.tool(
+    @tool(
         name="execute_sql",
         description="Execute a read-only SQL SELECT query against the library database. "
         "Use positional ? placeholders for parameters. Returns columns, rows, and row_count. "
@@ -32,7 +82,7 @@ def create_mcp_server(library: Library) -> FastMCP:
     def execute_sql(sql: str, params: list | None = None, max_rows: int = 1000) -> dict:
         return execute_sql_impl(library.db_path, sql, params=params, max_rows=max_rows)
 
-    @mcp.tool(
+    @tool(
         name="update_books",
         description="Update book metadata in batch. Pass a dict of book_id -> {field: value, ...}. "
         "Scalar fields: any Book or PersonalMetadata column. "
@@ -48,7 +98,7 @@ def create_mcp_server(library: Library) -> FastMCP:
         get_record_impl, get_record_kinds_impl,
     )
 
-    @mcp.tool(
+    @tool(
         name="get_record",
         description=(
             "Resolve a book-memex:// URI to its record. Dispatches on kind: "
@@ -61,7 +111,7 @@ def create_mcp_server(library: Library) -> FastMCP:
     def get_record(uri: str) -> dict:
         return get_record_impl(library.session, uri=uri)
 
-    @mcp.tool(
+    @tool(
         name="get_record_kinds",
         description=(
             "Declare the URI kinds this archive resolves "
@@ -72,7 +122,7 @@ def create_mcp_server(library: Library) -> FastMCP:
     def get_record_kinds() -> dict:
         return get_record_kinds_impl()
 
-    @mcp.tool(
+    @tool(
         name="list_marginalia",
         description=(
             "List marginalia. With book_id, lists that book's marginalia; "
@@ -93,7 +143,7 @@ def create_mcp_server(library: Library) -> FastMCP:
             include_archived=include_archived, limit=limit,
         )
 
-    @mcp.tool(
+    @tool(
         name="get_marginalia",
         description=(
             "Get a marginalia record by its uuid, or by its full "
@@ -103,7 +153,7 @@ def create_mcp_server(library: Library) -> FastMCP:
     def get_marginalia(uuid: str) -> dict:
         return get_marginalia_impl(library.session, uuid=uuid)
 
-    @mcp.tool(
+    @tool(
         name="add_marginalia",
         description="Create marginalia linked to 0 or more books by URI. "
         "A single book + location = highlight; single book no location = book_note; "
@@ -125,7 +175,7 @@ def create_mcp_server(library: Library) -> FastMCP:
             position=position, category=category, color=color, pinned=pinned,
         )
 
-    @mcp.tool(
+    @tool(
         name="update_marginalia",
         description="Update editable fields of a marginalia by uuid.",
     )
@@ -143,14 +193,14 @@ def create_mcp_server(library: Library) -> FastMCP:
             color=color, pinned=pinned,
         )
 
-    @mcp.tool(
+    @tool(
         name="delete_marginalia",
         description="Soft-delete a marginalia (archive it). Pass hard=True to irreversibly delete.",
     )
     def delete_marginalia(uuid: str, hard: bool = False) -> dict:
         return delete_marginalia_impl(library.session, uuid=uuid, hard=hard)
 
-    @mcp.tool(
+    @tool(
         name="restore_marginalia",
         description="Restore a soft-deleted marginalia (clear archived_at).",
     )
@@ -164,7 +214,7 @@ def create_mcp_server(library: Library) -> FastMCP:
         get_reading_progress_impl, set_reading_progress_impl,
     )
 
-    @mcp.tool(
+    @tool(
         name="start_reading_session",
         description="Start a reading session for a book. Optional start_anchor (CFI or page).",
     )
@@ -173,7 +223,7 @@ def create_mcp_server(library: Library) -> FastMCP:
             library.session, book_id=book_id, start_anchor=start_anchor,
         )
 
-    @mcp.tool(
+    @tool(
         name="end_reading_session",
         description="End a reading session by uuid. Idempotent: ending an already-ended session returns it unchanged.",
     )
@@ -182,7 +232,7 @@ def create_mcp_server(library: Library) -> FastMCP:
             library.session, uuid=uuid, end_anchor=end_anchor,
         )
 
-    @mcp.tool(
+    @tool(
         name="list_reading_sessions",
         description="List reading sessions for a book.",
     )
@@ -194,28 +244,28 @@ def create_mcp_server(library: Library) -> FastMCP:
             include_archived=include_archived, limit=limit,
         )
 
-    @mcp.tool(
+    @tool(
         name="delete_reading_session",
         description="Soft-delete (archive) or hard-delete a reading session.",
     )
     def delete_reading_session(uuid: str, hard: bool = False) -> dict:
         return delete_reading_session_impl(library.session, uuid=uuid, hard=hard)
 
-    @mcp.tool(
+    @tool(
         name="restore_reading_session",
         description="Restore a soft-deleted reading session.",
     )
     def restore_reading_session(uuid: str) -> dict:
         return restore_reading_session_impl(library.session, uuid=uuid)
 
-    @mcp.tool(
+    @tool(
         name="get_reading_progress",
         description="Get the current reading progress (anchor + percentage) for a book.",
     )
     def get_reading_progress(book_id: int) -> dict:
         return get_reading_progress_impl(library.session, book_id=book_id)
 
-    @mcp.tool(
+    @tool(
         name="set_reading_progress",
         description="Set reading progress for a book. Rejects backward progress unless force=True.",
     )
@@ -237,7 +287,7 @@ def create_mcp_server(library: Library) -> FastMCP:
         get_segment_impl, get_segments_impl,
     )
 
-    @mcp.tool(
+    @tool(
         name="search_book_content",
         description=(
             "FTS5 search within a single book. Returns ranked snippets with "
@@ -253,7 +303,7 @@ def create_mcp_server(library: Library) -> FastMCP:
             limit=limit, advanced=advanced,
         )
 
-    @mcp.tool(
+    @tool(
         name="search_library_content",
         description=(
             "FTS5 search across every book. Same response shape as "
@@ -267,7 +317,7 @@ def create_mcp_server(library: Library) -> FastMCP:
             library.session, query=query, limit=limit, advanced=advanced,
         )
 
-    @mcp.tool(
+    @tool(
         name="get_segment",
         description=(
             "Fetch one BookContent row by (book_id, segment_type, segment_index). "
@@ -280,7 +330,7 @@ def create_mcp_server(library: Library) -> FastMCP:
             segment_type=segment_type, segment_index=segment_index,
         )
 
-    @mcp.tool(
+    @tool(
         name="get_segments",
         description=(
             "Paginated RAG-ready access: return segments for a book with full "
