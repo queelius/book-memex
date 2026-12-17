@@ -1,7 +1,9 @@
 """Content indexer: run an extractor over a File and write BookContent rows.
 
-Atomic per-file reindex: old rows for the file are deleted before new rows
-are inserted. FTS triggers keep book_content_fts in sync automatically.
+Atomic per-file reindex: old rows for the file are deleted and new rows
+inserted inside one SAVEPOINT, so a failed extraction leaves the previous
+rows (and the caller's transaction) intact. FTS triggers keep
+book_content_fts in sync automatically.
 """
 
 from __future__ import annotations
@@ -38,10 +40,23 @@ class ContentIndexer:
         self.session = session
         self.library_path = library_path
 
-    def index_file(self, file_row: File) -> IndexResult:
+    def index_file(self, file_row: File, *, commit: bool = True) -> IndexResult:
         """Extract content from `file_row` and write BookContent rows.
 
-        Deletes any existing BookContent rows for the file first.
+        Replaces any existing BookContent rows for the file. The delete and
+        the inserts run inside a SAVEPOINT: an extractor error rolls back
+        only that savepoint (the file keeps its previous segments) and never
+        the caller's transaction. Before 2026-12 this called
+        ``session.rollback()``, which discarded the whole in-progress import
+        (book, file, extracted text) while ``add_book`` still reported
+        success (audit 2026-12-17, book-A-B1).
+
+        ``commit=True`` (the default, for the reindex commands) commits
+        after a successful index. Callers that own a larger transaction,
+        such as ``ImportService.import_file``, pass ``commit=False``. (With
+        the stdlib sqlite3 driver the caller's transaction must already
+        hold a write, as import_file's does: pysqlite does not emit BEGIN
+        before a SAVEPOINT, so a savepoint opened first ends in a commit.)
         Returns an IndexResult summarizing the outcome.
         """
         try:
@@ -61,34 +76,37 @@ class ContentIndexer:
 
         file_path = self._resolve_path(file_row)
 
-        # Clear existing rows for this file (idempotent reindex).
-        self.session.query(BookContent).filter(
-            BookContent.file_id == file_row.id
-        ).delete(synchronize_session=False)
-        self.session.flush()
-
         segments_written = 0
         statuses: set[str] = set()
         try:
-            for seg in extractor.extract(file_path):
-                row = BookContent(
-                    file_id=file_row.id,
-                    content=seg.text,
-                    segment_type=seg.segment_type,
-                    segment_index=seg.segment_index,
-                    title=seg.title,
-                    anchor=seg.anchor,
-                    start_page=seg.start_page,
-                    end_page=seg.end_page,
-                    extractor_version=extractor.version,
-                    extraction_status=seg.extraction_status,
-                )
-                self.session.add(row)
-                segments_written += 1
-                statuses.add(seg.extraction_status)
+            with self.session.begin_nested():
+                # Clear existing rows for this file (idempotent reindex).
+                self.session.query(BookContent).filter(
+                    BookContent.file_id == file_row.id
+                ).delete(synchronize_session=False)
+                for seg in extractor.extract(file_path):
+                    row = BookContent(
+                        file_id=file_row.id,
+                        content=seg.text,
+                        segment_type=seg.segment_type,
+                        segment_index=seg.segment_index,
+                        title=seg.title,
+                        anchor=seg.anchor,
+                        start_page=seg.start_page,
+                        end_page=seg.end_page,
+                        extractor_version=extractor.version,
+                        extraction_status=seg.extraction_status,
+                    )
+                    self.session.add(row)
+                    segments_written += 1
+                    statuses.add(seg.extraction_status)
+                self.session.flush()
         except Exception as exc:
-            logger.exception("extractor error for file_id=%s", file_row.id)
-            self.session.rollback()
+            logger.warning(
+                "content extraction failed for file_id=%s (%s); previous segments kept",
+                file_row.id, type(exc).__name__,
+            )
+            logger.debug("extractor error detail", exc_info=True)
             return IndexResult(
                 file_id=file_row.id,
                 status="extractor_error",
@@ -97,7 +115,8 @@ class ContentIndexer:
                 detail=str(exc),
             )
 
-        self.session.commit()
+        if commit:
+            self.session.commit()
 
         # Aggregate status: if any segment was ok, treat result as ok; if all
         # segments were no_text_layer, escalate that to the result.

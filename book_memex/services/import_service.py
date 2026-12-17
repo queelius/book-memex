@@ -6,11 +6,13 @@ Handles file copying, deduplication, metadata extraction, and text indexing.
 
 import shutil
 import hashlib
+from enum import Enum
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from datetime import datetime
 import logging
 
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 from PIL import Image
 
@@ -34,12 +36,23 @@ def get_sort_name(name: str) -> str:
     return name
 
 
+class ImportOutcome(str, Enum):
+    """What the last ``ImportService.import_file`` call did."""
+
+    IMPORTED = "imported"                  # new book created
+    ADDED_FORMAT = "added_format"          # new file attached to an existing book
+    DUPLICATE = "duplicate"                # same file already in the library
+    ARCHIVED_DUPLICATE = "archived_duplicate"  # file/book exists but is soft-deleted
+    FAILED = "failed"                      # nothing was added
+
+
 class ImportService:
     """Service for importing books into the library."""
 
     def __init__(self, library_root: Path, session: Session):
         self.library_root = Path(library_root)
         self.session = session
+        self.last_outcome: Optional[ImportOutcome] = None
         self.text_service = TextExtractionService(library_root)
 
         # Create directory structure
@@ -52,6 +65,18 @@ class ImportService:
         """
         Import a single ebook file into the library.
 
+        The whole import (book, file, extracted text, segments) commits as
+        one transaction. If anything fails, nothing is committed, the copy
+        of the file made under ``files/`` is removed, and None is returned.
+        A failed segment extraction does not fail the import; it only
+        leaves the file without segments (audit 2026-12-17, book-A-B1).
+
+        After the call, ``self.last_outcome`` says what happened (an
+        :class:`ImportOutcome`). Re-adding a file of a soft-deleted book
+        returns that book, still archived, with outcome
+        ``ARCHIVED_DUPLICATE`` and a warning; the book is not silently
+        restored (book-A-B20).
+
         Args:
             source_path: Path to source ebook file
             metadata: Metadata dictionary
@@ -62,11 +87,15 @@ class ImportService:
             Book instance or None if import failed
         """
         source_path = Path(source_path)
+        self.last_outcome = None
 
         if not source_path.exists():
             logger.error(f"Source file not found: {source_path}")
+            self.last_outcome = ImportOutcome.FAILED
             return None
 
+        dest_path: Optional[Path] = None
+        created_dest = False
         try:
             # Compute file hash
             file_hash = self._compute_file_hash(source_path)
@@ -74,8 +103,19 @@ class ImportService:
             # Check for duplicate by hash
             existing_file = self.session.query(File).filter_by(file_hash=file_hash).first()
             if existing_file:
-                logger.info(f"Duplicate file detected (hash match): {source_path.name}")
-                return existing_file.book
+                book = existing_file.book
+                if book is not None and book.archived_at is not None:
+                    logger.warning(
+                        "%s is already in the library as a file of soft-deleted "
+                        "book id=%s; it stays archived (restore the book to make "
+                        "it visible again)",
+                        source_path.name, book.id,
+                    )
+                    self.last_outcome = ImportOutcome.ARCHIVED_DUPLICATE
+                else:
+                    logger.info(f"Duplicate file detected (hash match): {source_path.name}")
+                    self.last_outcome = ImportOutcome.DUPLICATE
+                return book
 
             # Generate unique ID for book
             unique_id = self._generate_unique_id(metadata)
@@ -85,14 +125,27 @@ class ImportService:
 
             if existing_book:
                 # Add this file format to existing book
-                logger.info(f"Adding format to existing book: {metadata.get('title')}")
                 book = existing_book
+                if existing_book.archived_at is not None:
+                    logger.warning(
+                        "%s is a new format of soft-deleted book id=%s; the file "
+                        "is added but the book stays archived (restore it to make "
+                        "it visible again)",
+                        source_path.name, existing_book.id,
+                    )
+                    outcome = ImportOutcome.ARCHIVED_DUPLICATE
+                else:
+                    logger.info(f"Adding format to existing book: {metadata.get('title')}")
+                    outcome = ImportOutcome.ADDED_FORMAT
             else:
                 # Create new book
                 book = self._create_book(metadata, unique_id)
+                outcome = ImportOutcome.IMPORTED
 
-            # Copy file to library
+            # Copy file to library. Extraction reads the copy, so it is made
+            # before the commit and removed again if the import fails.
             dest_path = self._get_file_path(file_hash, source_path.suffix)
+            created_dest = not dest_path.exists()
             shutil.copy2(source_path, dest_path)
 
             # Get file metadata from filesystem
@@ -129,14 +182,15 @@ class ImportService:
             if extract_text:
                 self.text_service.extract_and_chunk_all(file, self.session)
 
-                # Run the segment-level content indexer for the newly imported file.
-                # Failures are logged but do not abort the import.
+                # Run the segment-level content indexer for the newly imported
+                # file. It works inside a SAVEPOINT and never commits or rolls
+                # back this transaction; a failure leaves the file unindexed.
                 try:
                     from book_memex.services.content_indexer import ContentIndexer
                     indexer = ContentIndexer(self.session, library_path=self.library_root)
                     primary = book.primary_file
                     if primary is not None:
-                        indexer.index_file(primary)
+                        indexer.index_file(primary, commit=False)
                 except Exception:
                     logger.exception(
                         "content indexing failed for book_id=%s; continuing import",
@@ -144,13 +198,34 @@ class ImportService:
                     )
 
             self.session.commit()
-            logger.info(f"Successfully imported: {metadata.get('title')}")
-            return book
-
         except Exception as e:
             self.session.rollback()
+            self._discard_copy(dest_path, created_dest)
             logger.error(f"Error importing {source_path}: {e}")
+            self.last_outcome = ImportOutcome.FAILED
             return None
+
+        # Defensive: a rollback anywhere above would leave `book` transient
+        # (never written) while the commit silently committed nothing.
+        if not sa_inspect(book).persistent:
+            self._discard_copy(dest_path, created_dest)
+            logger.error(f"Import of {source_path} did not persist; nothing was added")
+            self.last_outcome = ImportOutcome.FAILED
+            return None
+
+        logger.info(f"Successfully imported: {metadata.get('title')}")
+        self.last_outcome = outcome
+        return book
+
+    @staticmethod
+    def _discard_copy(dest_path: Optional[Path], created_dest: bool) -> None:
+        """Remove a library copy this import created, if it created one."""
+        if dest_path is None or not created_dest:
+            return
+        try:
+            dest_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(f"Could not remove partial import copy {dest_path}: {exc}")
 
     def _create_book(self, metadata: Dict[str, Any], unique_id: str) -> Book:
         """Create book record with metadata."""
