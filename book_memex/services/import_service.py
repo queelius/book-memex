@@ -6,6 +6,7 @@ Handles file copying, deduplication, metadata extraction, and text indexing.
 
 import shutil
 import hashlib
+import threading
 from enum import Enum
 from pathlib import Path
 from typing import Optional, List, Dict, Any
@@ -52,13 +53,24 @@ class ImportService:
     def __init__(self, library_root: Path, session: Session):
         self.library_root = Path(library_root)
         self.session = session
-        self.last_outcome: Optional[ImportOutcome] = None
+        # Per thread: the web server shares one Library (and so one
+        # ImportService) across request threads.
+        self._local = threading.local()
         self.text_service = TextExtractionService(library_root)
 
         # Create directory structure
         (self.library_root / 'files').mkdir(parents=True, exist_ok=True)
         (self.library_root / 'covers').mkdir(parents=True, exist_ok=True)
         (self.library_root / 'covers' / 'thumbnails').mkdir(exist_ok=True)
+
+    @property
+    def last_outcome(self) -> Optional[ImportOutcome]:
+        """What this thread's last ``import_file`` call did."""
+        return getattr(self._local, "outcome", None)
+
+    @last_outcome.setter
+    def last_outcome(self, value: Optional[ImportOutcome]) -> None:
+        self._local.outcome = value
 
     def import_file(self, source_path: Path, metadata: Dict[str, Any],
                    extract_text: bool = True, extract_cover: bool = True) -> Optional[Book]:

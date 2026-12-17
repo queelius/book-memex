@@ -46,10 +46,13 @@ class Library:
         self.session = session
         self.import_service = ImportService(library_path, session)
         self.text_service = TextExtractionService(library_path)
-        # What the last add_book call did (an ImportOutcome; see
-        # ImportService.import_file), so callers can tell a new book from a
-        # duplicate or a file of a soft-deleted book.
-        self.last_import_outcome = None
+
+    @property
+    def last_import_outcome(self):
+        """What this thread's last add_book call did (an ImportOutcome; see
+        ImportService.import_file): a new book, an added format, a
+        duplicate, or a file of a soft-deleted book."""
+        return self.import_service.last_outcome
 
     @property
     def db_path(self) -> Path:
@@ -150,7 +153,6 @@ class Library:
             extract_text=extract_text,
             extract_cover=extract_cover
         )
-        self.last_import_outcome = self.import_service.last_outcome
 
         if book:
             # When text extraction is skipped, no books_fts row is created

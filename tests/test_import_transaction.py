@@ -207,3 +207,18 @@ def test_new_format_of_live_book_reports_added_format(lib, tmp_path):
 def test_missing_source_is_failed(lib, tmp_path):
     assert lib.add_book(tmp_path / "nope.txt", {"title": "X"}) is None
     assert lib.last_import_outcome == ImportOutcome.FAILED
+
+
+def test_last_outcome_is_per_thread(lib, tmp_path):
+    import threading
+
+    src = tmp_path / "t.txt"
+    src.write_text("some text " * 50)
+    lib.add_book(src, {"title": "Txt", "creators": ["A"]})
+    assert lib.last_import_outcome == ImportOutcome.IMPORTED
+
+    seen = []
+    t = threading.Thread(target=lambda: seen.append(lib.last_import_outcome))
+    t.start()
+    t.join()
+    assert seen == [None]  # another request thread has its own outcome
