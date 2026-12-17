@@ -1129,18 +1129,32 @@ class TestISBNValidation:
 class TestHTTPErrorHandling:
     """Test HTTP error handling for all import types."""
 
+    @staticmethod
+    def _route_async_clients(handler):
+        """Patch httpx.AsyncClient so every instance uses a MockTransport.
+
+        The URL import streams its download (client.stream), so these tests
+        mock the transport rather than a particular client method.
+        """
+        import httpx
+
+        transport = httpx.MockTransport(handler)
+        orig_init = httpx.AsyncClient.__init__
+
+        def init(self, *a, **k):
+            k["transport"] = transport
+            orig_init(self, *a, **k)
+
+        return patch.object(httpx.AsyncClient, "__init__", init)
+
     def test_url_import_handles_timeout(self, client, temp_library):
         """Test that URL import handles connection timeout gracefully."""
         import httpx
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(side_effect=httpx.TimeoutException("Connection timed out"))
+        def handler(request):
+            raise httpx.TimeoutException("Connection timed out", request=request)
 
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
+        with self._route_async_clients(handler):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/book.pdf"
             })
@@ -1153,20 +1167,7 @@ class TestHTTPErrorHandling:
         """Test that URL import handles 404 responses gracefully."""
         import httpx
 
-        mock_response = MagicMock()
-        mock_response.status_code = 404
-        mock_response.raise_for_status = MagicMock(side_effect=httpx.HTTPStatusError(
-            "Not Found", request=MagicMock(), response=mock_response
-        ))
-
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
-
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
+        with self._route_async_clients(lambda request: httpx.Response(404)):
             response = client.post("/api/books/import/url", json={
                 "url": "https://example.com/nonexistent.pdf"
             })

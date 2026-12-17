@@ -28,6 +28,7 @@ from .services.reading_session_service import ReadingSessionService
 from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
 from .exports.html_safety import json_for_script
+from . import remote_import
 from .web_security import GuardConfig, LocalRequestGuard, LOOPBACK_NAMES, is_loopback_host
 from . import opds
 
@@ -682,31 +683,21 @@ async def import_book(
     """Import a new book file."""
     lib = get_library()
 
-    # Save uploaded file to temp location
-    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.filename).suffix) as tmp:
-        shutil.copyfileobj(file.file, tmp)
-        tmp_path = Path(tmp.name)
-
-    try:
-        # Extract metadata
-        metadata = extract_metadata(str(tmp_path))
-
-        # Import to library
-        book = lib.add_book(
-            tmp_path,
-            metadata=metadata,
-            extract_text=extract_text,
-            extract_cover=extract_cover
+    # Keep the uploaded file's own name (in a private temp dir) so a book
+    # without embedded metadata is titled after it, not after "tmpab12cd",
+    # and untitled uploads no longer merge into one book (book-B-M1).
+    with remote_import.download_dir() as tmp_dir:
+        tmp_path = tmp_dir / remote_import.safe_filename(file.filename, default="upload")
+        with open(tmp_path, "wb") as out:
+            shutil.copyfileobj(file.file, out)
+        book = remote_import.import_local_file(
+            lib, tmp_path, extract_text=extract_text, extract_cover=extract_cover,
+            extractor=extract_metadata,
         )
 
-        if not book:
-            raise HTTPException(status_code=400, detail="Failed to import book")
-
-        return _book_to_response(book)
-
-    finally:
-        # Clean up temp file
-        tmp_path.unlink()
+    if not book:
+        raise HTTPException(status_code=400, detail="Failed to import book")
+    return _book_to_response(book)
 
 
 @app.post("/api/books/import/folder")
@@ -804,7 +795,6 @@ async def import_calibre(request: CalibreImportRequest):
 async def import_from_url(request: URLImportRequest):
     """Import an ebook from a URL."""
     import httpx
-    import re
 
     lib = get_library()
     url = request.url.strip()
@@ -813,74 +803,30 @@ async def import_from_url(request: URLImportRequest):
     if not url.startswith(('http://', 'https://')):
         raise HTTPException(status_code=400, detail="Invalid URL. Must start with http:// or https://")
 
-    # Supported extensions
-    supported_extensions = {'.pdf', '.epub', '.mobi', '.azw', '.azw3', '.txt'}
-
     try:
-        # Download the file
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-
-            # Try to determine filename from Content-Disposition header or URL
-            filename = None
-            content_disposition = response.headers.get('content-disposition', '')
-            if 'filename=' in content_disposition:
-                match = re.search(r'filename[*]?=["\']?([^"\';]+)', content_disposition)
-                if match:
-                    filename = match.group(1)
-
-            if not filename:
-                # Extract from URL path
-                from urllib.parse import urlparse, unquote
-                parsed = urlparse(url)
-                filename = unquote(parsed.path.split('/')[-1])
-
-            if not filename:
-                filename = 'downloaded_book'
-
-            # Check extension
-            ext = Path(filename).suffix.lower()
-            if ext not in supported_extensions:
-                # Try to guess from content-type
-                content_type = response.headers.get('content-type', '')
-                if 'pdf' in content_type:
-                    ext = '.pdf'
-                elif 'epub' in content_type:
-                    ext = '.epub'
-                else:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Unsupported file type. Supported: {', '.join(supported_extensions)}"
-                    )
-                filename = Path(filename).stem + ext
-
-            # Save to temp file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                tmp.write(response.content)
-                tmp_path = Path(tmp.name)
-
-        # Extract metadata and import
-        metadata = extract_metadata(str(tmp_path))
-        book = lib.add_book(
-            tmp_path,
-            metadata=metadata,
-            extract_text=request.extract_text,
-            extract_cover=request.extract_cover
-        )
-
-        # Clean up temp file
-        tmp_path.unlink()
-
-        if not book:
-            raise HTTPException(status_code=400, detail="Failed to import book from URL")
-
-        return _book_to_response(book)
-
+        # Streamed into a private temp dir with a size cap; removed on every
+        # path (book-B-B25).
+        with remote_import.download_dir() as tmp_dir:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+                tmp_path = await remote_import.adownload(url, tmp_dir, client=client)
+            book = remote_import.import_local_file(
+                lib, tmp_path,
+                extract_text=request.extract_text,
+                extract_cover=request.extract_cover,
+                extractor=extract_metadata,
+            )
+    except HTTPException:
+        raise
+    except remote_import.RemoteImportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except httpx.HTTPError as e:
         raise HTTPException(status_code=400, detail=f"Failed to download file: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Import failed: {str(e)}")
+
+    if not book:
+        raise HTTPException(status_code=400, detail="Failed to import book from URL")
+    return _book_to_response(book)
 
 
 @app.post("/api/books/import/opds")
@@ -949,8 +895,8 @@ async def import_from_opds(request: OPDSImportRequest):
 
                     if not acquisition_link:
                         results["failed"] += 1
-                        title_el = entry.find('atom:title', ns) or entry.find('title')
-                        title = title_el.text if title_el is not None else 'Unknown'
+                        title_el = remote_import.find_child(entry, 'atom:title', 'title', ns=ns)
+                        title = (title_el.text or 'Unknown') if title_el is not None else 'Unknown'
                         results["errors"].append(f"No download link found for: {title}")
                         continue
 
@@ -959,34 +905,17 @@ async def import_from_opds(request: OPDSImportRequest):
                         from urllib.parse import urljoin
                         acquisition_link = urljoin(opds_url, acquisition_link)
 
-                    # Download and import
-                    file_response = await client.get(acquisition_link, timeout=60.0)
-                    file_response.raise_for_status()
-
-                    # Determine extension
-                    content_type = file_response.headers.get('content-type', '')
-                    if 'epub' in content_type:
-                        ext = '.epub'
-                    elif 'pdf' in content_type:
-                        ext = '.pdf'
-                    elif 'mobi' in content_type:
-                        ext = '.mobi'
-                    else:
-                        ext = '.epub'  # Default guess
-
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                        tmp.write(file_response.content)
-                        tmp_path = Path(tmp.name)
-
-                    metadata = extract_metadata(str(tmp_path))
-                    book = lib.add_book(
-                        tmp_path,
-                        metadata=metadata,
-                        extract_text=request.extract_text,
-                        extract_cover=request.extract_cover
-                    )
-
-                    tmp_path.unlink()
+                    # Download and import (private temp dir, always removed)
+                    with remote_import.download_dir() as tmp_dir:
+                        tmp_path = await remote_import.adownload(
+                            acquisition_link, tmp_dir, client=client, default_ext='.epub'
+                        )
+                        book = remote_import.import_local_file(
+                            lib, tmp_path,
+                            extract_text=request.extract_text,
+                            extract_cover=request.extract_cover,
+                            extractor=extract_metadata,
+                        )
 
                     if book:
                         results["imported"] += 1
@@ -1000,6 +929,8 @@ async def import_from_opds(request: OPDSImportRequest):
 
         return results
 
+    except HTTPException:
+        raise
     except httpx.HTTPError as e:
         raise HTTPException(status_code=400, detail=f"Failed to fetch OPDS feed: {str(e)}")
     except ET.ParseError as e:
@@ -1010,118 +941,39 @@ async def import_from_opds(request: OPDSImportRequest):
 
 @app.post("/api/books/import/isbn")
 async def import_from_isbn(request: ISBNImportRequest):
-    """Create a book entry from ISBN lookup (metadata only, no file)."""
+    """Create a book entry from ISBN lookup (metadata only, no file).
+
+    Returns the existing book when the ISBN is already in the library (an
+    ``isbn`` identifier row or the canonical ``isbn_<n>`` id), so repeating
+    the request is safe. New books get the canonical id (book-B-B27).
+    """
     import httpx
-    import re
 
     lib = get_library()
-    isbn = re.sub(r'[^0-9X]', '', request.isbn.upper())
+    try:
+        isbn = remote_import.validate_isbn(request.isbn)
+    except remote_import.RemoteImportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
-    if len(isbn) not in (10, 13):
-        raise HTTPException(status_code=400, detail="Invalid ISBN. Must be 10 or 13 digits.")
+    existing = remote_import.find_book_by_isbn(lib.session, isbn)
+    if existing is not None:
+        return _book_to_response(existing)
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            # Try Google Books API first
-            google_url = f"https://www.googleapis.com/books/v1/volumes?q=isbn:{isbn}"
-            response = await client.get(google_url)
-
-            metadata = None
-
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('totalItems', 0) > 0:
-                    volume = data['items'][0]['volumeInfo']
-                    metadata = {
-                        'title': volume.get('title', 'Unknown'),
-                        'subtitle': volume.get('subtitle'),
-                        'authors': volume.get('authors', []),
-                        'publisher': volume.get('publisher'),
-                        'publication_date': volume.get('publishedDate'),
-                        'description': volume.get('description'),
-                        'page_count': volume.get('pageCount'),
-                        'language': volume.get('language'),
-                        'subjects': volume.get('categories', []),
-                        'identifiers': [{'scheme': 'isbn', 'value': isbn}],
-                    }
-
-            # Fallback to Open Library if Google didn't find it
-            if not metadata:
-                ol_url = f"https://openlibrary.org/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data"
-                response = await client.get(ol_url)
-
-                if response.status_code == 200:
-                    data = response.json()
-                    key = f"ISBN:{isbn}"
-                    if key in data:
-                        book_data = data[key]
-                        metadata = {
-                            'title': book_data.get('title', 'Unknown'),
-                            'subtitle': book_data.get('subtitle'),
-                            'authors': [a.get('name') for a in book_data.get('authors', [])],
-                            'publisher': book_data.get('publishers', [{}])[0].get('name') if book_data.get('publishers') else None,
-                            'publication_date': book_data.get('publish_date'),
-                            'page_count': book_data.get('number_of_pages'),
-                            'subjects': [s.get('name') for s in book_data.get('subjects', [])],
-                            'identifiers': [{'scheme': 'isbn', 'value': isbn}],
-                        }
-
-            if not metadata:
-                raise HTTPException(status_code=404, detail=f"No book found for ISBN: {isbn}")
-
-            # Create book entry without a file
-            from .db.models import Book, Author, Subject, Identifier
-            from .services.import_service import get_sort_name
-            import hashlib
-
-            # Generate unique_id based on ISBN
-            unique_id = hashlib.md5(f"isbn:{isbn}".encode()).hexdigest()
-
-            book = Book(
-                unique_id=unique_id,
-                title=metadata['title'],
-                subtitle=metadata.get('subtitle'),
-                publisher=metadata.get('publisher'),
-                publication_date=metadata.get('publication_date'),
-                description=metadata.get('description'),
-                page_count=metadata.get('page_count'),
-                language=metadata.get('language'),
-            )
-
-            # Add authors
-            for author_name in metadata.get('authors', []):
-                if author_name:
-                    author = lib.session.query(Author).filter_by(name=author_name).first()
-                    if not author:
-                        author = Author(name=author_name, sort_name=get_sort_name(author_name))
-                        lib.session.add(author)
-                    book.authors.append(author)
-
-            # Add subjects
-            for subject_name in metadata.get('subjects', []):
-                if subject_name:
-                    subject = lib.session.query(Subject).filter_by(name=subject_name).first()
-                    if not subject:
-                        subject = Subject(name=subject_name)
-                        lib.session.add(subject)
-                    book.subjects.append(subject)
-
-            # Add identifiers
-            for ident in metadata.get('identifiers', []):
-                identifier = Identifier(scheme=ident['scheme'], value=ident['value'])
-                book.identifiers.append(identifier)
-
-            lib.session.add(book)
-            lib.session.commit()
-
-            return _book_to_response(book)
-
+            metadata = await remote_import.alookup_isbn(isbn, client)
     except httpx.HTTPError as e:
         raise HTTPException(status_code=400, detail=f"Failed to lookup ISBN: {str(e)}")
+
+    if not metadata:
+        raise HTTPException(status_code=404, detail=f"No book found for ISBN: {isbn}")
+
+    try:
+        book, _created = remote_import.create_book_from_isbn(lib, isbn, metadata)
     except Exception as e:
-        if isinstance(e, HTTPException):
-            raise
+        lib.session.rollback()
         raise HTTPException(status_code=500, detail=f"ISBN import failed: {str(e)}")
+    return _book_to_response(book)
 
 
 @app.get("/api/books/{book_id}/files/{file_format}")

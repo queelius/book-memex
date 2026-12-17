@@ -96,6 +96,20 @@ def normalize_isbn(isbn: str) -> str:
     return re.sub(r"[^0-9Xx]", "", str(isbn)).upper()
 
 
+#: Metadata key carrying the SHA-256 of the file content when neither the file
+#: nor its OPF names a title or an author (set by extract_metadata).
+IDENTITY_HASH_KEY = "identity_sha256"
+
+#: Prefix of content-derived book ids. Followed by the first 16 hex digits of
+#: the file's SHA-256 (the value stored in ``files.file_hash``).
+CONTENT_ID_PREFIX = "sha256_"
+
+
+def content_unique_id(file_sha256: str) -> str:
+    """The durable id of an untitled, authorless book: its first file's hash."""
+    return f"{CONTENT_ID_PREFIX}{file_sha256[:16].lower()}"
+
+
 def compute_unique_id(metadata: Dict) -> str:
     """The one canonical durable book id.
 
@@ -104,6 +118,9 @@ def compute_unique_id(metadata: Dict) -> str:
 
       - ``isbn_<normalized-isbn>`` when the metadata carries an ISBN
         (hyphens/spaces stripped so formatting variants do not split);
+      - ``sha256_<16 hex>`` of the file content when the metadata carries
+        ``identity_sha256`` (no title and no author came from the file or
+        its OPF, so a name-derived id would merge unrelated files);
       - otherwise the first 16 hex chars of md5 over the canonical
         ``title:creators`` string.
 
@@ -120,6 +137,10 @@ def compute_unique_id(metadata: Dict) -> str:
         norm = normalize_isbn(isbn)
         if norm:
             return f"isbn_{norm}"
+
+    content_hash = metadata.get(IDENTITY_HASH_KEY)
+    if content_hash:
+        return content_unique_id(content_hash)
 
     title = metadata.get("title", "unknown")
     authors = ",".join(metadata.get("creators", ["unknown"]))

@@ -509,7 +509,8 @@ def check(
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     fix: bool = typer.Option(False, "--fix", help="Attempt to fix issues (remove orphan DB entries)"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show all files, not just issues"),
-    identity: bool = typer.Option(False, "--identity", help="Report books whose stored unique_id no longer matches the canonical generator"),
+    identity: bool = typer.Option(False, "--identity", help="Report books whose stored unique_id no longer matches the canonical generator, and books that look like several books merged into one"),
+    verify_hashes: bool = typer.Option(False, "--verify-hashes", help="Re-hash every file (SHA-256) and compare with the stored hash; reads the whole library"),
 ):
     """
     Check library integrity and report issues.
@@ -518,30 +519,33 @@ def check(
     - Missing files: Database entries pointing to non-existent files
     - Orphan files: Files on disk not tracked in database
     - Books without files: Book entries with no associated files
-    - Hash mismatches: Files whose content doesn't match stored hash
+    - Hash mismatches (--verify-hashes): files whose content no longer
+      matches the SHA-256 stored at import (bit rot, edits)
     - Identity drift (--identity): rows whose stored unique_id differs from
-      what the canonical generator would produce today
+      what the canonical generator would produce today, plus books whose
+      files suggest unrelated books were merged into one record
 
     Examples:
         book-memex lib check                    # Check default library
         book-memex lib check ~/my-library       # Check specific library
         book-memex lib check --fix              # Remove orphan DB entries
         book-memex lib check --verbose          # Show all checked files
+        book-memex lib check --verify-hashes    # Also re-hash every file
         book-memex lib check --identity         # Reconcile durable IDs
     """
     from .library_db import Library
-    import hashlib
     import os
 
     library_path = resolve_library_path(library_path)
 
     if identity:
         from .db.models import Book
-        from .ident import compute_unique_id
+        from .ident import CONTENT_ID_PREFIX, compute_unique_id, content_unique_id
 
         lib = Library.open(library_path)
         try:
             mismatches = []
+            merged = []
             for book in lib.session.query(Book).all():
                 meta = {
                     "title": book.title,
@@ -551,8 +555,22 @@ def check(
                     },
                 }
                 expected = compute_unique_id(meta)
+                if book.unique_id.startswith(CONTENT_ID_PREFIX):
+                    # Untitled imports take their id from the first file's hash.
+                    content_ids = {content_unique_id(f.file_hash) for f in book.files}
+                    if book.unique_id in content_ids:
+                        expected = book.unique_id
                 if book.unique_id != expected:
                     mismatches.append((book.id, book.unique_id, expected, book.title))
+
+                # Before the identity fix (book-B-M1), untitled files in one
+                # folder, and every untitled upload, were attached to one book
+                # as extra "formats". Two files of the same format in one book
+                # is the tell-tale sign.
+                formats = [(f.format or "").lower() for f in book.files]
+                dup_formats = sorted({fmt for fmt in formats if formats.count(fmt) > 1})
+                if dup_formats:
+                    merged.append((book.id, book.title, len(formats), dup_formats))
 
             if not mismatches:
                 console.print("[green]✓ All book unique_ids match the canonical generator[/green]")
@@ -568,6 +586,20 @@ def check(
                 console.print(
                     "\n[dim]These are not auto-fixed: changing a unique_id would break "
                     "existing book-memex://book/<id> references in trails and marginalia.[/dim]"
+                )
+
+            if not merged:
+                console.print("[green]✓ No book has two files of the same format[/green]")
+            else:
+                console.print(
+                    f"\n[yellow]{len(merged)} book(s) hold several files of one format; "
+                    f"they may be distinct books merged into one record:[/yellow]"
+                )
+                for bid, title, count, dups in merged:
+                    console.print(f"  • [{bid}] {title}: {count} files ({', '.join(dups)} repeated)")
+                console.print(
+                    "\n[dim]Review them with `book-memex book info <id>`. Nothing is split "
+                    "automatically.[/dim]"
                 )
             return
         finally:
@@ -619,6 +651,24 @@ def check(
                     elif verbose:
                         console.print(f"  [green]✓ {rel_path}[/green]")
 
+        # Re-hash files on request (streams every byte, so opt-in).
+        if verify_hashes:
+            console.print("\n[bold]Verifying file hashes...[/bold]")
+            for f in db_files:
+                file_path = library_path / f.path
+                if not file_path.exists():
+                    continue  # already reported as missing
+                actual = File.compute_hash(file_path)
+                if actual != f.file_hash:
+                    issues["hash_mismatches"].append({
+                        "id": f.id,
+                        "path": f.path,
+                        "book_id": f.book_id,
+                    })
+                    console.print(f"  [red]✗ Hash mismatch: {f.path}[/red]")
+                elif verbose:
+                    console.print(f"  [green]✓ {f.path}[/green]")
+
         # Check for books without files
         console.print("\n[bold]Checking for books without files...[/bold]")
         books_without_files = lib.session.query(Book).filter(
@@ -666,6 +716,8 @@ def check(
         if total_issues > 0 and not fix:
             raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error checking library: {e}[/red]")
         raise typer.Exit(code=1)
@@ -715,19 +767,27 @@ def import_add(
             extracted = extract_metadata(str(file_path))
             metadata.update(extracted)
 
-        # Override with CLI arguments
-        if title:
-            metadata['title'] = title
-        if authors:
-            metadata['creators'] = [a.strip() for a in authors.split(',')]
+        # Override with CLI arguments. Naming the book replaces the
+        # content-hash identity used for untitled files.
+        from .extract_metadata import apply_metadata_overrides
+        apply_metadata_overrides(
+            metadata,
+            title=title,
+            creators=[a.strip() for a in authors.split(',')] if authors else None,
+        )
         if subjects:
             metadata['subjects'] = [s.strip() for s in subjects.split(',')]
         if language:
             metadata['language'] = language
 
-        # Ensure title exists
-        if 'title' not in metadata:
+        # Ensure title exists. With no name at all, the id comes from the
+        # file content so unrelated files with one stem do not merge.
+        if not metadata.get('title'):
             metadata['title'] = file_path.stem
+            if not metadata.get('creators'):
+                from .db.models import File as _File
+                from .ident import IDENTITY_HASH_KEY
+                metadata[IDENTITY_HASH_KEY] = _File.compute_hash(file_path)
 
         # Import book
         book = lib.add_book(
@@ -1035,10 +1095,8 @@ def import_url(
         book-memex import url https://example.com/book.pdf ~/my-library
     """
     import httpx
-    import re
-    import tempfile
     from .library_db import Library
-    from .extract_metadata import extract_metadata
+    from . import remote_import
 
     library_path = resolve_library_path(library_path)
 
@@ -1046,78 +1104,35 @@ def import_url(
         console.print("[red]Error: Invalid URL. Must start with http:// or https://[/red]")
         raise typer.Exit(code=1)
 
-    supported_extensions = {'.pdf', '.epub', '.mobi', '.azw', '.azw3', '.txt'}
-
     try:
         lib = Library.open(library_path)
+        try:
+            console.print(f"Downloading from: {url}")
+            # Streamed into a private temp dir under the original file name;
+            # removed on every path (book-B-B25).
+            with remote_import.download_dir() as tmp_dir:
+                with httpx.Client(follow_redirects=True, timeout=60.0) as client:
+                    tmp_path = remote_import.download(url, tmp_dir, client=client)
+                size_kb = tmp_path.stat().st_size / 1024
+                console.print(f"Downloaded: {tmp_path.name} ({size_kb:.1f} KB)")
+                book = remote_import.import_local_file(
+                    lib, tmp_path, extract_text=not no_text, extract_cover=not no_cover
+                )
 
-        console.print(f"Downloading from: {url}")
+            if book:
+                console.print(f"[green]✓ Imported: {book.title}[/green]")
+                console.print(f"  ID: {book.id}")
+                console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+            else:
+                console.print("[yellow]Import failed or book already exists[/yellow]")
+        finally:
+            lib.close()
 
-        with httpx.Client(follow_redirects=True, timeout=60.0) as client:
-            response = client.get(url)
-            response.raise_for_status()
-
-            # Try to determine filename
-            filename = None
-            content_disposition = response.headers.get('content-disposition', '')
-            if 'filename=' in content_disposition:
-                match = re.search(r'filename[*]?=["\']?([^"\';]+)', content_disposition)
-                if match:
-                    filename = match.group(1)
-
-            if not filename:
-                from urllib.parse import urlparse, unquote
-                parsed = urlparse(url)
-                filename = unquote(parsed.path.split('/')[-1])
-
-            if not filename:
-                filename = 'downloaded_book'
-
-            # Check extension
-            ext = Path(filename).suffix.lower()
-            if ext not in supported_extensions:
-                content_type = response.headers.get('content-type', '')
-                if 'pdf' in content_type:
-                    ext = '.pdf'
-                elif 'epub' in content_type:
-                    ext = '.epub'
-                else:
-                    console.print(f"[red]Error: Unsupported file type. Supported: {', '.join(supported_extensions)}[/red]")
-                    lib.close()
-                    raise typer.Exit(code=1)
-                filename = Path(filename).stem + ext
-
-            # Save to temp file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                tmp.write(response.content)
-                tmp_path = Path(tmp.name)
-
-        console.print(f"Downloaded: {filename} ({len(response.content) / 1024:.1f} KB)")
-
-        # Extract metadata and import
-        metadata = extract_metadata(str(tmp_path))
-        if 'title' not in metadata or not metadata['title']:
-            metadata['title'] = Path(filename).stem
-
-        book = lib.add_book(
-            tmp_path,
-            metadata=metadata,
-            extract_text=not no_text,
-            extract_cover=not no_cover
-        )
-
-        # Clean up temp file
-        tmp_path.unlink()
-
-        if book:
-            console.print(f"[green]✓ Imported: {book.title}[/green]")
-            console.print(f"  ID: {book.id}")
-            console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
-        else:
-            console.print("[yellow]Import failed or book already exists[/yellow]")
-
-        lib.close()
-
+    except typer.Exit:
+        raise
+    except remote_import.RemoteImportError as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(code=1)
     except httpx.HTTPError as e:
         console.print(f"[red]Error downloading file: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1147,10 +1162,11 @@ def import_opds(
     """
     import httpx
     import xml.etree.ElementTree as ET
-    import tempfile
     from urllib.parse import urljoin
     from .library_db import Library
     from .extract_metadata import extract_metadata
+    from .ident import IDENTITY_HASH_KEY
+    from . import remote_import
 
     library_path = resolve_library_path(library_path)
 
@@ -1199,8 +1215,8 @@ def import_opds(
                 task = progress.add_task("[cyan]Importing from OPDS...", total=len(entries))
 
                 for entry in entries:
-                    title_el = entry.find('atom:title', ns) or entry.find('title')
-                    title = title_el.text if title_el is not None else 'Unknown'
+                    title_el = remote_import.find_child(entry, 'atom:title', 'title', ns=ns)
+                    title = (title_el.text or 'Unknown') if title_el is not None else 'Unknown'
                     progress.update(task, description=f"[cyan]Importing: {title[:40]}...")
 
                     try:
@@ -1227,37 +1243,23 @@ def import_opds(
                         if not acquisition_link.startswith(('http://', 'https://')):
                             acquisition_link = urljoin(opds_url, acquisition_link)
 
-                        # Download file
-                        file_response = client.get(acquisition_link, timeout=60.0)
-                        file_response.raise_for_status()
+                        # Download into a private temp dir (always removed).
+                        with remote_import.download_dir() as tmp_dir:
+                            tmp_path = remote_import.download(
+                                acquisition_link, tmp_dir, client=client, default_ext='.epub'
+                            )
+                            metadata = extract_metadata(str(tmp_path))
+                            if title != 'Unknown' and metadata.get(IDENTITY_HASH_KEY):
+                                # The file names nothing: show the feed's title,
+                                # keep the content-derived id.
+                                metadata['title'] = title
 
-                        # Determine extension
-                        content_type = file_response.headers.get('content-type', '')
-                        if 'epub' in content_type:
-                            ext = '.epub'
-                        elif 'pdf' in content_type:
-                            ext = '.pdf'
-                        elif 'mobi' in content_type:
-                            ext = '.mobi'
-                        else:
-                            ext = '.epub'
-
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                            tmp.write(file_response.content)
-                            tmp_path = Path(tmp.name)
-
-                        metadata = extract_metadata(str(tmp_path))
-                        if 'title' not in metadata or not metadata['title']:
-                            metadata['title'] = title
-
-                        book = lib.add_book(
-                            tmp_path,
-                            metadata=metadata,
-                            extract_text=not no_text,
-                            extract_cover=not no_cover
-                        )
-
-                        tmp_path.unlink()
+                            book = lib.add_book(
+                                tmp_path,
+                                metadata=metadata,
+                                extract_text=not no_text,
+                                extract_cover=not no_cover
+                            )
 
                         if book:
                             imported += 1
@@ -1279,6 +1281,8 @@ def import_opds(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except httpx.HTTPError as e:
         console.print(f"[red]Error fetching OPDS feed: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1307,123 +1311,52 @@ def import_isbn(
         book-memex import isbn 0134685997 ~/my-library
     """
     import httpx
-    import re
     from .library_db import Library
-    from .db.models import Book, Author, Subject, Identifier
-    from .services.import_service import get_sort_name
+    from . import remote_import
 
     library_path = resolve_library_path(library_path)
 
-    # Clean ISBN
-    clean_isbn = re.sub(r'[^0-9X]', '', isbn.upper())
-
-    if len(clean_isbn) not in (10, 13):
-        console.print("[red]Error: Invalid ISBN. Must be 10 or 13 digits.[/red]")
+    try:
+        clean_isbn = remote_import.validate_isbn(isbn)
+    except remote_import.RemoteImportError as e:
+        console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
 
     try:
         lib = Library.open(library_path)
+        try:
+            existing = remote_import.find_book_by_isbn(lib.session, clean_isbn)
+            if existing is not None:
+                state = " (archived)" if existing.archived_at is not None else ""
+                console.print(
+                    f"[yellow]Already in library{state}: [{existing.id}] {existing.title}[/yellow]"
+                )
+                return
 
-        console.print(f"Looking up ISBN: {clean_isbn}")
-
-        metadata = None
-
-        with httpx.Client(timeout=15.0) as client:
-            # Try Google Books API first
-            google_url = f"https://www.googleapis.com/books/v1/volumes?q=isbn:{clean_isbn}"
-            response = client.get(google_url)
-
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('totalItems', 0) > 0:
-                    volume = data['items'][0]['volumeInfo']
-                    metadata = {
-                        'title': volume.get('title', 'Unknown'),
-                        'subtitle': volume.get('subtitle'),
-                        'authors': volume.get('authors', []),
-                        'publisher': volume.get('publisher'),
-                        'publication_date': volume.get('publishedDate'),
-                        'description': volume.get('description'),
-                        'page_count': volume.get('pageCount'),
-                        'language': volume.get('language'),
-                        'subjects': volume.get('categories', []),
-                    }
-                    console.print("[dim]Found in Google Books[/dim]")
-
-            # Fallback to Open Library
+            console.print(f"Looking up ISBN: {clean_isbn}")
+            with httpx.Client(timeout=15.0) as client:
+                metadata = remote_import.lookup_isbn(clean_isbn, client)
             if not metadata:
-                ol_url = f"https://openlibrary.org/api/books?bibkeys=ISBN:{clean_isbn}&format=json&jscmd=data"
-                response = client.get(ol_url)
+                console.print(f"[red]Error: No book found for ISBN: {clean_isbn}[/red]")
+                raise typer.Exit(code=1)
 
-                if response.status_code == 200:
-                    data = response.json()
-                    key = f"ISBN:{clean_isbn}"
-                    if key in data:
-                        book_data = data[key]
-                        metadata = {
-                            'title': book_data.get('title', 'Unknown'),
-                            'subtitle': book_data.get('subtitle'),
-                            'authors': [a.get('name') for a in book_data.get('authors', [])],
-                            'publisher': book_data.get('publishers', [{}])[0].get('name') if book_data.get('publishers') else None,
-                            'publication_date': book_data.get('publish_date'),
-                            'page_count': book_data.get('number_of_pages'),
-                            'subjects': [s.get('name') for s in book_data.get('subjects', [])],
-                        }
-                        console.print("[dim]Found in Open Library[/dim]")
+            # Canonical isbn_<n> id, FTS row, identifier row (book-B-B27).
+            book, _created = remote_import.create_book_from_isbn(lib, clean_isbn, metadata)
 
-        if not metadata:
-            console.print(f"[red]Error: No book found for ISBN: {clean_isbn}[/red]")
+            console.print(f"[green]✓ Created: {book.title}[/green]")
+            console.print(f"  ID: {book.id}")
+            if book.authors:
+                console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+            if book.publisher:
+                console.print(f"  Publisher: {book.publisher}")
+            if book.subjects:
+                console.print(f"  Subjects: {', '.join(s.name for s in book.subjects[:5])}")
+            console.print(f"  [dim]Note: This is a metadata-only entry (no file attached)[/dim]")
+        finally:
             lib.close()
-            raise typer.Exit(code=1)
 
-        # Create book entry
-        book = Book(
-            title=metadata['title'],
-            subtitle=metadata.get('subtitle'),
-            publisher=metadata.get('publisher'),
-            publication_date=metadata.get('publication_date'),
-            description=metadata.get('description'),
-            page_count=metadata.get('page_count'),
-            language=metadata.get('language'),
-        )
-
-        # Add authors
-        for author_name in metadata.get('authors', []):
-            if author_name:
-                author = lib.session.query(Author).filter_by(name=author_name).first()
-                if not author:
-                    author = Author(name=author_name, sort_name=get_sort_name(author_name))
-                    lib.session.add(author)
-                book.authors.append(author)
-
-        # Add subjects
-        for subject_name in metadata.get('subjects', []):
-            if subject_name:
-                subject = lib.session.query(Subject).filter_by(name=subject_name).first()
-                if not subject:
-                    subject = Subject(name=subject_name)
-                    lib.session.add(subject)
-                book.subjects.append(subject)
-
-        # Add ISBN identifier
-        identifier = Identifier(scheme='isbn', value=clean_isbn)
-        book.identifiers.append(identifier)
-
-        lib.session.add(book)
-        lib.session.commit()
-
-        console.print(f"[green]✓ Created: {book.title}[/green]")
-        console.print(f"  ID: {book.id}")
-        if book.authors:
-            console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
-        if book.publisher:
-            console.print(f"  Publisher: {book.publisher}")
-        if book.subjects:
-            console.print(f"  Subjects: {', '.join(s.name for s in book.subjects[:5])}")
-        console.print(f"  [dim]Note: This is a metadata-only entry (no file attached)[/dim]")
-
-        lib.close()
-
+    except typer.Exit:
+        raise
     except httpx.HTTPError as e:
         console.print(f"[red]Error looking up ISBN: {e}[/red]")
         raise typer.Exit(code=1)
