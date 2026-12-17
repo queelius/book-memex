@@ -284,7 +284,9 @@ def backup(
     Create a backup of the library.
 
     Creates a compressed archive containing the database and optionally
-    book files and covers.
+    book files and covers. The database is captured with SQLite's backup
+    API, so the copy is consistent even while `serve` or `mcp-serve` is
+    writing.
 
     Examples:
         book-memex lib backup -o library-backup.tar.gz
@@ -292,89 +294,73 @@ def backup(
         book-memex lib backup ~/my-library -o full-backup.tar.gz
     """
     import tarfile
+    import tempfile
     import zipfile
-    import shutil
-    from datetime import datetime
+    from .exports.sqlite_snapshot import snapshot_sqlite
 
     library_path = resolve_library_path(library_path)
+    output = output.expanduser()
 
-    if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+    db_path = library_path / "library.db"
+    files_dir = library_path / "files"
+    covers_dir = library_path / "covers"
+
+    if not db_path.exists():
+        console.print(f"[red]Error: Database not found: {db_path}[/red]")
         raise typer.Exit(code=1)
 
+    # Determine archive type
+    output_str = str(output).lower()
+    is_tar = output_str.endswith('.tar.gz') or output_str.endswith('.tgz')
+    is_zip = output_str.endswith('.zip')
+
+    if not is_tar and not is_zip:
+        console.print("[red]Error: Output must be .tar.gz, .tgz, or .zip[/red]")
+        raise typer.Exit(code=1)
+
+    # An archive written under files/ or covers/ would be swept into itself.
+    out_resolved = output.resolve()
+    for managed in (files_dir, covers_dir):
+        if out_resolved.is_relative_to(managed.resolve()):
+            console.print(f"[red]Error: Output must not be inside {managed}[/red]")
+            raise typer.Exit(code=1)
+
     try:
-        db_path = library_path / "library.db"
-        files_dir = library_path / "files"
-        covers_dir = library_path / "covers"
-
-        if not db_path.exists():
-            console.print(f"[red]Error: Database not found: {db_path}[/red]")
-            raise typer.Exit(code=1)
-
         console.print(f"[cyan]Creating backup of {library_path}...[/cyan]")
-
-        # Determine archive type
-        output_str = str(output).lower()
-        is_tar = output_str.endswith('.tar.gz') or output_str.endswith('.tgz')
-        is_zip = output_str.endswith('.zip')
-
-        if not is_tar and not is_zip:
-            console.print("[red]Error: Output must be .tar.gz, .tgz, or .zip[/red]")
-            raise typer.Exit(code=1)
 
         file_count = 0
         total_size = 0
 
-        if is_tar:
-            with tarfile.open(output, "w:gz") as tar:
-                # Always include database
-                console.print("  Adding database...")
-                tar.add(db_path, arcname="library.db")
-                total_size += db_path.stat().st_size
-                file_count += 1
+        with tempfile.TemporaryDirectory(prefix="book-memex-backup-") as tmpdir:
+            console.print("  Snapshotting database...")
+            snapshot = snapshot_sqlite(db_path, Path(tmpdir) / "library.db")
 
-                # Include files if requested
-                if include_files and files_dir.exists():
-                    console.print("  Adding book files...")
-                    for f in files_dir.rglob("*"):
-                        if f.is_file():
-                            tar.add(f, arcname=f"files/{f.relative_to(files_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
+            members = [(snapshot, "library.db")]
+            if include_files and files_dir.exists():
+                members += [
+                    (f, f"files/{f.relative_to(files_dir)}")
+                    for f in sorted(files_dir.rglob("*")) if f.is_file()
+                ]
+            if include_covers and covers_dir.exists():
+                members += [
+                    (f, f"covers/{f.relative_to(covers_dir)}")
+                    for f in sorted(covers_dir.rglob("*")) if f.is_file()
+                ]
 
-                # Include covers if requested
-                if include_covers and covers_dir.exists():
-                    console.print("  Adding covers...")
-                    for f in covers_dir.rglob("*"):
-                        if f.is_file():
-                            tar.add(f, arcname=f"covers/{f.relative_to(covers_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
-        else:
-            with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
-                # Always include database
-                console.print("  Adding database...")
-                zf.write(db_path, "library.db")
-                total_size += db_path.stat().st_size
-                file_count += 1
-
-                # Include files if requested
-                if include_files and files_dir.exists():
-                    console.print("  Adding book files...")
-                    for f in files_dir.rglob("*"):
-                        if f.is_file():
-                            zf.write(f, f"files/{f.relative_to(files_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
-
-                # Include covers if requested
-                if include_covers and covers_dir.exists():
-                    console.print("  Adding covers...")
-                    for f in covers_dir.rglob("*"):
-                        if f.is_file():
-                            zf.write(f, f"covers/{f.relative_to(covers_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
+            if include_files or include_covers:
+                console.print("  Adding book files and covers...")
+            if is_tar:
+                with tarfile.open(output, "w:gz") as tar:
+                    for src, arcname in members:
+                        tar.add(src, arcname=arcname)
+                        total_size += src.stat().st_size
+                        file_count += 1
+            else:
+                with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
+                    for src, arcname in members:
+                        zf.write(src, arcname)
+                        total_size += src.stat().st_size
+                        file_count += 1
 
         backup_size = output.stat().st_size
 
@@ -383,75 +369,138 @@ def backup(
         console.print(f"  Original size: {total_size / 1024 / 1024:.1f} MB")
         console.print(f"  Backup size: {backup_size / 1024 / 1024:.1f} MB")
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error creating backup: {e}[/red]")
         raise typer.Exit(code=1)
+
+
+def _extract_backup(backup_file: Path, dest: Path) -> None:
+    """Extract a ``lib backup`` archive into ``dest`` without escaping it.
+
+    Tar members go through the ``data`` extraction filter (no absolute paths,
+    no ``..``, no links that leave ``dest``, no device files). Zip members are
+    checked the same way before extraction.
+    """
+    import tarfile
+    import zipfile
+
+    dest_resolved = dest.resolve()
+
+    def _inside(name: str) -> bool:
+        target = (dest_resolved / name).resolve()
+        return target == dest_resolved or target.is_relative_to(dest_resolved)
+
+    name = str(backup_file).lower()
+    if name.endswith(('.tar.gz', '.tgz')):
+        with tarfile.open(backup_file, "r:gz") as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(dest, filter="data")
+            else:  # pragma: no cover - Python without PEP 706 backport
+                members = tar.getmembers()
+                for m in members:
+                    if not (m.isfile() or m.isdir()) or not _inside(m.name):
+                        raise ValueError(f"unsafe archive member: {m.name!r}")
+                tar.extractall(dest, members=members)
+    elif name.endswith('.zip'):
+        with zipfile.ZipFile(backup_file, 'r') as zf:
+            for member in zf.namelist():
+                if not _inside(member):
+                    raise ValueError(f"unsafe archive member: {member!r}")
+            zf.extractall(dest)
+    else:
+        raise ValueError("backup must be a .tar.gz, .tgz or .zip file")
 
 
 @lib_app.command()
 def restore(
     backup_file: Path = typer.Argument(..., help="Backup file to restore (.tar.gz or .zip)"),
     library_path: Path = typer.Argument(..., help="Target library path (will be created)"),
-    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing library"),
+    force: bool = typer.Option(False, "--force", "-f", help="Replace an existing library (the old one is kept as a .bak directory)"),
 ):
     """
     Restore a library from backup.
 
-    Extracts a backup archive to create or restore a library.
+    The archive is extracted into a temporary directory next to the target
+    and its database is checked with `PRAGMA integrity_check` first. Only a
+    backup that passes replaces the target, by rename. With --force, an
+    existing library is renamed to `<name>.bak-<timestamp>` rather than
+    deleted, so a bad restore never loses the current library.
 
     Examples:
         book-memex lib restore backup.tar.gz ~/restored-library
-        book-memex lib restore backup.zip ~/my-library --force   # Overwrite existing
+        book-memex lib restore backup.zip ~/my-library --force   # Replace existing
     """
-    import tarfile
-    import zipfile
     import shutil
+    import tempfile
+    from .exports.sqlite_snapshot import integrity_ok
 
-    if not backup_file.exists():
+    backup_file = backup_file.expanduser()
+    library_path = library_path.expanduser()
+
+    if not backup_file.is_file():
         console.print(f"[red]Error: Backup file not found: {backup_file}[/red]")
         raise typer.Exit(code=1)
 
-    if library_path.exists():
-        if not force:
-            console.print(f"[red]Error: Library path exists: {library_path}[/red]")
-            console.print("[yellow]Use --force to overwrite[/yellow]")
+    target = library_path.resolve()
+    backup_resolved = backup_file.resolve()
+    if backup_resolved.is_relative_to(target):
+        console.print(
+            f"[red]Error: The backup file is inside the target library ({target}).[/red]"
+        )
+        console.print("[yellow]Move the backup outside the library, then restore.[/yellow]")
+        raise typer.Exit(code=1)
+
+    if target.exists() and not force:
+        console.print(f"[red]Error: Library path exists: {library_path}[/red]")
+        console.print("[yellow]Use --force to replace it (the old library is kept as a .bak directory)[/yellow]")
+        raise typer.Exit(code=1)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
+
+    console.print(f"[cyan]Restoring from {backup_file}...[/cyan]")
+    try:
+        _extract_backup(backup_file, staging)
+        ok, detail = integrity_ok(staging / "library.db")
+        if not ok:
+            raise ValueError(detail)
+    except Exception as e:
+        shutil.rmtree(staging, ignore_errors=True)
+        console.print(f"[red]Error restoring backup: {e}[/red]")
+        console.print("[yellow]Nothing was changed.[/yellow]")
+        raise typer.Exit(code=1)
+
+    previous = None
+    if target.exists():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        previous = target.with_name(f"{target.name}.bak-{stamp}")
+        os.rename(target, previous)
+        try:
+            os.rename(staging, target)
+        except OSError as e:
+            os.rename(previous, target)
+            shutil.rmtree(staging, ignore_errors=True)
+            console.print(f"[red]Error restoring backup: {e}[/red]")
+            console.print("[yellow]The existing library was put back unchanged.[/yellow]")
             raise typer.Exit(code=1)
-        else:
-            console.print(f"[yellow]Removing existing library...[/yellow]")
-            shutil.rmtree(library_path)
+    else:
+        os.rename(staging, target)
+
+    console.print(f"\n[green]✓ Library restored to: {library_path}[/green]")
+    if previous is not None:
+        console.print(f"  Previous library kept at: {previous}")
+        console.print("  [dim]Delete it once you have checked the restored library.[/dim]")
 
     try:
-        library_path.mkdir(parents=True, exist_ok=True)
-
-        backup_str = str(backup_file).lower()
-        is_tar = backup_str.endswith('.tar.gz') or backup_str.endswith('.tgz')
-
-        console.print(f"[cyan]Restoring from {backup_file}...[/cyan]")
-
-        if is_tar:
-            with tarfile.open(backup_file, "r:gz") as tar:
-                tar.extractall(library_path)
-        else:
-            with zipfile.ZipFile(backup_file, 'r') as zf:
-                zf.extractall(library_path)
-
-        # Verify database exists
-        db_path = library_path / "library.db"
-        if not db_path.exists():
-            console.print(f"[red]Error: Backup does not contain library.db[/red]")
-            raise typer.Exit(code=1)
-
-        console.print(f"\n[green]✓ Library restored to: {library_path}[/green]")
-
-        # Show stats
         from .library_db import Library
-        lib = Library.open(library_path)
+        lib = Library.open(target)
         book_count = lib.query().count()
         lib.close()
         console.print(f"  Books: {book_count}")
-
     except Exception as e:
-        console.print(f"[red]Error restoring backup: {e}[/red]")
+        console.print(f"[yellow]Restored, but could not open the library: {e}[/yellow]")
         raise typer.Exit(code=1)
 
 
