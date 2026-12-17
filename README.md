@@ -192,8 +192,9 @@ file does not exist; nothing is moved.
   `<target>.bak-<timestamp>`, not deleted.
 - `lib check --verify-hashes` re-reads every file and compares it with the
   hash stored at import. `lib check --identity` reports books whose id no
-  longer matches the generator and books that hold several files of one
-  format (possibly distinct books merged by older imports).
+  longer matches the generator, and books that older imports may have
+  merged: several files of one format, or an author or title such as
+  "home" or "tmp" taken from a file path. Nothing is changed automatically.
 
 ### Exports and privacy
 

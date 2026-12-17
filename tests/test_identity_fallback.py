@@ -136,6 +136,44 @@ def test_lib_check_identity_accepts_content_ids_and_reports_merges(tmp_path):
     assert _rows(lib_path, "SELECT id, unique_id FROM books ORDER BY id") == before
 
 
+def test_lib_check_identity_reports_path_derived_metadata(tmp_path):
+    """Review R5: the old heuristic also merged untitled files of different
+    formats. Such a book has no repeated format, but its author ("home") or
+    title ("tmp") came from a file path, and that is reported."""
+    lib_path = tmp_path / "lib"
+    lib = Library.open(lib_path)
+    try:
+        # Legacy merge across formats: one pdf and one epub on one md5 id.
+        for name in ("a.pdf", "b.epub"):
+            g = tmp_path / name
+            g.write_bytes(b"legacy synthetic " + name.encode())
+            lib.add_book(g, {"title": "Shelf", "creators": ["home"]},
+                         extract_text=False, extract_cover=False)
+        # Legacy untitled upload saved under /tmp.
+        u = tmp_path / "upload.txt"
+        u.write_text("legacy upload")
+        lib.add_book(u, {"title": "tmp", "creators": ["tmp"]},
+                     extract_text=False, extract_cover=False)
+        # A normal book is not reported.
+        n = tmp_path / "normal.txt"
+        n.write_text("normal")
+        lib.add_book(n, {"title": "Home Fires", "creators": ["Real Author"]},
+                     extract_text=False, extract_cover=False)
+    finally:
+        lib.close()
+    before = _rows(lib_path, "SELECT id, unique_id, title FROM books ORDER BY id")
+
+    r = runner.invoke(app, ["lib", "check", str(lib_path), "--identity"])
+    assert r.exit_code == 0, r.output
+    out = " ".join(r.output.split())
+    assert "No book has two files of the same format" in out
+    assert "2 book(s) carry an author or title taken from a file path" in out
+    assert "Shelf: 2 file(s) (epub, pdf); author 'home'" in out
+    assert "tmp: 1 file(s) (txt); author 'tmp', title 'tmp'" in out
+    assert "Home Fires" not in out
+    assert _rows(lib_path, "SELECT id, unique_id, title FROM books ORDER BY id") == before
+
+
 def test_pdf_metadata_does_not_store_source_path(tmp_path):
     pypdf = pytest.importorskip("pypdf")
     writer = pypdf.PdfWriter()

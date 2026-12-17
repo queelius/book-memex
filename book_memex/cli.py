@@ -418,6 +418,18 @@ def _extract_backup(backup_file: Path, dest: Path) -> None:
         raise ValueError("backup must be a .tar.gz, .tgz or .zip file")
 
 
+# Signatures of the pre-fix plaintext path heuristic (book-B-B22, M1): it took
+# the author from the first component of an absolute path and the title from
+# the parent directory, so a file under /home/... was credited to "home" and
+# every untitled upload saved under /tmp was titled and authored "tmp".
+# `lib check --identity` reports books carrying them; nothing is changed.
+_LEGACY_PATH_AUTHORS = frozenset({
+    "home", "tmp", "Users", "mnt", "media", "var", "opt", "srv", "root",
+    "Volumes", "private", "run", "data",
+})
+_LEGACY_PATH_TITLES = frozenset({"tmp"})
+
+
 def _free_backup_name(target: Path) -> Path:
     """``<target>.bak-<timestamp>``, with ``-2``, ``-3``... if that name is taken.
 
@@ -563,8 +575,10 @@ def check(
     - Hash mismatches (--verify-hashes): files whose content no longer
       matches the SHA-256 stored at import (bit rot, edits)
     - Identity drift (--identity): rows whose stored unique_id differs from
-      what the canonical generator would produce today, plus books whose
-      files suggest unrelated books were merged into one record
+      what the canonical generator would produce today, plus books that
+      look like unrelated books merged into one record (two files of one
+      format, or an author/title such as "home" or "tmp" taken from a file
+      path by older imports)
 
     Examples:
         book-memex lib check                    # Check default library
@@ -587,6 +601,7 @@ def check(
         try:
             mismatches = []
             merged = []
+            path_derived = []
             for book in lib.session.query(Book).all():
                 meta = {
                     "title": book.title,
@@ -612,6 +627,20 @@ def check(
                 dup_formats = sorted({fmt for fmt in formats if formats.count(fmt) > 1})
                 if dup_formats:
                     merged.append((book.id, book.title, len(formats), dup_formats))
+
+                # The same heuristic also merged untitled files of *different*
+                # formats, and its signature is in the metadata itself: the
+                # author was the first absolute path component ("home",
+                # "tmp", "Users"...) and every untitled temp-file upload was
+                # titled "tmp".
+                path_authors = sorted(
+                    a.name for a in book.authors if a.name in _LEGACY_PATH_AUTHORS
+                )
+                path_title = book.title in _LEGACY_PATH_TITLES
+                if path_authors or path_title:
+                    path_derived.append(
+                        (book.id, book.title, path_authors, path_title, sorted(set(formats)), len(formats))
+                    )
 
             if not mismatches:
                 console.print("[green]✓ All book unique_ids match the canonical generator[/green]")
@@ -641,6 +670,27 @@ def check(
                 console.print(
                     "\n[dim]Review them with `book-memex book info <id>`. Nothing is split "
                     "automatically.[/dim]"
+                )
+
+            if not path_derived:
+                console.print("[green]✓ No book has a path-derived author or title[/green]")
+            else:
+                console.print(
+                    f"\n[yellow]{len(path_derived)} book(s) carry an author or title taken from a "
+                    f"file path by older imports; they may be misattributed, or several "
+                    f"untitled files merged into one record:[/yellow]"
+                )
+                for bid, title, authors, by_title, fmts, count in path_derived:
+                    signs = [f"author '{a}'" for a in authors]
+                    if by_title:
+                        signs.append(f"title '{title}'")
+                    console.print(
+                        f"  • [{bid}] {title}: {count} file(s) ({', '.join(fmts) or 'none'}); "
+                        f"{', '.join(signs)}"
+                    )
+                console.print(
+                    "\n[dim]Fix the metadata with `book-memex book edit <id>`. The book's id is "
+                    "kept, so existing references stay valid.[/dim]"
                 )
             return
         finally:
