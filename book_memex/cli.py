@@ -60,6 +60,9 @@ def resolve_library_path(library_path: Optional[Path]) -> Path:
             console.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
             raise typer.Exit(code=1)
 
+    # A config value or a quoted argument can carry a literal "~" (book-B-B26).
+    library_path = Path(library_path).expanduser()
+
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -175,7 +178,7 @@ def init(
     """
     from .library_db import Library
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
 
     if library_path.exists() and any(library_path.iterdir()):
         console.print(f"[yellow]Warning: Directory {library_path} already exists and is not empty[/yellow]")
@@ -883,6 +886,8 @@ def import_calibre(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error importing Calibre library: {e}[/red]")
         logger.exception("Calibre import error details:")
@@ -1071,6 +1076,8 @@ def import_folder(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error importing folder: {e}[/red]")
         logger.exception("Folder import error details:")
@@ -1503,10 +1510,13 @@ def sql(
     limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Limit number of rows (overrides LIMIT in query)"),
 ):
     """
-    Execute raw SQL queries against the library database.
+    Execute a read-only SQL query against the library database.
 
-    Only SELECT queries are allowed for safety. This is a power-user feature
-    for advanced filtering, aggregations, and custom reports.
+    The query runs on a read-only connection with an SQLite authorizer that
+    only permits reads (the same runner as the MCP execute_sql tool), so
+    column names such as created_at or updated_at are fine. Only statements
+    starting with SELECT are accepted. --limit caps the rows returned
+    (default 1000).
 
     Available tables: books, authors, subjects, files, covers, tags,
     personal_metadata, marginalia, marginalia_books, books_fts (full-text search)
@@ -1518,7 +1528,7 @@ def sql(
         book-memex query sql "SELECT * FROM books_fts WHERE books_fts MATCH 'python'" --format csv
     """
     import io
-    import sqlite3
+    from .mcp.tools import execute_sql_impl
 
     library_path = resolve_library_path(library_path)
     db_path = library_path / 'library.db'
@@ -1527,73 +1537,44 @@ def sql(
         console.print(f"[red]Error: Database not found at {db_path}[/red]")
         raise typer.Exit(code=1)
 
-    # Security check: only allow SELECT queries
-    query_stripped = query.strip().upper()
-    if not query_stripped.startswith('SELECT'):
-        console.print("[red]Error: Only SELECT queries are allowed[/red]")
-        console.print("[yellow]Use other book-memex commands to modify data[/yellow]")
+    max_rows = 1000 if limit is None else limit
+    if max_rows < 1:
+        console.print("[red]Error: --limit must be at least 1[/red]")
         raise typer.Exit(code=1)
 
-    # Check for potentially dangerous operations even in SELECT context
-    dangerous_patterns = ['DROP', 'DELETE', 'INSERT', 'UPDATE', 'CREATE', 'ALTER', 'ATTACH', 'DETACH']
-    for pattern in dangerous_patterns:
-        if pattern in query_stripped:
-            console.print(f"[red]Error: Query contains disallowed keyword: {pattern}[/red]")
-            raise typer.Exit(code=1)
-
-    # Apply limit if specified
-    if limit is not None and 'LIMIT' not in query_stripped:
-        query = f"{query.rstrip(';')} LIMIT {limit}"
-
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        cursor.execute(query)
-        rows = cursor.fetchall()
-
-        if not rows:
-            console.print("[yellow]No results[/yellow]")
-            conn.close()
-            return
-
-        # Get column names
-        columns = [description[0] for description in cursor.description]
-
-        if format == "json":
-            # JSON output
-            result = [dict(zip(columns, row)) for row in rows]
-            console.print(json.dumps(result, indent=2, default=str))
-
-        elif format == "csv":
-            # CSV output
-            output = io.StringIO()
-            writer = csv.writer(output)
-            writer.writerow(columns)
-            for row in rows:
-                writer.writerow(row)
-            console.print(output.getvalue())
-
-        else:  # table format (default)
-            table = Table(show_header=True, header_style="bold cyan")
-            for col in columns:
-                table.add_column(col)
-
-            for row in rows:
-                table.add_row(*[str(v) if v is not None else "" for v in row])
-
-            console.print(table)
-
-        console.print(f"\n[dim]{len(rows)} row(s) returned[/dim]")
-        conn.close()
-
-    except sqlite3.Error as e:
-        console.print(f"[red]SQL Error: {e}[/red]")
+    # The old keyword denylist rejected valid queries (any column containing
+    # CREATE/UPDATE/DELETE) and ran on a read-write connection (book-B-B12).
+    result = execute_sql_impl(db_path, query, max_rows=max_rows)
+    if "error" in result:
+        console.print(f"[red]SQL Error: {result['error']}[/red]")
         raise typer.Exit(code=1)
-    except Exception as e:
-        console.print(f"[red]Error executing query: {e}[/red]")
-        raise typer.Exit(code=1)
+
+    columns = result["columns"]
+    rows = result["rows"]
+    if not rows:
+        console.print("[yellow]No results[/yellow]")
+        return
+
+    if format == "json":
+        payload = [dict(zip(columns, row)) for row in rows]
+        console.print(json.dumps(payload, indent=2, default=str))
+    elif format == "csv":
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(columns)
+        for row in rows:
+            writer.writerow(row)
+        console.print(output.getvalue())
+    else:  # table format (default)
+        table = Table(show_header=True, header_style="bold cyan")
+        for col in columns:
+            table.add_column(col)
+        for row in rows:
+            table.add_row(*[str(v) if v is not None else "" for v in row])
+        console.print(table)
+
+    note = " (truncated; raise --limit for more)" if result.get("truncated") else ""
+    console.print(f"\n[dim]{len(rows)} row(s) returned{note}[/dim]")
 
 
 @query_app.command(name="list")
@@ -1607,6 +1588,7 @@ def list_books(
     favorite: Optional[bool] = typer.Option(None, "--favorite", "-f", help="Filter by favorite status"),
     reading_status: Optional[str] = typer.Option(None, "--status", "-S", help="Filter by reading status (reading, completed, unread)"),
     view_name: Optional[str] = typer.Option(None, "--view", "-v", help="List books from a named view"),
+    archived: bool = typer.Option(False, "--archived", help="List only archived (soft-deleted) books; restore with `book restore`"),
 ):
     """
     List books in database-backed library with optional filtering.
@@ -1625,10 +1607,15 @@ def list_books(
         book-memex list --status completed        # Completed books
         book-memex list --view favorites          # List from a view
         book-memex list --view "programming"      # List from custom view
+        book-memex query list --archived          # Soft-deleted books
     """
     from .library_db import Library
 
     library_path = resolve_library_path(library_path)
+
+    if archived and view_name:
+        console.print("[red]Error: --archived cannot be combined with --view (views list live books only)[/red]")
+        raise typer.Exit(code=1)
 
     try:
         lib = Library.open(library_path)
@@ -1653,6 +1640,11 @@ def list_books(
         else:
             # Build query with filters
             query = lib.query()
+            if archived:
+                # QueryBuilder hides archived rows; start from them instead
+                # and keep the other filters (book-B-B16).
+                from .db.models import Book as _Book
+                query._query = lib.session.query(_Book).filter(_Book.archived_at.isnot(None))
 
             if author:
                 query = query.filter_by_author(author)
@@ -1674,9 +1666,9 @@ def list_books(
             books = query.all()
 
         if not books:
-            console.print("[yellow]No books found[/yellow]")
+            console.print("[yellow]No archived books[/yellow]" if archived else "[yellow]No books found[/yellow]")
         else:
-            table = Table(title="Books")
+            table = Table(title="Archived books" if archived else "Books")
             table.add_column("ID", style="cyan")
             table.add_column("Title", style="green")
             table.add_column("Authors", style="blue")
@@ -1707,6 +1699,8 @@ def list_books(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing books: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1806,6 +1800,8 @@ def book_info(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error getting book info: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1853,6 +1849,8 @@ def book_status(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error updating status: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1899,6 +1897,8 @@ def book_progress(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error updating progress: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1911,79 +1911,15 @@ def book_open(
     format: Optional[str] = typer.Option(None, "--format", "-f", help="Preferred format (pdf, epub, etc.)"),
 ):
     """
-    Open a book file in the default application.
+    Open a book file in the default application (alias of `book read`).
 
     Examples:
         book-memex book open 42                # Open first available file
         book-memex book open 42 --format pdf   # Open PDF version
     """
-    import subprocess
-    import platform
-    from .library_db import Library
-
-    library_path = resolve_library_path(library_path)
-
-    try:
-        lib = Library.open(library_path)
-        book = lib.get_book(book_id)
-
-        if not book:
-            console.print(f"[yellow]Book {book_id} not found[/yellow]")
-            lib.close()
-            raise typer.Exit(code=1)
-
-        if not book.files:
-            console.print(f"[yellow]Book has no files attached[/yellow]")
-            lib.close()
-            raise typer.Exit(code=1)
-
-        # Find the file to open
-        file_to_open = None
-        if format:
-            for f in book.files:
-                if f.format and f.format.lower() == format.lower():
-                    file_to_open = f
-                    break
-            if not file_to_open:
-                console.print(f"[yellow]No {format} file found for this book[/yellow]")
-                available = ", ".join(f.format for f in book.files if f.format)
-                console.print(f"[dim]Available formats: {available}[/dim]")
-                lib.close()
-                raise typer.Exit(code=1)
-        else:
-            # Prefer PDF, then EPUB, then first available
-            for preferred in ["pdf", "epub", "mobi"]:
-                for f in book.files:
-                    if f.format and f.format.lower() == preferred:
-                        file_to_open = f
-                        break
-                if file_to_open:
-                    break
-            if not file_to_open:
-                file_to_open = book.files[0]
-
-        # Build the full file path
-        file_path = library_path / "files" / file_to_open.path
-        if not file_path.exists():
-            console.print(f"[red]File not found: {file_path}[/red]")
-            lib.close()
-            raise typer.Exit(code=1)
-
-        # Open the file
-        system = platform.system()
-        if system == "Darwin":
-            subprocess.run(["open", str(file_path)])
-        elif system == "Windows":
-            subprocess.run(["start", "", str(file_path)], shell=True)
-        else:  # Linux and others
-            subprocess.run(["xdg-open", str(file_path)])
-
-        console.print(f"[green]Opened: {file_to_open.format} ({book.title})[/green]")
-        lib.close()
-
-    except Exception as e:
-        console.print(f"[red]Error opening book: {e}[/red]")
-        raise typer.Exit(code=1)
+    # This used to be a second copy of `book read` that built
+    # <lib>/files/files/... paths and always failed (book-B-B7).
+    read_book(book_id, library_path, text=False, page=None, format_choice=format)
 
 
 @book_app.command(name="rate")
@@ -2136,10 +2072,13 @@ def book_delete(
 
     try:
         lib = Library.open(library_path)
-        book = lib.get_book(book_id)
+        # A hard delete must reach archived books too; otherwise an archived
+        # book could never be purged from the CLI (book-B-B16).
+        book = lib.get_book(book_id, include_archived=hard)
 
         if not book:
-            console.print(f"[yellow]Book {book_id} not found[/yellow]")
+            hint = " (archived books need --hard)" if lib.get_book(book_id, include_archived=True) else ""
+            console.print(f"[yellow]Book {book_id} not found{hint}[/yellow]")
             lib.close()
             raise typer.Exit(code=1)
 
@@ -2164,14 +2103,60 @@ def book_delete(
                 lib.close()
                 return
 
+        title = book.title
         lib.delete_book(book_id, hard=hard, delete_files=delete_files)
         verb = "Deleted" if hard else "Archived"
-        console.print(f"[green]✓ {verb} book: {book.title}[/green]")
+        console.print(f"[green]✓ {verb} book: {title}[/green]")
+        if not hard:
+            console.print(f"[dim]Undo with: book-memex book restore {book_id}[/dim]")
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error deleting book: {e}[/red]")
+        raise typer.Exit(code=1)
+
+
+@book_app.command(name="restore")
+def book_restore(
+    book_id: int = typer.Argument(..., help="ID of an archived (soft-deleted) book"),
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
+):
+    """
+    Restore a soft-deleted (archived) book.
+
+    Clears archived_at, so the book reappears in listings, search, views
+    and exports with its reading history, notes and files intact.
+    List archived books with `book-memex query list --archived`.
+
+    Example:
+        book-memex book restore 42
+    """
+    from .library_db import Library
+    from .core.soft_delete import restore as _restore_row
+
+    library_path = resolve_library_path(library_path)
+    try:
+        lib = Library.open(library_path)
+        try:
+            book = lib.get_book(book_id, include_archived=True)
+            if book is None:
+                console.print(f"[yellow]Book {book_id} not found[/yellow]")
+                raise typer.Exit(code=1)
+            if book.archived_at is None:
+                console.print(f"[yellow]Book {book_id} is not archived[/yellow]")
+                return
+            _restore_row(lib.session, book)
+            lib.session.commit()
+            console.print(f"[green]✓ Restored book: {book.title}[/green]")
+        finally:
+            lib.close()
+    except typer.Exit:
+        raise
+    except Exception as e:
+        console.print(f"[red]Error restoring book: {e}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2283,6 +2268,8 @@ def book_edit(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error editing book: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2420,6 +2407,8 @@ def book_merge(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error merging books: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2624,6 +2613,8 @@ def book_bulk_edit(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error in bulk edit: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2724,6 +2715,8 @@ def book_similar(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error finding similar books: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2876,6 +2869,8 @@ def book_export(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting book: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2889,43 +2884,59 @@ def purge(
     no_supported_formats: bool = typer.Option(False, "--no-supported-formats", help="Purge books without supported ebook formats (pdf, epub, mobi, azw3)"),
     language: Optional[str] = typer.Option(None, "--language", help="Purge books in this language"),
     format_filter: Optional[str] = typer.Option(None, "--format", help="Purge books with this format only"),
-    unread: bool = typer.Option(False, "--unread", help="Purge unread books only"),
-    max_rating: Optional[int] = typer.Option(None, "--max-rating", help="Purge books with rating <= this (1-5)"),
+    unread: bool = typer.Option(False, "--unread", help="Purge books whose reading status is 'unread'"),
+    max_rating: Optional[int] = typer.Option(None, "--max-rating", help="Purge rated books with rating <= this (1-5)"),
     author: Optional[str] = typer.Option(None, "--author", help="Purge books by this author (partial match)"),
     subject: Optional[str] = typer.Option(None, "--subject", help="Purge books with this subject (partial match)"),
     # Safety options
     dry_run: bool = typer.Option(True, "--dry-run/--execute", help="Show what would be deleted without deleting"),
-    delete_files: bool = typer.Option(False, "--delete-files", help="Also delete associated files from disk")
+    hard: bool = typer.Option(False, "--hard", help="Permanently delete the rows (and their reading history) instead of archiving them"),
+    delete_files: bool = typer.Option(False, "--delete-files", help="With --hard, also delete the books' files and covers from disk"),
 ):
     """
-    Remove books from library based on filtering criteria.
+    Remove books from the library that match filtering criteria.
 
-    By default runs in dry-run mode to show what would be deleted.
-    Use --execute to actually perform the deletion.
-
-    WARNING: This operation cannot be undone!
+    At least one criterion is required. By default this is a dry run.
+    --execute archives the matching books (soft delete: hidden from
+    listings and exports, restorable with `book restore`). Add --hard to
+    delete the rows permanently, and --hard --delete-files to remove
+    their files too.
 
     Examples:
         # Preview books without files
         book-memex book purge ~/my-library --no-files
 
-        # Preview books without supported ebook formats
-        book-memex book purge ~/my-library --no-supported-formats
-
-        # Delete books without files (after confirming)
-        book-memex book purge ~/my-library --no-files --execute
-
-        # Delete books with only unsupported formats
+        # Archive books without supported ebook formats
         book-memex book purge ~/my-library --no-supported-formats --execute
 
-        # Delete unread books with rating <= 2 and their files
-        book-memex book purge ~/my-library --unread --max-rating 2 --execute --delete-files
+        # Permanently delete unread books rated 2 or lower, with their files
+        book-memex book purge ~/my-library --unread --max-rating 2 --execute --hard --delete-files
 
-        # Delete all books in a specific language
+        # Archive all books in a specific language
         book-memex book purge ~/my-library --language fr --execute
     """
     from .library_db import Library
     from rich.table import Table
+
+    library_path = library_path.expanduser()
+    criteria = [
+        no_files, no_supported_formats, language, format_filter, unread,
+        max_rating is not None, author, subject,
+    ]
+    if not any(criteria):
+        # Without a criterion the query is "every live book" (book-B-B8).
+        console.print(
+            "[red]Error: purge needs at least one criterion "
+            "(--no-files, --no-supported-formats, --language, --format, --unread, "
+            "--max-rating, --author, --subject).[/red]"
+        )
+        raise typer.Exit(code=1)
+    if delete_files and not hard:
+        console.print(
+            "[red]Error: --delete-files requires --hard (an archived book keeps its "
+            "files so it can be restored).[/red]"
+        )
+        raise typer.Exit(code=1)
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
@@ -2934,10 +2945,8 @@ def purge(
     try:
         lib = Library.open(library_path)
 
-        # Build filtered query
+        # Build filtered query (live books only).
         query = lib.query()
-
-        # Apply filters
         if language:
             query = query.filter_by_language(language)
         if author:
@@ -2946,23 +2955,21 @@ def purge(
             query = query.filter_by_subject(subject)
         if format_filter:
             query = query.filter_by_format(format_filter)
-        if max_rating is not None:
-            # Get books with rating <= max_rating
-            query = query.filter_by_rating(0, max_rating)
         if unread:
-            # Filter for unread status
-            from .db.models import PersonalMetadata
-            query.query = query.query.join(PersonalMetadata).filter(
-                PersonalMetadata.reading_status == 'unread'
-            )
+            query = query.filter_by_reading_status("unread")
 
         books = query.all()
 
-        # Filter for no files if requested
+        # Rating is filtered here rather than with filter_by_rating, which
+        # would join the personal-metadata table a second time.
+        if max_rating is not None:
+            books = [
+                b for b in books
+                if b.personal is not None and b.personal.rating is not None
+                and b.personal.rating <= max_rating
+            ]
         if no_files:
             books = [b for b in books if len(b.files) == 0]
-
-        # Filter for no supported formats if requested
         if no_supported_formats:
             SUPPORTED_FORMATS = {'pdf', 'epub', 'mobi', 'azw3', 'azw', 'djvu', 'fb2', 'txt'}
             books = [
@@ -2975,8 +2982,8 @@ def purge(
             lib.close()
             return
 
-        # Display what will be purged
-        table = Table(title=f"Books to {'DELETE' if not dry_run else 'purge'} ({len(books)} total)")
+        action = "DELETE" if hard else "archive"
+        table = Table(title=f"Books to {action if not dry_run else 'purge'} ({len(books)} total)")
         table.add_column("ID", style="cyan")
         table.add_column("Title", style="white")
         table.add_column("Authors", style="blue")
@@ -2988,7 +2995,7 @@ def purge(
             files = ", ".join(f.format for f in book.files) or "None"
             table.add_row(
                 str(book.id),
-                book.title[:50],
+                (book.title or "")[:50],
                 authors[:30],
                 files,
                 book.language or "?"
@@ -3001,48 +3008,40 @@ def purge(
 
         if dry_run:
             console.print("\n[yellow]This is a DRY RUN - no changes will be made[/yellow]")
-            console.print("[yellow]Use --execute to actually delete these books[/yellow]")
-            if delete_files:
-                console.print("[yellow]--delete-files will also remove files from disk[/yellow]")
-        else:
-            # Confirm deletion
-            console.print("\n[red]WARNING: This will permanently delete these books![/red]")
+            console.print("[yellow]Use --execute to archive these books (add --hard to delete them)[/yellow]")
+            lib.close()
+            return
+
+        if hard:
+            console.print("\n[red]WARNING: this permanently deletes these books, their "
+                          "reading sessions and reviews.[/red]")
             if delete_files:
                 console.print("[red]This will also DELETE FILES from disk![/red]")
+        else:
+            console.print("\n[yellow]These books will be archived (restore with "
+                          "`book-memex book restore <id>`).[/yellow]")
 
-            confirm = typer.confirm("Are you sure you want to proceed?")
-            if not confirm:
-                console.print("[yellow]Purge cancelled[/yellow]")
-                lib.close()
-                return
+        if not typer.confirm("Are you sure you want to proceed?"):
+            console.print("[yellow]Purge cancelled[/yellow]")
+            lib.close()
+            return
 
-            # Perform deletion
-            deleted_count = 0
-            files_deleted = 0
-            total_size = 0
+        # Library.delete_book handles soft delete, cascades, file and cover
+        # removal, and the books_fts cleanup that a raw session.delete skipped.
+        file_count = sum(len(b.files) for b in books) if delete_files else 0
+        book_ids = [b.id for b in books]
+        for book_id in book_ids:
+            lib.delete_book(book_id, hard=hard, delete_files=delete_files)
 
-            for book in books:
-                # Delete files from disk if requested
-                if delete_files:
-                    for file in book.files:
-                        file_path = library_path / file.path
-                        if file_path.exists():
-                            total_size += file.size_bytes
-                            file_path.unlink()
-                            files_deleted += 1
-
-                # Delete from database
-                lib.session.delete(book)
-                deleted_count += 1
-
-            lib.session.commit()
-
-            console.print(f"\n[green]✓ Deleted {deleted_count} books from database[/green]")
-            if delete_files:
-                console.print(f"[green]✓ Deleted {files_deleted} files ({total_size / (1024**2):.1f} MB)[/green]")
+        verb = "Deleted" if hard else "Archived"
+        console.print(f"\n[green]✓ {verb} {len(book_ids)} books[/green]")
+        if delete_files:
+            console.print(f"[green]✓ Removed up to {file_count} files from disk[/green]")
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error during purge: {e}[/red]")
         import traceback
@@ -3070,27 +3069,43 @@ def note_add(
 
     library_path = resolve_library_path(library_path)
 
+    if book_id < 0:
+        console.print("[red]Error: book id must be positive (or 0 for a collection-level note)[/red]")
+        raise typer.Exit(code=1)
+
     try:
         lib = Library.open(library_path)
-        book_ids = [book_id] if book_id > 0 else None
-        entry_id = lib.add_marginalia(
-            book_ids=book_ids,
-            content=content,
-            highlighted_text=highlight,
-            page_number=page,
-            category=category,
-        )
+        try:
+            # Validate before writing: the service silently skips unknown ids
+            # and would commit a stray collection-level note (book-B-B18).
+            book = None
+            if book_id > 0:
+                book = lib.get_book(book_id)
+                if book is None:
+                    archived = lib.get_book(book_id, include_archived=True) is not None
+                    why = "is archived (restore it first)" if archived else "not found"
+                    console.print(f"[red]Error: book {book_id} {why}; no note was added[/red]")
+                    raise typer.Exit(code=1)
 
-        if book_id > 0:
-            book = lib.get_book(book_id)
-            loc_info = f" (page {page})" if page else ""
-            console.print(f"[green]✓ Added marginalia to '{book.title}'{loc_info}[/green]")
-        else:
-            console.print("[green]✓ Added collection-level marginalia[/green]")
-        console.print(f"  ID: {entry_id}")
+            entry_id = lib.add_marginalia(
+                book_ids=[book_id] if book is not None else None,
+                content=content,
+                highlighted_text=highlight,
+                page_number=page,
+                category=category,
+            )
 
-        lib.close()
+            if book is not None:
+                loc_info = f" (page {page})" if page else ""
+                console.print(f"[green]✓ Added marginalia to '{book.title}'{loc_info}[/green]")
+            else:
+                console.print("[green]✓ Added collection-level marginalia[/green]")
+            console.print(f"  ID: {entry_id}")
+        finally:
+            lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error adding marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3147,6 +3162,8 @@ def note_list(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3192,6 +3209,8 @@ def note_extract(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error extracting marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3236,6 +3255,8 @@ def note_export(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3591,6 +3612,8 @@ def export_html(
         console.print(f"  Open {output_file} in a web browser to view your library")
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to HTML: {e}[/red]")
         import traceback
@@ -4265,6 +4288,8 @@ def read_book(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error viewing book: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4337,6 +4362,8 @@ def review_add(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error adding review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4429,6 +4456,8 @@ def review_list(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing reviews: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4477,6 +4506,8 @@ def review_show(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error showing review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4545,6 +4576,8 @@ def review_edit(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error editing review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4600,6 +4633,8 @@ def review_delete(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error deleting review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4886,7 +4921,7 @@ def tag_list(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -4946,6 +4981,8 @@ def tag_list(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing tags: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4966,7 +5003,7 @@ def tag_tree(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5025,6 +5062,8 @@ def tag_tree(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error displaying tag tree: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5052,7 +5091,7 @@ def tag_add(
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5086,6 +5125,8 @@ def tag_add(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error adding tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5108,7 +5149,7 @@ def tag_remove(
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5136,6 +5177,8 @@ def tag_remove(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error removing tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5157,7 +5200,7 @@ def tag_rename(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5191,6 +5234,8 @@ def tag_rename(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error renaming tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5214,7 +5259,7 @@ def tag_delete(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5265,6 +5310,8 @@ def tag_delete(
         console.print(f"[red]Error: {e}[/red]")
         console.print(f"[yellow]Hint: Use -r flag to delete tag with children[/yellow]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error deleting tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5286,7 +5333,7 @@ def tag_stats(
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Tag
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5348,6 +5395,8 @@ def tag_stats(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error getting tag statistics: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5449,6 +5498,8 @@ def queue_add(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5483,6 +5534,8 @@ def queue_remove(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5519,6 +5572,8 @@ def queue_move(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5850,6 +5905,8 @@ def view_delete(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6142,6 +6199,8 @@ def view_edit(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)

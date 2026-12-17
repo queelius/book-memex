@@ -674,6 +674,21 @@ async def delete_book(
     return {"message": "Book deleted successfully", "hard": True}
 
 
+@app.post("/api/books/{book_id}/restore", response_model=BookResponse)
+def restore_book(book_id: int):
+    """Restore a soft-deleted (archived) book (book-B-B16)."""
+    from .core.soft_delete import restore as _restore_row
+
+    lib = get_library()
+    book = lib.get_book(book_id, include_archived=True)
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+    if book.archived_at is not None:
+        _restore_row(lib.session, book)
+        lib.session.commit()
+    return _book_to_response(book)
+
+
 @app.post("/api/books/import")
 async def import_book(
     file: UploadFile = File(...),
