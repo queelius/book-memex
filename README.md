@@ -77,6 +77,7 @@ pip install .
 
 ```bash
 pip install book-memex[mcp]    # MCP server (FastMCP)
+pip install book-memex[server] # `serve` web UI + reader; also needed by import url|opds|isbn
 pip install book-memex[docs]   # documentation tooling
 pip install book-memex[dev]    # development + test dependencies
 pip install book-memex[all]    # everything
@@ -105,10 +106,15 @@ book-memex serve ~/books
 # visit http://localhost:8000  (reader at /read/{book_id})
 ```
 
-`book-memex serve` binds a loopback host by default. The REST API is
-UNAUTHENTICATED and includes destructive operations, so binding a non-loopback
-host requires an explicit flag and prints a warning. Do not expose it to an
-untrusted network.
+`book-memex serve` binds a loopback host by default (an empty `--host` also
+means `127.0.0.1`). The REST API is UNAUTHENTICATED and includes destructive
+operations, so binding a non-loopback host requires `--allow-remote` and prints
+a warning. Do not expose it to an untrusted network. Without `--allow-remote`
+the server also rejects requests whose `Host` header is not a loopback name
+(DNS rebinding). In both modes a state-changing request (POST, PUT, PATCH,
+DELETE) that carries a foreign `Origin` header is rejected, so other web pages
+cannot drive the API. Clients that send no `Origin` (curl, scripts, e-readers)
+and every GET, including OPDS feeds, are unaffected.
 
 ---
 
@@ -127,7 +133,7 @@ book-memex import add|folder|calibre|isbn|url|opds|arkiv
 book-memex export json|csv|html|html-app|opds|goodreads|calibre|arkiv|echo
 
 # Per-book operations
-book-memex book info|status|progress|open|read|rate|favorite|tag|edit|delete|merge|bulk-edit|similar|export
+book-memex book info|status|progress|open|read|rate|favorite|tag|edit|delete|restore|merge|bulk-edit|similar|export|purge
 book-memex book review add|list|show|edit|delete        # nested: structured reviews
 
 # Notes / marginalia (also available over MCP)
@@ -144,8 +150,9 @@ book-memex view create|list|show|edit|add|remove|set|unset|export|import|delete
 
 # Query
 book-memex query search "<query>"
+book-memex query list [--archived]   # --archived: soft-deleted books only
 book-memex query stats
-book-memex query sql "SELECT ..."
+book-memex query sql "SELECT ..."    # read-only connection, --limit caps rows (default 1000)
 
 # Content extraction / indexing
 book-memex extract
@@ -158,9 +165,43 @@ book-memex config --init
 book-memex config --server-host 127.0.0.1 --server-port 8080 --library-path ~/books
 
 # Servers
-book-memex serve [LIBRARY]          # FastAPI web UI + reader
+book-memex serve [LIBRARY]          # FastAPI web UI + reader (needs the server extra)
 book-memex mcp-serve [LIBRARY_PATH] # MCP server over stdio
 ```
+
+The configuration file is `$XDG_CONFIG_HOME/book-memex/config.json`
+(default `~/.config/book-memex/config.json`). An existing pre-rename
+`~/.config/ebk/config.json` or `~/.ebk/config.json` is still used when the new
+file does not exist; nothing is moved.
+
+### Deleting, restoring and backing up
+
+- `book delete <id>` archives a book (soft delete): it disappears from
+  listings, search, views, exports and OPDS, but keeps its files, notes and
+  reading history. `book restore <id>` brings it back; `query list --archived`
+  lists archived books. `book delete <id> --hard` removes the row for good
+  (`--delete-files` also removes its files).
+- `book purge` needs at least one filter (`--no-files`, `--language`,
+  `--unread`, `--max-rating`, ...). It is a dry run by default; `--execute`
+  archives the matches, `--execute --hard` deletes them.
+- `lib backup` snapshots `library.db` through the SQLite backup API, so a
+  backup taken while `serve` or `mcp-serve` is writing is still consistent.
+- `lib restore <backup> <target>` extracts into a temporary directory next
+  to the target and checks the database before touching anything. An
+  existing target needs `--force` and is renamed to
+  `<target>.bak-<timestamp>`, not deleted.
+- `lib check --verify-hashes` re-reads every file and compares it with the
+  hash stored at import. `lib check --identity` reports books whose id no
+  longer matches the generator and books that hold several files of one
+  format (possibly distinct books merged by older imports).
+
+### Exports and privacy
+
+`export echo --view <name>` writes only the view's books and never includes
+`library.db` (the database holds every book). Archived books and notes that
+only point at archived books are left out of `html-app`, `html`, `json`,
+views and OPDS. `export arkiv` is the interchange format: it keeps every
+live note, with links to archived books removed.
 
 ---
 
@@ -247,8 +288,9 @@ hits = lib.search("title:python rating:>=4")
 
 ## Architecture
 
-See [CLAUDE.md](CLAUDE.md) for the full package map. In brief: `cli.py` (Typer
-router) and `server.py` (FastAPI) delegate to `services/`; `library_db.py` holds
+See [CLAUDE.md](CLAUDE.md) for the full package map. In brief: `cli.py` (Typer)
+and `server.py` (FastAPI) are large and still hold some logic, with shared
+pieces in `services/`, `remote_import.py` and `web_security.py`; `library_db.py` holds
 the `Library` class and fluent query API; `core/` has DB-free building blocks
 (URIs, soft delete, FTS5 sanitizer); `db/` holds the ORM, session setup, and
 migrations; `exports/` has one exporter per target. The library directory contains

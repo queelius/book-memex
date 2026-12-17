@@ -74,6 +74,8 @@ mcp = [
 server = [
     "fastapi>=0.100.0",
     "python-multipart>=0.0.6",  # required for FastAPI form endpoints
+    "uvicorn>=0.23.0",  # `book-memex serve` runs the app under uvicorn
+    "httpx>=0.24.0",  # URL / OPDS / ISBN imports (REST and CLI)
 ]
 
 # Book-similarity utilities
