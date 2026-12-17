@@ -31,6 +31,30 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _import_headline(outcome, book) -> str:
+    """First line printed after a single-file import.
+
+    ``Library.add_book`` returns the existing book for a duplicate, so the
+    import outcome, not the return value, says whether anything was
+    imported. Re-adding a file of a soft-deleted book leaves that book
+    archived (audit 2026-12-17, book-A-B20).
+    """
+    from rich.markup import escape
+    from .services.import_service import ImportOutcome
+
+    title = escape(book.title or "")
+    if outcome == ImportOutcome.ARCHIVED_DUPLICATE:
+        return (
+            f"[yellow]! Book is archived (soft-deleted): {title}. "
+            "Restore it to make it visible again.[/yellow]"
+        )
+    if outcome == ImportOutcome.DUPLICATE:
+        return f"[yellow]○ Already in the library: {title}[/yellow]"
+    if outcome == ImportOutcome.ADDED_FORMAT:
+        return f"[green]✓ Added a format to: {title}[/green]"
+    return f"[green]✓ Imported: {title}[/green]"
+
+
 def resolve_library_path(library_path: Optional[Path]) -> Path:
     """
     Resolve library path with config fallback.
@@ -689,7 +713,7 @@ def import_add(
         )
 
         if book:
-            console.print(f"[green]✓ Imported: {book.title}[/green]")
+            console.print(_import_headline(lib.last_import_outcome, book))
             console.print(f"  ID: {book.id}")
             console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
             console.print(f"  Files: {len(book.files)}")
