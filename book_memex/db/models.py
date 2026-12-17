@@ -15,7 +15,7 @@ from sqlalchemy import (
     DateTime, ForeignKey, Table, UniqueConstraint, Index, JSON
 )
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship
+from sqlalchemy.orm import backref, relationship
 from sqlalchemy.ext.hybrid import hybrid_property
 
 from book_memex.core import uri as _uri
@@ -747,8 +747,14 @@ class Review(Base):
     created_at = Column(DateTime, default=utc_now, nullable=False)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
 
-    # Relationship
-    book = relationship('Book', backref='reviews')
+    # Relationship. Reviews belong to their book: deleting the book deletes
+    # them (the default save-update cascade nulled the NOT NULL book_id
+    # instead, so hard delete and merge failed for any reviewed book; audit
+    # 2026-12-17, book-A-B4). Merges move them first (services/book_merge).
+    book = relationship(
+        'Book',
+        backref=backref('reviews', cascade='all, delete-orphan', passive_deletes=True),
+    )
 
     __table_args__ = (
         Index('idx_review_book', 'book_id'),

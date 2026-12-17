@@ -311,6 +311,10 @@ def _merge_book(session: Session, source: Book, target_id: int):
             if sp.favorite:
                 tp.favorite = True
 
+    # Reviews and view overrides are authored data (book-A-B4).
+    from book_memex.services.book_merge import move_reviews_and_view_overrides
+    move_reviews_and_view_overrides(session, source.id, target_id)
+
     # Expire source so its now-stale child collections don't drive a cascade
     # delete of the rows we just reassigned, then delete the source row.
     session.expire(source)

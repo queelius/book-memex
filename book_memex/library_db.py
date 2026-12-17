@@ -951,6 +951,9 @@ class Library:
         - Scalar fields: Keep primary's value, fallback to secondary if empty
         - Relationships (authors, subjects, tags): Union of all
         - Files/covers: Move all to primary
+        - Reviews and view overrides: Move to primary (a view override the
+          primary already has in that view wins; it gains fields only the
+          secondary had set)
         - Personal metadata: Keep higher rating, combine dates
 
         Args:
@@ -1128,6 +1131,10 @@ class Library:
             for entry in list(secondary.marginalia):
                 if primary not in entry.books:
                     entry.books.append(primary)
+
+            # Reviews and view overrides are authored data (book-A-B4).
+            from .services.book_merge import move_reviews_and_view_overrides
+            move_reviews_and_view_overrides(self.session, secondary.id, primary.id)
 
             # Expire secondary so ORM doesn't cascade delete moved items
             self.session.expire(secondary)
