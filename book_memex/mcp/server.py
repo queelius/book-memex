@@ -292,54 +292,69 @@ def create_mcp_server(library: Library) -> FastMCP:
         description=(
             "FTS5 search within a single book. Returns ranked snippets with "
             "an anchor and a pre-built URI fragment. Safe against FTS5 operator "
-            "injection by default (advanced=True opts into raw FTS5 syntax)."
+            "injection by default (advanced=True opts into raw FTS5 syntax). "
+            "Soft-deleted books return no hits unless include_archived=True."
         ),
     )
     def search_book_content(
         book_id: int, query: str, limit: int = 20, advanced: bool = False,
+        include_archived: bool = False,
     ) -> list:
         return search_book_content_impl(
             library.session, book_id=book_id, query=query,
-            limit=limit, advanced=advanced,
+            limit=limit, advanced=advanced, include_archived=include_archived,
         )
 
     @tool(
         name="search_library_content",
         description=(
             "FTS5 search across every book. Same response shape as "
-            "search_book_content; results include book_uri per hit."
+            "search_book_content; results include book_uri per hit. "
+            "Soft-deleted books are excluded unless include_archived=True."
         ),
     )
     def search_library_content(
         query: str, limit: int = 20, advanced: bool = False,
+        include_archived: bool = False,
     ) -> list:
         return search_library_content_impl(
             library.session, query=query, limit=limit, advanced=advanced,
+            include_archived=include_archived,
         )
 
     @tool(
         name="get_segment",
         description=(
             "Fetch one BookContent row by (book_id, segment_type, segment_index). "
-            "Returns the full segment text, anchor, and extractor version."
+            "Returns the full segment text, anchor, and extractor version. "
+            "Soft-deleted books are not found unless include_archived=True."
         ),
     )
-    def get_segment(book_id: int, segment_type: str, segment_index: int) -> dict:
+    def get_segment(
+        book_id: int, segment_type: str, segment_index: int,
+        include_archived: bool = False,
+    ) -> dict:
         return get_segment_impl(
             library.session, book_id=book_id,
             segment_type=segment_type, segment_index=segment_index,
+            include_archived=include_archived,
         )
 
     @tool(
         name="get_segments",
         description=(
             "Paginated RAG-ready access: return segments for a book with full "
-            "text, ordered by segment_index. Use limit + offset to paginate."
+            "text, ordered by segment_index. Use limit + offset to paginate. "
+            "Empty for a soft-deleted book unless include_archived=True."
         ),
     )
-    def get_segments(book_id: int, limit: int = 50, offset: int = 0) -> list:
+    def get_segments(
+        book_id: int, limit: int = 50, offset: int = 0,
+        include_archived: bool = False,
+    ) -> list:
         return get_segments_impl(
             library.session, book_id=book_id, limit=limit, offset=offset,
+            include_archived=include_archived,
         )
 
     return mcp
