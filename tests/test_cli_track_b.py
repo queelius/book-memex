@@ -138,13 +138,34 @@ def test_query_sql_limit_and_read_only(lib4):
     r = runner.invoke(app, ["query", "sql", "SELECT id FROM books", str(path), "--limit", "1",
                             "--format", "csv"])
     assert r.exit_code == 0, r.output
-    assert "1 row(s) returned (truncated" in r.output
+    assert "1 row(s) returned" in r.stdout
+    # The cut-off is announced on stderr, so `--format csv > file` is never
+    # truncated silently.
+    assert "output stopped at 1 row(s)" in r.stderr
+    assert "output stopped" not in r.stdout
+
+    r = runner.invoke(app, ["query", "sql", "SELECT id FROM books", str(path), "--format", "csv"])
+    assert r.exit_code == 0, r.output
+    assert "output stopped" not in r.output
 
     for stmt in ("DELETE FROM books", "SELECT 1; DELETE FROM books",
                  "UPDATE books SET title = 'x'"):
         r = runner.invoke(app, ["query", "sql", stmt, str(path)])
         assert r.exit_code == 1
     assert _rows(path, "SELECT COUNT(*) FROM books") == [(4,)]
+
+
+def test_query_sql_can_query_fts_tables(lib4):
+    """The docstring's own books_fts MATCH example must run (review R1):
+    FTS5's constructor reads PRAGMA data_version, which the read-only
+    authorizer has to admit."""
+    path, _ = lib4
+    r = runner.invoke(app, ["query", "sql",
+                            "SELECT title FROM books_fts WHERE books_fts MATCH 'unread'",
+                            str(path), "--format", "json"])
+    assert r.exit_code == 0, r.output
+    data = json.loads(r.output[: r.output.rindex("]") + 1])
+    assert sorted(row["title"] for row in data) == ["Unread High", "Unread Low"]
 
 
 # --- lib check --verify-hashes (B15) -------------------------------------

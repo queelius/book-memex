@@ -18,6 +18,8 @@ install(show_locals=True)
 
 # Initialize Rich Console
 console = Console()
+# Warnings that must not end up in redirected command output.
+err_console = Console(stderr=True)
 
 # Configure logging to use Rich's RichHandler. Logs go to stderr: stdout is
 # reserved for command output, and for `mcp-serve` it is the JSON-RPC channel,
@@ -1507,7 +1509,7 @@ def sql(
     query: str = typer.Argument(..., help="SQL query to execute (SELECT only)"),
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     format: str = typer.Option("table", "--format", "-f", help="Output format: table, json, csv"),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Limit number of rows (overrides LIMIT in query)"),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Maximum rows to return (default 1000). A LIMIT in the query still applies; a warning goes to stderr when rows are cut off"),
 ):
     """
     Execute a read-only SQL query against the library database.
@@ -1516,7 +1518,8 @@ def sql(
     only permits reads (the same runner as the MCP execute_sql tool), so
     column names such as created_at or updated_at are fine. Only statements
     starting with SELECT are accepted. --limit caps the rows returned
-    (default 1000).
+    (default 1000); when the cap cuts rows off, a warning goes to stderr, so
+    a redirected `--format csv > file` export is never cut short silently.
 
     Available tables: books, authors, subjects, files, covers, tags,
     personal_metadata, marginalia, marginalia_books, books_fts (full-text search)
@@ -1573,8 +1576,12 @@ def sql(
             table.add_row(*[str(v) if v is not None else "" for v in row])
         console.print(table)
 
-    note = " (truncated; raise --limit for more)" if result.get("truncated") else ""
-    console.print(f"\n[dim]{len(rows)} row(s) returned{note}[/dim]")
+    console.print(f"\n[dim]{len(rows)} row(s) returned[/dim]")
+    if result.get("truncated"):
+        err_console.print(
+            f"[yellow]Warning: output stopped at {len(rows)} row(s) (--limit); "
+            f"the query has more. Raise --limit to get them.[/yellow]"
+        )
 
 
 @query_app.command(name="list")
