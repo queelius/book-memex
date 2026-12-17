@@ -89,7 +89,8 @@ The bundle contains:
 - `README.md`: a description of the bundle and the command to import it again.
 
 The directory form is canonical; `.zip` and `.tar.gz` are the same directory
-packed for sharing. Soft-deleted (archived) records are not exported.
+packed for sharing. Soft-deleted (archived) records are not exported. A live
+note linked to an archived book keeps its text but loses that link.
 
 ### Single-file HTML app
 
@@ -100,7 +101,8 @@ book-memex export html-app ~/my-library ~/library.html
 One portable `.html` file containing a vendored copy of sql.js, a gzipped copy of
 the database (FTS tables stripped), and hash-based routing, so deep links and the
 back button work. It makes no network requests and opens in any modern browser.
-Archived records are excluded.
+Archived records are excluded, as are notes and reading sessions that belong
+only to archived books.
 
 ### HTML catalog
 
@@ -160,7 +162,9 @@ book-memex export echo ~/my-library ~/archive/ --view favorites --no-db
 ```
 
 A durable, self-describing directory: a `README.md`, `books.jsonl`, an optional
-copy of `library.db`, `covers/`, and `by-author/` Markdown indexes.
+snapshot of `library.db`, `covers/`, and `by-author/` Markdown indexes. With
+`--view` only the view's books are written and `library.db` is never included,
+since the database holds every book.
 
 ### A single book
 
@@ -182,6 +186,11 @@ book-memex lib backup ~/my-library -o ~/backups/db-only.zip --db-only
 book-memex lib restore ~/backups/library.tar.gz ~/restored-library
 book-memex lib restore ~/backups/library.tar.gz ~/my-library --force
 ```
+
+The database is snapshotted through the SQLite backup API, so a running
+`serve` or `mcp-serve` does not tear it. `lib restore` checks the backup before
+it touches anything; with `--force`, the library it replaces is kept as
+`<name>.bak-<timestamp>`. A backup stored inside the target library is refused.
 
 Use `lib backup` for a byte-for-byte restore of one library; use `export arkiv`
 for a durable, tool-independent record of your books and annotations that other

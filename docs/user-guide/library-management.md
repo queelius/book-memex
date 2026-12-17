@@ -26,12 +26,27 @@ and `book_content_fts` (segments).
 book-memex lib init ~/my-library               # create
 book-memex lib migrate ~/my-library --check    # list pending schema migrations
 book-memex lib migrate ~/my-library            # apply them (also done on open)
-book-memex lib check ~/my-library              # missing/orphan files, hash mismatches
+book-memex lib check ~/my-library              # missing/orphan files, books without files
+book-memex lib check ~/my-library --verify-hashes  # also re-hash every file
 book-memex lib check ~/my-library --fix        # remove orphan DB entries
-book-memex lib check ~/my-library --identity   # durable-ID drift report
+book-memex lib check ~/my-library --identity   # durable-ID drift and merge report
 book-memex lib backup ~/my-library -o backup.tar.gz
 book-memex lib restore backup.tar.gz ~/restored-library
+book-memex lib restore backup.tar.gz ~/my-library --force   # old library kept as .bak
 ```
+
+`lib backup` snapshots the database through the SQLite backup API, so a backup
+taken while `serve` or `mcp-serve` is writing is still consistent. `lib
+restore` extracts into a temporary directory next to the target and checks the
+database with `PRAGMA integrity_check` before it touches anything. With
+`--force`, an existing library is renamed to `<name>.bak-<timestamp>`, never
+deleted; delete that directory yourself once the restored library looks right.
+A backup stored inside the target library is refused.
+
+`lib check --identity` changes nothing. It lists books whose stored id no
+longer matches the generator, and books that older imports may have merged:
+two files of one format, or an author or title such as `home` or `tmp` that
+was taken from a file path.
 
 Migrations run automatically whenever a library is opened, so `lib migrate` is
 mostly useful for checking the schema version.
@@ -62,28 +77,35 @@ Positions inside a book are URI fragments on the book, not separate records:
 ## Soft delete
 
 Deleting is non-destructive by default. `book-memex book delete 42` sets the
-book's `archived_at` timestamp: it disappears from default listings and
-searches and is left out of arkiv and HTML-app exports, but its files, reading sessions, ratings, identifiers, and marginalia
-are kept, and its URI still resolves (for example through the MCP `get_record`
-tool). Physical removal is opt-in:
+book's `archived_at` timestamp: it disappears from default listings, search,
+views, OPDS and every export, but its files, reading sessions, ratings,
+identifiers, and marginalia are kept, and its URI still resolves (for example
+through the MCP `get_record` tool). Physical removal is opt-in:
 
 ```bash
 book-memex book delete 42                  # archive (soft delete)
+book-memex query list --archived           # list archived books
+book-memex book restore 42                 # bring an archived book back
 book-memex book delete 42 --hard           # remove the row and its children
 book-memex book delete 42 --delete-files   # remove the row and unlink files
 ```
 
-!!! note
-    `book delete` only finds active books, so an already-archived book cannot
-    currently be hard-deleted with `book delete --hard`. Decide on `--hard` up
-    front, or use the REST API (`DELETE /api/books/{id}?hard=true`), which does
-    find archived books.
+`book delete --hard` also works on a book that is already archived. The REST
+API offers the same: `DELETE /api/books/{id}` (add `?hard=true` to delete for
+good) and `POST /api/books/{id}/restore`.
+
+Notes that point only at archived books are left out of published exports
+(`html-app`, `html`, `json`); `export arkiv` keeps the note text and drops the
+link to the archived book. Collection notes (not linked to any book) are always
+exported.
 
 Marginalia and reading sessions follow the same rule through the REST API and
 MCP tools (archive by default, `hard=true` to delete, plus `restore`).
 
-`book-memex book purge` is different: it is a bulk, physical delete by filter
-criteria, and it is a dry run unless you pass `--execute`.
+`book-memex book purge` works on many books at once by filter criteria. It
+needs at least one criterion, is a dry run unless you pass `--execute`, and
+archives by default; `--hard` deletes the rows and `--hard --delete-files`
+also removes the files. See [Batch Operations](../advanced/batch-operations.md#purging).
 
 ## Tags
 

@@ -34,7 +34,7 @@ book-memex --install-completion
 | `book-memex reindex-content (--book ID or --all) -L LIB` | Re-extract segment content (`book_content` / `book_content_fts`). |
 | `book-memex reindex-metadata (--book ID or --all) -L LIB` | Rebuild the `books_fts` metadata index (title/description). |
 
-`serve` options: `--host`, `--port`, `--reload`, `--no-open`, `--allow-remote`.
+`serve` options: `--host`, `--port`, `--reload`, `--no-open`, `--allow-remote`. An empty `--host` means `127.0.0.1`.
 
 ## `lib`: library lifecycle
 
@@ -43,8 +43,8 @@ book-memex --install-completion
 | `lib init LIBRARY_PATH` | Create a new library (`library.db`, `files/`, `covers/`). |
 | `lib migrate [LIBRARY_PATH]` | Apply pending schema migrations. `--check` lists pending ones, `--version` shows the schema version. |
 | `lib backup [LIBRARY_PATH] -o FILE` | Write a `.tar.gz` or `.zip` backup. `--db-only` skips book files, `--no-covers` skips covers. |
-| `lib restore BACKUP_FILE LIBRARY_PATH` | Restore a backup into a (new) library directory. `--force` overwrites. |
-| `lib check [LIBRARY_PATH]` | Report missing files, orphan files, books without files, and hash mismatches. `--fix` removes orphan DB entries; `--identity` reports books whose stored `unique_id` no longer matches the canonical generator. |
+| `lib restore BACKUP_FILE LIBRARY_PATH` | Restore a backup. The archive is extracted next to the target and its database checked before anything changes. `--force` replaces an existing library, which is kept as `<name>.bak-<timestamp>`. |
+| `lib check [LIBRARY_PATH]` | Report missing files, orphan files, and books without files. `--verify-hashes` re-hashes every file and reports mismatches; `--fix` removes orphan DB entries; `--identity` reports books whose stored `unique_id` no longer matches the canonical generator and books that older imports may have merged. |
 
 ```bash
 book-memex lib init ~/my-library
@@ -80,7 +80,7 @@ All export commands take `LIBRARY_PATH OUTPUT` (both required).
 | `export csv LIB OUT` | CSV metadata. `--view`. |
 | `export goodreads LIB OUT` | Goodreads-importable CSV. `--view`. |
 | `export calibre LIB OUT` | Calibre-compatible CSV. `--view`. |
-| `export echo LIB OUT_DIR` | ECHO-style durable archive directory. `--view`, `--no-db`, `--owner`. |
+| `export echo LIB OUT_DIR` | ECHO-style durable archive directory. `--view` (never includes `library.db`), `--no-db`, `--owner`. |
 
 See [Import/Export](import-export.md) for details.
 
@@ -94,15 +94,16 @@ See [Import/Export](import-export.md) for details.
 | `book rate BOOK_ID [LIB] --rating N` | Rate 0-5 stars. |
 | `book favorite BOOK_ID [LIB]` | Mark as favorite; `--unfavorite` to clear. |
 | `book tag BOOK_ID [LIB] --tags a,b` | Add (or `--remove`) personal tags on one book. |
-| `book open BOOK_ID [LIB]` | Open the file in the default application. `--format pdf`. |
+| `book open BOOK_ID [LIB]` | Alias of `book read`: open the file in the default application. `--format pdf`. |
 | `book read BOOK_ID [LIB]` | Open the file, or `--text [--page N]` to page through extracted text in the terminal. |
 | `book edit BOOK_ID [LIB]` | Edit metadata: `--title`, `--authors`, `--language`, `--publisher`, `--series`, `--series-index`, `--description`, `--add-subject`, `--remove-subject`. |
-| `book delete BOOK_ID [LIB]` | Soft delete (archive) by default. `--hard` removes the row; `--delete-files` also unlinks files; `-y` skips confirmation. |
+| `book delete BOOK_ID [LIB]` | Soft delete (archive) by default. `--hard` removes the row (archived books too); `--delete-files` implies `--hard` and also unlinks files; `-y` skips confirmation. |
+| `book restore BOOK_ID [LIB]` | Restore an archived book, with its notes, reading history and files. |
 | `book merge PRIMARY_ID SECONDARY_IDS [LIB]` | Merge duplicates (`43,44,45`) into the primary. `--dry-run`, `--delete-duplicates`, `-y`. |
 | `book bulk-edit [LIB]` | Select with `--ids`, `--search`, or `--view`, then set `--language`, `--publisher`, `--series`, `--add-tag`, `--remove-tag`, `--add-subject`, `--rating`, `--status`, `--favorite/--no-favorite`. `--dry-run`, `-y`. |
 | `book similar BOOK_ID [LIB]` | Find similar books (needs the `similarity` extra). `--limit`, `--mode auto/balanced/metadata/sparse`, `--format`. |
 | `book export BOOK_ID [LIB]` | Export one book: `-f json/bibtex/opds/files`, `-o PATH`, `--include-files`. |
-| `book purge LIBRARY_PATH` | Remove books matching criteria (`--no-files`, `--no-supported-formats`, `--language`, `--format`, `--unread`, `--max-rating`, `--author`, `--subject`). Dry run unless `--execute`; `--delete-files` also removes files. |
+| `book purge LIBRARY_PATH` | Remove books matching criteria (`--no-files`, `--no-supported-formats`, `--language`, `--format`, `--unread`, `--max-rating`, `--author`, `--subject`); at least one is required. Dry run unless `--execute`, which archives the matches; `--hard` deletes them; `--hard --delete-files` also removes their files. |
 | `book review add/list/show/edit/delete` | Structured reviews (`--content`, `--title`, `--rating`, `--type personal/summary/critique/notes`). |
 
 ```bash
@@ -171,9 +172,9 @@ Views take the library with `--library` / `-L` (or the configured default).
 | Command | Purpose |
 |---------|---------|
 | `query search QUERY [LIB]` | Full-text + field search (see [Search](search.md)). `--limit/-n`, `--offset`. |
-| `query list [LIB]` | List books. `--author`, `--subject`, `--language`, `--favorite`, `--status`, `--view`, `--limit`, `--offset`. |
+| `query list [LIB]` | List books. `--author`, `--subject`, `--language`, `--favorite`, `--status`, `--view`, `--limit`, `--offset`; `--archived` lists only archived books. |
 | `query stats [LIB]` | Book, author, language, format, and reading-progress counts. |
-| `query sql QUERY [LIB]` | Run a read-only `SELECT`. `--format table/json/csv`, `--limit`. |
+| `query sql QUERY [LIB]` | Run a `SELECT` on a read-only connection (FTS tables such as `books_fts` included). `--format table/json/csv`; `--limit` caps the rows (default 1000) and warns on stderr when rows are cut off. |
 
 ```bash
 book-memex query search "title:Python rating:>=4" ~/my-library
