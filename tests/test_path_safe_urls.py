@@ -69,3 +69,26 @@ def test_readonly_uri_does_not_create_missing_db(tmp_path):
 def test_sqlite_url_keeps_path_verbatim(tmp_path):
     path = tmp_path / "a?b#c%d" / "library.db"
     assert sqlite_url(path).database == str(path)
+
+
+@pytest.mark.parametrize("name", AWKWARD_NAMES)
+def test_sql_selector_view_with_awkward_path(tmp_path, name):
+    """The views DSL ``{sql: ...}`` selector opens its own read-only
+    connection; it must use the same path-safe URI as execute_sql."""
+    from book_memex.views.dsl import ViewEvaluator
+
+    lib_dir = tmp_path / name
+    lib = Library.open(lib_dir)
+    try:
+        lib.session.add(Book(unique_id="u1", title="One"))
+        lib.session.commit()
+
+        result = ViewEvaluator(lib.session).evaluate(
+            {"select": {"sql": "SELECT id FROM books"}}
+        )
+        assert [tb.book.title for tb in result] == ["One"]
+    finally:
+        lib.close()
+
+    # No stray read-write DB under a truncated name next to the library.
+    assert sorted(p.name for p in tmp_path.iterdir()) == [name]

@@ -37,11 +37,13 @@ from datetime import datetime, timezone
 import logging
 import operator as _op
 import sqlite3
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, or_
 
 from ..db.models import Book, Author, Subject, Tag, File, PersonalMetadata, View
+from ..mcp.sql_executor import readonly_uri
 
 logger = logging.getLogger(__name__)
 
@@ -321,8 +323,11 @@ class ViewEvaluator:
         db_path = engine.url.database
 
         try:
-            # Layer 2: Open connection in read-only mode
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            # Layer 2: Open connection in read-only mode. The URI is built
+            # from the path, never formatted into a string: '#', '?' or '%'
+            # in the library path would otherwise drop ?mode=ro or open a
+            # different file (audit 2026-12-17, book-A-M1).
+            conn = sqlite3.connect(readonly_uri(Path(db_path)), uri=True)
             # Layer 3: Set authorizer to only allow SELECT/READ operations
             conn.set_authorizer(self._sqlite_authorizer)
             try:
