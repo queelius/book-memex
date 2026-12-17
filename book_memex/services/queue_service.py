@@ -32,23 +32,27 @@ class ReadingQueueService:
         """
         Get all books in the reading queue, ordered by position.
 
+        Soft-deleted books keep their position but are not listed.
+
         Returns:
             List of books in queue order
         """
         return self.session.query(Book).join(Book.personal).filter(
-            PersonalMetadata.queue_position.isnot(None)
+            PersonalMetadata.queue_position.isnot(None),
+            Book.archived_at.is_(None),
         ).order_by(PersonalMetadata.queue_position).all()
 
     def get_next(self) -> Optional[Book]:
         """
-        Get the next book in the reading queue (position 1).
+        Get the next live book in the reading queue (lowest position).
 
         Returns:
             The book at the top of the queue, or None if queue is empty
         """
         return self.session.query(Book).join(Book.personal).filter(
-            PersonalMetadata.queue_position == 1
-        ).first()
+            PersonalMetadata.queue_position.isnot(None),
+            Book.archived_at.is_(None),
+        ).order_by(PersonalMetadata.queue_position).first()
 
     def get_position(self, book_id: int) -> Optional[int]:
         """

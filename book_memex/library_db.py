@@ -9,7 +9,7 @@ from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import logging
 
-from sqlalchemy import column, func, literal_column, or_, and_, table, text, update
+from sqlalchemy import column, exists, func, literal_column, or_, and_, select, table, text, update
 from sqlalchemy.orm import Query, Session
 
 from .db.models import Book, Author, Subject, File, PersonalMetadata
@@ -20,6 +20,13 @@ from .services.text_extraction import TextExtractionService
 from .search_parser import parse_search_query
 
 logger = logging.getLogger(__name__)
+
+
+def _has_personal_tag(name: str):
+    """SQL predicate: ``personal_metadata.personal_tags`` (a JSON array)
+    contains exactly ``name``."""
+    tags = func.json_each(PersonalMetadata.personal_tags).table_valued("value")
+    return exists(select(literal_column("1")).select_from(tags).where(tags.c.value == name))
 
 
 class Library:
@@ -282,34 +289,64 @@ class Library:
         """
         Get library statistics.
 
+        Counts cover live books only: soft-deleted books, their files and
+        their personal metadata are left out, as are files archived on
+        their own. Authors and subjects are those of live books.
+
         Returns:
             Dictionary with statistics
         """
-        total_books = self.session.query(func.count(Book.id)).scalar()
-        total_authors = self.session.query(func.count(Author.id)).scalar()
-        total_subjects = self.session.query(func.count(Subject.id)).scalar()
-        total_files = self.session.query(func.count(File.id)).scalar()
+        from .db.models import book_authors, book_subjects
+
+        live = Book.archived_at.is_(None)
+        live_file = and_(File.archived_at.is_(None), live)
+
+        total_books = self.session.query(func.count(Book.id)).filter(live).scalar()
+        total_authors = (
+            self.session.query(func.count(func.distinct(book_authors.c.author_id)))
+            .join(Book, Book.id == book_authors.c.book_id)
+            .filter(live)
+            .scalar()
+        )
+        total_subjects = (
+            self.session.query(func.count(func.distinct(book_subjects.c.subject_id)))
+            .join(Book, Book.id == book_subjects.c.book_id)
+            .filter(live)
+            .scalar()
+        )
+        total_files = (
+            self.session.query(func.count(File.id))
+            .join(Book, Book.id == File.book_id)
+            .filter(live_file)
+            .scalar()
+        )
 
         # Reading stats
-        read_count = self.session.query(func.count(PersonalMetadata.id)).filter(
-            PersonalMetadata.reading_status == 'read'
-        ).scalar()
+        def _status_count(status: str) -> int:
+            return (
+                self.session.query(func.count(PersonalMetadata.id))
+                .join(Book, Book.id == PersonalMetadata.book_id)
+                .filter(live, PersonalMetadata.reading_status == status)
+                .scalar()
+            )
 
-        reading_count = self.session.query(func.count(PersonalMetadata.id)).filter(
-            PersonalMetadata.reading_status == 'reading'
-        ).scalar()
+        read_count = _status_count('read')
+        reading_count = _status_count('reading')
 
         # Language distribution
         lang_dist = self.session.query(
             Book.language,
             func.count(Book.id)
-        ).group_by(Book.language).all()
+        ).filter(live).group_by(Book.language).all()
 
         # Format distribution
-        format_dist = self.session.query(
-            File.format,
-            func.count(File.id)
-        ).group_by(File.format).all()
+        format_dist = (
+            self.session.query(File.format, func.count(File.id))
+            .join(Book, Book.id == File.book_id)
+            .filter(live_file)
+            .group_by(File.format)
+            .all()
+        )
 
         return {
             'total_books': total_books,
@@ -427,13 +464,15 @@ class Library:
         """
         Get all books in the reading queue, ordered by position.
 
+        Soft-deleted books keep their queue position (so a restore puts
+        them back) but are not listed.
+
         Returns:
             List of books in queue order
         """
-
-
         return self.session.query(Book).join(Book.personal).filter(
-            PersonalMetadata.queue_position.isnot(None)
+            PersonalMetadata.queue_position.isnot(None),
+            Book.archived_at.is_(None),
         ).order_by(PersonalMetadata.queue_position).all()
 
     def add_to_queue(self, book_id: int, position: Optional[int] = None):
@@ -808,8 +847,10 @@ class Library:
         else:
             existing_libs = personal.personal_tags or []
             if library_name not in existing_libs:
-                existing_libs.append(library_name)
-                personal.personal_tags = existing_libs
+                # Assign a new list: appending to the loaded list in place is
+                # invisible to the (non-mutable) JSON column, so a book's
+                # second virtual library was silently never saved.
+                personal.personal_tags = [*existing_libs, library_name]
 
         self.session.commit()
         logger.debug(f"Added book {book_id} to virtual library '{library_name}'")
@@ -835,7 +876,12 @@ class Library:
 
     def get_virtual_library(self, library_name: str) -> List[Book]:
         """
-        Get all books in a virtual library.
+        Get all (live) books in a virtual library.
+
+        Membership is an exact element match in the ``personal_tags`` JSON
+        array (``json_each``). The old ``.contains`` was a LIKE on the JSON
+        text, so library "ai" also matched a book tagged "brain" (audit
+        2026-12-17, book-A-B21).
 
         Args:
             library_name: Name of the virtual library
@@ -843,15 +889,12 @@ class Library:
         Returns:
             List of books in this virtual library
         """
-
-        # Query books where personal_tags contains the library_name
-        # This works with SQLite's JSON support
-        books = (self.session.query(Book)
-                .join(Book.personal)
-                .filter(PersonalMetadata.personal_tags.contains(library_name))
-                .all())
-
-        return books
+        return (
+            self.session.query(Book)
+            .join(Book.personal)
+            .filter(_has_personal_tag(library_name), Book.archived_at.is_(None))
+            .all()
+        )
 
     def list_virtual_libraries(self) -> List[str]:
         """
@@ -862,9 +905,12 @@ class Library:
         """
 
 
-        # Get all personal_tags arrays and flatten them
-        all_metadata = self.session.query(PersonalMetadata).filter(
-            PersonalMetadata.personal_tags.isnot(None)
+        # Get all personal_tags arrays of live books and flatten them
+        all_metadata = self.session.query(PersonalMetadata).join(
+            Book, Book.id == PersonalMetadata.book_id
+        ).filter(
+            PersonalMetadata.personal_tags.isnot(None),
+            Book.archived_at.is_(None),
         ).all()
 
         libraries = set()
