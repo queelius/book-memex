@@ -255,8 +255,7 @@ retrieval primitives and does not wrap LLM calls or compute embeddings.
 from pathlib import Path
 from book_memex.library_db import Library
 
-# Library.open does not expand "~"; pass an expanded path.
-lib = Library.open(Path("~/books").expanduser())
+lib = Library.open(Path("~/books"))   # "~" is expanded
 
 # Fluent query API
 results = (lib.query()

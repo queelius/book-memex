@@ -332,6 +332,19 @@ def test_library_path_expands_tilde(tmp_path, monkeypatch):
     assert not (tmp_path / "~").exists()
 
 
+def test_library_open_expands_tilde(tmp_path, monkeypatch):
+    """The Python API, not only the CLI, expands "~" (B26)."""
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    lib = Library.open("~/books")
+    try:
+        assert lib.library_path == tmp_path / "home" / "books"
+        assert (tmp_path / "home" / "books" / "library.db").exists()
+    finally:
+        lib.close()
+    assert not (tmp_path / "~").exists()
+
+
 # --- config (B21) --------------------------------------------------------
 
 
