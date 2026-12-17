@@ -71,3 +71,34 @@ def test_cross_library_search_no_matches_empty(client_with_indexed_book):
     r = client.get("/api/search/content?q=xenomorph_never_present")
     assert r.status_code == 200
     assert r.json() == []
+
+
+def test_content_search_excludes_archived_book(client_with_indexed_book):
+    """A soft-deleted book's segments are not searchable (book-B-B6)."""
+    client, book, lib = client_with_indexed_book
+    assert client.get("/api/search/content?q=Bayesian").json()
+    lib.delete_book(book.id)  # soft delete
+    assert client.get("/api/search/content?q=Bayesian").json() == []
+    assert client.get(f"/api/books/{book.id}/search?q=Bayesian").json() == []
+
+
+@pytest.mark.parametrize("limit", [-1, 0, 501])
+def test_content_search_limit_is_bounded(client_with_indexed_book, limit):
+    """limit=-1 used to mean "no limit" to SQLite (book-B-B24)."""
+    client, book, _ = client_with_indexed_book
+    assert client.get(f"/api/search/content?q=Bayesian&limit={limit}").status_code == 422
+    assert client.get(f"/api/books/{book.id}/search?q=Bayesian&limit={limit}").status_code == 422
+
+
+def test_make_snippet_escapes_segment_text():
+    from book_memex.server import _make_snippet
+
+    text = 'intro <img src=x onerror="alert(1)"> then the zebra & friends'
+    snip = _make_snippet(text, '"zebra"')
+    assert "<img" not in snip
+    assert "&lt;img" in snip
+    assert "<mark>zebra</mark>" in snip
+    assert "&amp; friends" in snip
+    # No-match and no-token paths are escaped too.
+    assert "<img" not in _make_snippet(text, '"absent"')
+    assert "<img" not in _make_snippet(text, "")

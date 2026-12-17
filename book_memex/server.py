@@ -1178,6 +1178,11 @@ async def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
 # Content search helpers + endpoints
 # ---------------------------------------------------------------------------
 
+# Upper bound for content-search page size. SQLite treats a negative LIMIT
+# as "no limit", so an unbounded parameter could return every segment.
+_CONTENT_SEARCH_MAX_LIMIT = 500
+
+
 def _fragment_for(anchor: dict, segment_type: str) -> str:
     """Build a Book URI fragment from an anchor dict."""
     if segment_type == "chapter" and "cfi" in anchor:
@@ -1205,7 +1210,7 @@ def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
     # Extract bare tokens from the safe_fts_query output (strip quotes).
     tokens = [t.strip('"').lower() for t in query_tokens.split() if t.strip('"')]
     if not tokens:
-        return text[:200] + ("..." if len(text) > 200 else "")
+        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
 
     # Find earliest occurrence of any token.
     best_pos = len(text)
@@ -1217,7 +1222,7 @@ def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
             best_token = tok
 
     if best_pos >= len(text):
-        return text[:200] + ("..." if len(text) > 200 else "")
+        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
 
     # Build a window around the match.
     words = text.split()
@@ -1236,16 +1241,28 @@ def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
     if start_word + max_words < len(words):
         snippet = snippet + "..."
 
-    # Highlight matched tokens (case-insensitive).
+    # Highlight matched tokens (case-insensitive). The segment text is
+    # escaped first, so the only markup in a snippet is the <mark> wrapper
+    # (book-B-B24): consumers other than the sanitizing reader get safe HTML.
     import re
-    for tok in tokens:
-        snippet = re.sub(
-            re.escape(tok),
-            lambda m: f"<mark>{m.group(0)}</mark>",
-            snippet,
-            flags=re.IGNORECASE,
-        )
-    return snippet
+    pattern = re.compile(
+        "|".join(re.escape(t) for t in sorted(set(tokens), key=len, reverse=True)),
+        re.IGNORECASE,
+    )
+    out = []
+    last = 0
+    for m in pattern.finditer(snippet):
+        out.append(_escape_text(snippet[last:m.start()]))
+        out.append(f"<mark>{_escape_text(m.group(0))}</mark>")
+        last = m.end()
+    out.append(_escape_text(snippet[last:]))
+    return "".join(out)
+
+
+def _escape_text(text: str) -> str:
+    """Escape segment text for an HTML text context (quotes stay literal)."""
+    import html
+    return html.escape(text, quote=False)
 
 
 def _run_content_search(
@@ -1278,6 +1295,8 @@ def _run_content_search(
             WHERE book_content_fts MATCH :q
               AND f.book_id = :book_id
               AND bc.archived_at IS NULL
+              AND f.archived_at IS NULL
+              AND bk.archived_at IS NULL
             ORDER BY rank
             LIMIT :limit
             """
@@ -1302,6 +1321,8 @@ def _run_content_search(
             JOIN books bk ON bk.id = f.book_id
             WHERE book_content_fts MATCH :q
               AND bc.archived_at IS NULL
+              AND f.archived_at IS NULL
+              AND bk.archived_at IS NULL
             ORDER BY rank
             LIMIT :limit
             """
@@ -1335,7 +1356,7 @@ def _run_content_search(
 def within_book_search(
     book_id: int,
     q: str,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=_CONTENT_SEARCH_MAX_LIMIT),
     advanced: bool = False,
 ):
     """FTS5 content search within a single book."""
@@ -1351,7 +1372,7 @@ def within_book_search(
 @app.get("/api/search/content", response_model=List[ContentSearchHit])
 def cross_library_search(
     q: str,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=_CONTENT_SEARCH_MAX_LIMIT),
     advanced: bool = False,
 ):
     """FTS5 content search across all books."""
