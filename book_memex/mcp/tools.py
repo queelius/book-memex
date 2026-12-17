@@ -1,9 +1,10 @@
 """MCP tool implementations for book-memex."""
 import json as _json
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-from sqlalchemy import delete, inspect as sa_inspect, text, update
+from sqlalchemy import DateTime, delete, inspect as sa_inspect, text, update
 from sqlalchemy.orm import Session
 
 from book_memex.core.fts import safe_fts_query
@@ -116,11 +117,85 @@ _COLLECTION_OPS = {"add_tags", "remove_tags", "add_authors", "remove_authors",
 _SPECIAL_OPS = {"merge_into"}
 
 
+def _coerce_scalar(model, key: str, value: Any) -> Any:
+    """Convert a JSON value to what the ORM column expects.
+
+    MCP arguments arrive as JSON, so DateTime columns (archived_at,
+    date_started, date_finished, ...) get ISO strings, which SQLite's
+    DateTime type rejects at flush. Parse them; aware times are stored as
+    naive UTC like every other timestamp in the library.
+    """
+    column = sa_inspect(model).columns.get(key)
+    if (
+        column is not None
+        and isinstance(column.type, DateTime)
+        and isinstance(value, str)
+    ):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            raise ValueError(f"{key}: expected an ISO 8601 date or datetime, got {value!r}")
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        return parsed
+    return value
+
+
+def _apply_book_update(
+    session: Session,
+    book: Book,
+    fields: Dict[str, Any],
+    book_cols: Set[str],
+    personal_cols: Set[str],
+) -> Optional[str]:
+    """Apply one book's updates. Returns an error message, or None on success."""
+    # Check merge_into exclusivity
+    if "merge_into" in fields:
+        if len(fields) > 1:
+            return "merge_into is mutually exclusive with other fields"
+        _merge_book(session, book, fields["merge_into"])
+        return None
+
+    # Validate all fields first
+    unknown = set(fields.keys()) - book_cols - personal_cols - _COLLECTION_OPS - _SPECIAL_OPS
+    if unknown:
+        return f"Unknown fields: {', '.join(sorted(unknown))}"
+
+    # Apply scalar Book fields
+    for key in set(fields.keys()) & book_cols:
+        setattr(book, key, _coerce_scalar(Book, key, fields[key]))
+
+    # Apply PersonalMetadata fields
+    pm_fields = set(fields.keys()) & personal_cols
+    if pm_fields:
+        if not book.personal:
+            book.personal = PersonalMetadata(book_id=book.id)
+            session.add(book.personal)
+        for key in pm_fields:
+            setattr(book.personal, key, _coerce_scalar(PersonalMetadata, key, fields[key]))
+
+    # Apply collection operations
+    _apply_collection_ops(session, book, fields)
+
+    # Keep books_fts (not trigger-maintained) in sync when a
+    # searchable metadata field changed (BM-5).
+    if "title" in fields or "description" in fields:
+        from ..services.text_extraction import reindex_book_metadata
+        reindex_book_metadata(session, book.id)
+    return None
+
+
 def update_books_impl(
     session: Session,
     updates: Dict[str, Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Apply updates to books. Returns {updated: [...], errors: {...}}."""
+    """Apply updates to books. Returns {updated: [...], errors: {...}}.
+
+    Each book's changes run in their own savepoint and are flushed inside
+    it, so a book is listed under ``updated`` only once its changes reached
+    the database; a constraint or type error lists it under ``errors`` only
+    and rolls back just that book (audit 2026-12-17, book-A-B19).
+    """
     book_cols = _get_book_columns()
     personal_cols = _get_personal_columns()
     updated = []
@@ -133,53 +208,25 @@ def update_books_impl(
             errors[book_id_str] = f"Invalid book ID: {book_id_str!r}"
             continue
 
+        error: Optional[str] = None
         try:
             with session.begin_nested():
                 book = session.get(Book, book_id)
                 if not book:
-                    errors[book_id] = f"Book {book_id} not found"
-                    continue
-
-                # Check merge_into exclusivity
-                if "merge_into" in fields:
-                    if len(fields) > 1:
-                        errors[book_id] = "merge_into is mutually exclusive with other fields"
-                        continue
-                    _merge_book(session, book, fields["merge_into"])
-                    updated.append(book_id)
-                    continue
-
-                # Validate all fields first
-                unknown = set(fields.keys()) - book_cols - personal_cols - _COLLECTION_OPS - _SPECIAL_OPS
-                if unknown:
-                    errors[book_id] = f"Unknown fields: {', '.join(sorted(unknown))}"
-                    continue
-
-                # Apply scalar Book fields
-                for key in set(fields.keys()) & book_cols:
-                    setattr(book, key, fields[key])
-
-                # Apply PersonalMetadata fields
-                pm_fields = set(fields.keys()) & personal_cols
-                if pm_fields:
-                    if not book.personal:
-                        book.personal = PersonalMetadata(book_id=book.id)
-                        session.add(book.personal)
-                    for key in pm_fields:
-                        setattr(book.personal, key, fields[key])
-
-                # Apply collection operations
-                _apply_collection_ops(session, book, fields)
-
-                # Keep books_fts (not trigger-maintained) in sync when a
-                # searchable metadata field changed (BM-5).
-                if "title" in fields or "description" in fields:
-                    from ..services.text_extraction import reindex_book_metadata
-                    reindex_book_metadata(session, book_id)
-
-                updated.append(book_id)
+                    error = f"Book {book_id} not found"
+                else:
+                    error = _apply_book_update(
+                        session, book, fields, book_cols, personal_cols
+                    )
+                    if error is None:
+                        session.flush()
         except Exception as e:
             errors[book_id] = str(e)
+            continue
+        if error is None:
+            updated.append(book_id)
+        else:
+            errors[book_id] = error
 
     session.commit()
     return {"updated": updated, "errors": errors}
