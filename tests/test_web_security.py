@@ -129,6 +129,44 @@ def test_same_origin_and_non_browser_mutations_pass(client):
     assert r.status_code != 403  # no Origin: curl / scripts
 
 
+@pytest.mark.parametrize(
+    "host,origin",
+    [
+        # A JS dev server or Grafana on :3000 must not drive the API (review R2).
+        ("127.0.0.1:8000", "http://localhost:3000"),
+        ("127.0.0.1:8000", "http://127.0.0.1:3000"),
+        # Nor another local service on the old default port when book-memex
+        # runs elsewhere.
+        ("127.0.0.1:9000", "http://localhost:8000"),
+        ("localhost:9000", "http://127.0.0.1:8000"),
+    ],
+)
+def test_other_local_ports_are_not_trusted(client, host, origin):
+    c, lib = client
+    r = c.post("/api/views/import", data={"yaml_content": "name: dev\nselect: all\n"},
+               headers={"Host": host, "Origin": origin})
+    assert r.status_code == 403
+    from book_memex.db.models import View
+    assert lib.session.query(View).filter_by(name="dev").count() == 0
+    r = c.delete("/api/books/1?hard=true&delete_files=true",
+                 headers={"Host": host, "Origin": origin})
+    assert r.status_code == 403
+
+
+def test_no_cors_grant_for_foreign_origins(client):
+    """Reads stay same-origin: no Access-Control-Allow-Origin for other pages."""
+    c, _ = client
+    for origin in ("http://localhost:3000", "http://127.0.0.1:8000", EVIL):
+        r = c.get("/api/stats", headers={"Host": "127.0.0.1:8000", "Origin": origin})
+        assert r.status_code == 200
+        assert "access-control-allow-origin" not in r.headers
+        pre = c.options("/api/books/1", headers={
+            "Host": "127.0.0.1:8000", "Origin": origin,
+            "Access-Control-Request-Method": "DELETE",
+        })
+        assert "access-control-allow-origin" not in pre.headers
+
+
 def test_tls_proxy_origin_matches_forwarded_scheme(client):
     c, _ = client
     server.configure_guard(allow_remote=True)

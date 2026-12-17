@@ -7,7 +7,7 @@
 - a **REST API** under `/api/...`,
 - a live **OPDS 1.2 catalog** under `/opds/` for e-reader apps.
 
-It requires the `server` extra and an ASGI server (`pip install -e ".[server]" uvicorn`).
+It requires the `server` extra, which includes uvicorn (`pip install -e ".[server]"`).
 
 ## Starting the server
 
@@ -21,13 +21,14 @@ book-memex serve ~/my-library --no-open   # never open a browser tab
 
 | Option | Meaning |
 |--------|---------|
-| `--host` | Bind address (default from config: `127.0.0.1`). |
+| `--host` | Bind address (default from config: `127.0.0.1`; an empty value also means `127.0.0.1`). |
 | `--port` | Port (default from config: `8000`). |
 | `--reload` | Auto-reload on code changes. |
 | `--no-open` | Do not open a browser, even if `server.auto_open_browser` is set. |
 | `--allow-remote` | Permit binding a non-loopback host. |
 
-Defaults come from `~/.config/ebk/config.json`; set them with
+Defaults come from the [configuration file](../getting-started/configuration.md)
+(`$XDG_CONFIG_HOME/book-memex/config.json`); set them with
 `book-memex config --server-host ... --server-port ... --server-auto-open`.
 
 ## Security: loopback by default
@@ -44,8 +45,16 @@ book-memex serve ~/my-library --host 0.0.0.0 --allow-remote
 Only do this on a trusted network. For access from elsewhere, keep the server on
 loopback and put an authenticating reverse proxy, SSH tunnel, or VPN in front of it.
 
-CORS is restricted to `http://localhost:8000`, `http://127.0.0.1:8000`,
-`http://localhost:3000`, and `http://127.0.0.1:3000`.
+The server also guards against other web pages in your browser:
+
+- Without `--allow-remote`, a request whose `Host` header is not a loopback
+  name (`localhost`, `127.0.0.1`, `::1`) gets 400. This stops DNS rebinding.
+- A POST, PUT, PATCH, or DELETE that carries an `Origin` header must come from
+  the server's own origin (same scheme, host, and port); anything else gets
+  403. Other local services count as foreign too, for example a dev server on
+  `localhost:3000`. Requests without `Origin` (curl, scripts, e-reader apps)
+  and every GET, including the OPDS feeds, pass.
+- There is no CORS: pages from other origins cannot read API responses.
 
 ## Browser reader
 

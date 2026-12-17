@@ -11,7 +11,6 @@ import shutil
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.templating import Jinja2Templates
 from starlette.staticfiles import StaticFiles
@@ -369,27 +368,17 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Origins allowed to call the API from a browser. NOTE: CORS only constrains
-# which responses a browser script may *read*; a cross-origin "simple" request
-# (form POST, multipart upload) still runs. The actual protection is the
-# LocalRequestGuard below (Host allowlist against DNS rebinding, Origin check
-# on state-changing requests against CSRF) plus the loopback bind default
+# The API is same-origin only. The web UI and the reader are served by this
+# app, OPDS clients are not browsers, and no other frontend exists, so there is
+# no CORS middleware and no trusted foreign origin. An earlier fixed list
+# (localhost/127.0.0.1 on ports 3000 and 8000) let any page served from those
+# ports, such as a JS dev server or Grafana, read the library and drive the
+# destructive API whatever port book-memex itself ran on (book-B review R2).
+# Protection: the LocalRequestGuard below (Host allowlist against DNS
+# rebinding, Origin check on state-changing requests against CSRF), the
+# browser's same-origin policy for reads, and the loopback bind default
 # (`book-memex serve --allow-remote` is required to expose the API).
-_BROWSER_ORIGINS = [
-    "http://localhost:8000",
-    "http://127.0.0.1:8000",
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_BROWSER_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-guard_config = GuardConfig(trusted_origins=set(_BROWSER_ORIGINS))
+guard_config = GuardConfig()
 # Added last, so it runs first (outermost).
 app.add_middleware(LocalRequestGuard, config=guard_config)
 
