@@ -24,7 +24,7 @@
 | `server/static/`, `server/templates/` | Reader assets (`reader.js`, `reader.css`, vendored EPUB.js / JSZip / PDF.js). |
 | `opds.py` | Live OPDS 1.2 catalog router mounted at `/opds`. |
 | `mcp/` | `server.py` (FastMCP tool registration), `tools.py` (`*_impl` functions), `sql_executor.py` (read-only SQL). |
-| `config.py` | Configuration dataclasses; reads `~/.config/ebk/config.json`. |
+| `config.py` | Configuration dataclasses; reads `$XDG_CONFIG_HOME/book-memex/config.json`, falling back to an existing `ebk` config. |
 | `search_parser.py` | Field / boolean / comparison search syntax compiled to FTS5 + SQL. |
 | `ident.py` | Canonical `unique_id` generation. |
 | `extract_metadata.py`, `calibre_import.py` | Metadata extraction and Calibre import. |

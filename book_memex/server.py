@@ -11,7 +11,6 @@ import shutil
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
-from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.templating import Jinja2Templates
 from starlette.staticfiles import StaticFiles
@@ -27,6 +26,9 @@ from .services.marginalia_service import MarginaliaService
 from .services.reading_session_service import ReadingSessionService
 from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
+from .exports.html_safety import json_for_script
+from . import remote_import
+from .web_security import GuardConfig, LocalRequestGuard, LOOPBACK_NAMES, is_loopback_host
 from . import opds
 
 
@@ -313,8 +315,21 @@ def set_library(library: Library):
     _library_path = library.library_path
 
 
-def create_app(library_path: Path) -> FastAPI:
-    """Create FastAPI application with initialized library."""
+def create_app(
+    library_path: Path,
+    *,
+    allow_remote: bool = False,
+    bind_host: Optional[str] = None,
+) -> FastAPI:
+    """Create FastAPI application with initialized library.
+
+    ``allow_remote`` lifts the Host-header check (the server was deliberately
+    exposed to the network). Otherwise only loopback host names, plus the
+    loopback ``bind_host`` itself, are accepted. The Origin check on
+    state-changing requests applies in both modes.
+    """
+    configure_guard(allow_remote=allow_remote, bind_host=bind_host)
+
     # Initialize library
     init_library(library_path)
 
@@ -325,6 +340,27 @@ def create_app(library_path: Path) -> FastAPI:
     return app
 
 
+# Environment variables the `serve --reload` factory reads (uvicorn's reloader
+# re-imports the app in a child process, so it needs an import string).
+ENV_SERVE_LIBRARY = "BOOK_MEMEX_SERVE_LIBRARY"
+ENV_SERVE_ALLOW_REMOTE = "BOOK_MEMEX_SERVE_ALLOW_REMOTE"
+ENV_SERVE_HOST = "BOOK_MEMEX_SERVE_HOST"
+
+
+def create_app_from_env() -> FastAPI:
+    """App factory for ``uvicorn --factory`` (used by ``serve --reload``)."""
+    import os
+
+    library = os.environ.get(ENV_SERVE_LIBRARY)
+    if not library:
+        raise RuntimeError(f"{ENV_SERVE_LIBRARY} is not set")
+    return create_app(
+        Path(library),
+        allow_remote=os.environ.get(ENV_SERVE_ALLOW_REMOTE) == "1",
+        bind_host=os.environ.get(ENV_SERVE_HOST) or None,
+    )
+
+
 # Create FastAPI app
 app = FastAPI(
     title="book-memex Library Manager",
@@ -332,24 +368,28 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Enable CORS with a localhost origin allowlist. NOTE: CORS only constrains
-# *browser* requests; it is NOT an access-control boundary for direct HTTP
-# clients (curl, scripts, other hosts). The actual boundary is the network
-# bind address, which defaults to loopback (see ServerConfig.host) and
-# requires `book-memex serve --allow-remote` to expose. The origin allowlist
-# below avoids the wildcard-origins-with-credentials footgun for browsers.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The API is same-origin only. The web UI and the reader are served by this
+# app, OPDS clients are not browsers, and no other frontend exists, so there is
+# no CORS middleware and no trusted foreign origin. An earlier fixed list
+# (localhost/127.0.0.1 on ports 3000 and 8000) let any page served from those
+# ports, such as a JS dev server or Grafana, read the library and drive the
+# destructive API whatever port book-memex itself ran on (book-B review R2).
+# Protection: the LocalRequestGuard below (Host allowlist against DNS
+# rebinding, Origin check on state-changing requests against CSRF), the
+# browser's same-origin policy for reads, and the loopback bind default
+# (`book-memex serve --allow-remote` is required to expose the API).
+guard_config = GuardConfig()
+# Added last, so it runs first (outermost).
+app.add_middleware(LocalRequestGuard, config=guard_config)
+
+
+def configure_guard(*, allow_remote: bool = False, bind_host: Optional[str] = None) -> None:
+    """Reset the request guard for a launch (see :mod:`book_memex.web_security`)."""
+    guard_config.allowed_hosts = set(LOOPBACK_NAMES)
+    guard_config.any_host = bool(allow_remote)
+    if bind_host and is_loopback_host(bind_host):
+        guard_config.allowed_hosts.add(bind_host.strip().lower().strip("[]"))
+
 
 # Include OPDS router
 app.include_router(opds.router)
@@ -370,21 +410,10 @@ _READER_MIME = {
 def _safe_json_for_script(obj) -> str:
     """JSON-encode for inline embedding inside an HTML <script> block.
 
-    json.dumps does not escape `<`, `>`, or `&`, so a user-controlled
-    string containing `</script>` would break out of the script element
-    into the HTML context. Book titles reach this endpoint via OPDS
-    feeds, URL imports, and imported EPUB/PDF metadata, so this is a
-    reachable XSS surface. U+2028 and U+2029 also terminate JS strings
-    and must be escaped to JSON escape sequences.
+    Thin alias of the shared :func:`book_memex.exports.html_safety.json_for_script`
+    so the reader and every HTML exporter escape the same way.
     """
-    return (
-        _json.dumps(obj)
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    return json_for_script(obj)
 
 
 @app.get("/read/{book_id}")
@@ -446,10 +475,35 @@ async def reader_file(book_id: int):
     return FileResponse(str(file_path), media_type=mime)
 
 
+# Content-Security-Policy for the management SPA. The SPA is still one inline
+# document with inline event handlers, so scripts need 'unsafe-inline' until it
+# moves to static files (Wave 2b). The policy still blocks loading scripts,
+# frames or objects from elsewhere, sending data to other origins
+# (connect-src/img-src/form-action), <base> hijacking, and being framed.
+SPA_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def root():
     """Serve the main web interface."""
-    return get_web_interface()
+    return HTMLResponse(
+        get_web_interface(),
+        headers={
+            "Content-Security-Policy": SPA_CSP,
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
 
 
 @app.get("/api/books", response_model=PaginatedBooksResponse)
@@ -609,6 +663,21 @@ async def delete_book(
     return {"message": "Book deleted successfully", "hard": True}
 
 
+@app.post("/api/books/{book_id}/restore", response_model=BookResponse)
+def restore_book(book_id: int):
+    """Restore a soft-deleted (archived) book (book-B-B16)."""
+    from .core.soft_delete import restore as _restore_row
+
+    lib = get_library()
+    book = lib.get_book(book_id, include_archived=True)
+    if not book:
+        raise HTTPException(status_code=404, detail="Book not found")
+    if book.archived_at is not None:
+        _restore_row(lib.session, book)
+        lib.session.commit()
+    return _book_to_response(book)
+
+
 @app.post("/api/books/import")
 async def import_book(
     file: UploadFile = File(...),
@@ -618,31 +687,21 @@ async def import_book(
     """Import a new book file."""
     lib = get_library()
 
-    # Save uploaded file to temp location
-    with tempfile.NamedTemporaryFile(delete=False, suffix=Path(file.filename).suffix) as tmp:
-        shutil.copyfileobj(file.file, tmp)
-        tmp_path = Path(tmp.name)
-
-    try:
-        # Extract metadata
-        metadata = extract_metadata(str(tmp_path))
-
-        # Import to library
-        book = lib.add_book(
-            tmp_path,
-            metadata=metadata,
-            extract_text=extract_text,
-            extract_cover=extract_cover
+    # Keep the uploaded file's own name (in a private temp dir) so a book
+    # without embedded metadata is titled after it, not after "tmpab12cd",
+    # and untitled uploads no longer merge into one book (book-B-M1).
+    with remote_import.download_dir() as tmp_dir:
+        tmp_path = tmp_dir / remote_import.safe_filename(file.filename, default="upload")
+        with open(tmp_path, "wb") as out:
+            shutil.copyfileobj(file.file, out)
+        book = remote_import.import_local_file(
+            lib, tmp_path, extract_text=extract_text, extract_cover=extract_cover,
+            extractor=extract_metadata,
         )
 
-        if not book:
-            raise HTTPException(status_code=400, detail="Failed to import book")
-
-        return _book_to_response(book)
-
-    finally:
-        # Clean up temp file
-        tmp_path.unlink()
+    if not book:
+        raise HTTPException(status_code=400, detail="Failed to import book")
+    return _book_to_response(book)
 
 
 @app.post("/api/books/import/folder")
@@ -740,7 +799,6 @@ async def import_calibre(request: CalibreImportRequest):
 async def import_from_url(request: URLImportRequest):
     """Import an ebook from a URL."""
     import httpx
-    import re
 
     lib = get_library()
     url = request.url.strip()
@@ -749,74 +807,30 @@ async def import_from_url(request: URLImportRequest):
     if not url.startswith(('http://', 'https://')):
         raise HTTPException(status_code=400, detail="Invalid URL. Must start with http:// or https://")
 
-    # Supported extensions
-    supported_extensions = {'.pdf', '.epub', '.mobi', '.azw', '.azw3', '.txt'}
-
     try:
-        # Download the file
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-
-            # Try to determine filename from Content-Disposition header or URL
-            filename = None
-            content_disposition = response.headers.get('content-disposition', '')
-            if 'filename=' in content_disposition:
-                match = re.search(r'filename[*]?=["\']?([^"\';]+)', content_disposition)
-                if match:
-                    filename = match.group(1)
-
-            if not filename:
-                # Extract from URL path
-                from urllib.parse import urlparse, unquote
-                parsed = urlparse(url)
-                filename = unquote(parsed.path.split('/')[-1])
-
-            if not filename:
-                filename = 'downloaded_book'
-
-            # Check extension
-            ext = Path(filename).suffix.lower()
-            if ext not in supported_extensions:
-                # Try to guess from content-type
-                content_type = response.headers.get('content-type', '')
-                if 'pdf' in content_type:
-                    ext = '.pdf'
-                elif 'epub' in content_type:
-                    ext = '.epub'
-                else:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"Unsupported file type. Supported: {', '.join(supported_extensions)}"
-                    )
-                filename = Path(filename).stem + ext
-
-            # Save to temp file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                tmp.write(response.content)
-                tmp_path = Path(tmp.name)
-
-        # Extract metadata and import
-        metadata = extract_metadata(str(tmp_path))
-        book = lib.add_book(
-            tmp_path,
-            metadata=metadata,
-            extract_text=request.extract_text,
-            extract_cover=request.extract_cover
-        )
-
-        # Clean up temp file
-        tmp_path.unlink()
-
-        if not book:
-            raise HTTPException(status_code=400, detail="Failed to import book from URL")
-
-        return _book_to_response(book)
-
+        # Streamed into a private temp dir with a size cap; removed on every
+        # path (book-B-B25).
+        with remote_import.download_dir() as tmp_dir:
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+                tmp_path = await remote_import.adownload(url, tmp_dir, client=client)
+            book = remote_import.import_local_file(
+                lib, tmp_path,
+                extract_text=request.extract_text,
+                extract_cover=request.extract_cover,
+                extractor=extract_metadata,
+            )
+    except HTTPException:
+        raise
+    except remote_import.RemoteImportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except httpx.HTTPError as e:
         raise HTTPException(status_code=400, detail=f"Failed to download file: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Import failed: {str(e)}")
+
+    if not book:
+        raise HTTPException(status_code=400, detail="Failed to import book from URL")
+    return _book_to_response(book)
 
 
 @app.post("/api/books/import/opds")
@@ -885,8 +899,8 @@ async def import_from_opds(request: OPDSImportRequest):
 
                     if not acquisition_link:
                         results["failed"] += 1
-                        title_el = entry.find('atom:title', ns) or entry.find('title')
-                        title = title_el.text if title_el is not None else 'Unknown'
+                        title_el = remote_import.find_child(entry, 'atom:title', 'title', ns=ns)
+                        title = (title_el.text or 'Unknown') if title_el is not None else 'Unknown'
                         results["errors"].append(f"No download link found for: {title}")
                         continue
 
@@ -895,34 +909,17 @@ async def import_from_opds(request: OPDSImportRequest):
                         from urllib.parse import urljoin
                         acquisition_link = urljoin(opds_url, acquisition_link)
 
-                    # Download and import
-                    file_response = await client.get(acquisition_link, timeout=60.0)
-                    file_response.raise_for_status()
-
-                    # Determine extension
-                    content_type = file_response.headers.get('content-type', '')
-                    if 'epub' in content_type:
-                        ext = '.epub'
-                    elif 'pdf' in content_type:
-                        ext = '.pdf'
-                    elif 'mobi' in content_type:
-                        ext = '.mobi'
-                    else:
-                        ext = '.epub'  # Default guess
-
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                        tmp.write(file_response.content)
-                        tmp_path = Path(tmp.name)
-
-                    metadata = extract_metadata(str(tmp_path))
-                    book = lib.add_book(
-                        tmp_path,
-                        metadata=metadata,
-                        extract_text=request.extract_text,
-                        extract_cover=request.extract_cover
-                    )
-
-                    tmp_path.unlink()
+                    # Download and import (private temp dir, always removed)
+                    with remote_import.download_dir() as tmp_dir:
+                        tmp_path = await remote_import.adownload(
+                            acquisition_link, tmp_dir, client=client, default_ext='.epub'
+                        )
+                        book = remote_import.import_local_file(
+                            lib, tmp_path,
+                            extract_text=request.extract_text,
+                            extract_cover=request.extract_cover,
+                            extractor=extract_metadata,
+                        )
 
                     if book:
                         results["imported"] += 1
@@ -936,6 +933,8 @@ async def import_from_opds(request: OPDSImportRequest):
 
         return results
 
+    except HTTPException:
+        raise
     except httpx.HTTPError as e:
         raise HTTPException(status_code=400, detail=f"Failed to fetch OPDS feed: {str(e)}")
     except ET.ParseError as e:
@@ -946,118 +945,39 @@ async def import_from_opds(request: OPDSImportRequest):
 
 @app.post("/api/books/import/isbn")
 async def import_from_isbn(request: ISBNImportRequest):
-    """Create a book entry from ISBN lookup (metadata only, no file)."""
+    """Create a book entry from ISBN lookup (metadata only, no file).
+
+    Returns the existing book when the ISBN is already in the library (an
+    ``isbn`` identifier row or the canonical ``isbn_<n>`` id), so repeating
+    the request is safe. New books get the canonical id (book-B-B27).
+    """
     import httpx
-    import re
 
     lib = get_library()
-    isbn = re.sub(r'[^0-9X]', '', request.isbn.upper())
+    try:
+        isbn = remote_import.validate_isbn(request.isbn)
+    except remote_import.RemoteImportError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
-    if len(isbn) not in (10, 13):
-        raise HTTPException(status_code=400, detail="Invalid ISBN. Must be 10 or 13 digits.")
+    existing = remote_import.find_book_by_isbn(lib.session, isbn)
+    if existing is not None:
+        return _book_to_response(existing)
 
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
-            # Try Google Books API first
-            google_url = f"https://www.googleapis.com/books/v1/volumes?q=isbn:{isbn}"
-            response = await client.get(google_url)
-
-            metadata = None
-
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('totalItems', 0) > 0:
-                    volume = data['items'][0]['volumeInfo']
-                    metadata = {
-                        'title': volume.get('title', 'Unknown'),
-                        'subtitle': volume.get('subtitle'),
-                        'authors': volume.get('authors', []),
-                        'publisher': volume.get('publisher'),
-                        'publication_date': volume.get('publishedDate'),
-                        'description': volume.get('description'),
-                        'page_count': volume.get('pageCount'),
-                        'language': volume.get('language'),
-                        'subjects': volume.get('categories', []),
-                        'identifiers': [{'scheme': 'isbn', 'value': isbn}],
-                    }
-
-            # Fallback to Open Library if Google didn't find it
-            if not metadata:
-                ol_url = f"https://openlibrary.org/api/books?bibkeys=ISBN:{isbn}&format=json&jscmd=data"
-                response = await client.get(ol_url)
-
-                if response.status_code == 200:
-                    data = response.json()
-                    key = f"ISBN:{isbn}"
-                    if key in data:
-                        book_data = data[key]
-                        metadata = {
-                            'title': book_data.get('title', 'Unknown'),
-                            'subtitle': book_data.get('subtitle'),
-                            'authors': [a.get('name') for a in book_data.get('authors', [])],
-                            'publisher': book_data.get('publishers', [{}])[0].get('name') if book_data.get('publishers') else None,
-                            'publication_date': book_data.get('publish_date'),
-                            'page_count': book_data.get('number_of_pages'),
-                            'subjects': [s.get('name') for s in book_data.get('subjects', [])],
-                            'identifiers': [{'scheme': 'isbn', 'value': isbn}],
-                        }
-
-            if not metadata:
-                raise HTTPException(status_code=404, detail=f"No book found for ISBN: {isbn}")
-
-            # Create book entry without a file
-            from .db.models import Book, Author, Subject, Identifier
-            from .services.import_service import get_sort_name
-            import hashlib
-
-            # Generate unique_id based on ISBN
-            unique_id = hashlib.md5(f"isbn:{isbn}".encode()).hexdigest()
-
-            book = Book(
-                unique_id=unique_id,
-                title=metadata['title'],
-                subtitle=metadata.get('subtitle'),
-                publisher=metadata.get('publisher'),
-                publication_date=metadata.get('publication_date'),
-                description=metadata.get('description'),
-                page_count=metadata.get('page_count'),
-                language=metadata.get('language'),
-            )
-
-            # Add authors
-            for author_name in metadata.get('authors', []):
-                if author_name:
-                    author = lib.session.query(Author).filter_by(name=author_name).first()
-                    if not author:
-                        author = Author(name=author_name, sort_name=get_sort_name(author_name))
-                        lib.session.add(author)
-                    book.authors.append(author)
-
-            # Add subjects
-            for subject_name in metadata.get('subjects', []):
-                if subject_name:
-                    subject = lib.session.query(Subject).filter_by(name=subject_name).first()
-                    if not subject:
-                        subject = Subject(name=subject_name)
-                        lib.session.add(subject)
-                    book.subjects.append(subject)
-
-            # Add identifiers
-            for ident in metadata.get('identifiers', []):
-                identifier = Identifier(scheme=ident['scheme'], value=ident['value'])
-                book.identifiers.append(identifier)
-
-            lib.session.add(book)
-            lib.session.commit()
-
-            return _book_to_response(book)
-
+            metadata = await remote_import.alookup_isbn(isbn, client)
     except httpx.HTTPError as e:
         raise HTTPException(status_code=400, detail=f"Failed to lookup ISBN: {str(e)}")
+
+    if not metadata:
+        raise HTTPException(status_code=404, detail=f"No book found for ISBN: {isbn}")
+
+    try:
+        book, _created = remote_import.create_book_from_isbn(lib, isbn, metadata)
     except Exception as e:
-        if isinstance(e, HTTPException):
-            raise
+        lib.session.rollback()
         raise HTTPException(status_code=500, detail=f"ISBN import failed: {str(e)}")
+    return _book_to_response(book)
 
 
 @app.get("/api/books/{book_id}/files/{file_format}")
@@ -1163,6 +1083,11 @@ async def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
 # Content search helpers + endpoints
 # ---------------------------------------------------------------------------
 
+# Upper bound for content-search page size. SQLite treats a negative LIMIT
+# as "no limit", so an unbounded parameter could return every segment.
+_CONTENT_SEARCH_MAX_LIMIT = 500
+
+
 def _fragment_for(anchor: dict, segment_type: str) -> str:
     """Build a Book URI fragment from an anchor dict."""
     if segment_type == "chapter" and "cfi" in anchor:
@@ -1190,7 +1115,7 @@ def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
     # Extract bare tokens from the safe_fts_query output (strip quotes).
     tokens = [t.strip('"').lower() for t in query_tokens.split() if t.strip('"')]
     if not tokens:
-        return text[:200] + ("..." if len(text) > 200 else "")
+        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
 
     # Find earliest occurrence of any token.
     best_pos = len(text)
@@ -1202,7 +1127,7 @@ def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
             best_token = tok
 
     if best_pos >= len(text):
-        return text[:200] + ("..." if len(text) > 200 else "")
+        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
 
     # Build a window around the match.
     words = text.split()
@@ -1221,16 +1146,28 @@ def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
     if start_word + max_words < len(words):
         snippet = snippet + "..."
 
-    # Highlight matched tokens (case-insensitive).
+    # Highlight matched tokens (case-insensitive). The segment text is
+    # escaped first, so the only markup in a snippet is the <mark> wrapper
+    # (book-B-B24): consumers other than the sanitizing reader get safe HTML.
     import re
-    for tok in tokens:
-        snippet = re.sub(
-            re.escape(tok),
-            lambda m: f"<mark>{m.group(0)}</mark>",
-            snippet,
-            flags=re.IGNORECASE,
-        )
-    return snippet
+    pattern = re.compile(
+        "|".join(re.escape(t) for t in sorted(set(tokens), key=len, reverse=True)),
+        re.IGNORECASE,
+    )
+    out = []
+    last = 0
+    for m in pattern.finditer(snippet):
+        out.append(_escape_text(snippet[last:m.start()]))
+        out.append(f"<mark>{_escape_text(m.group(0))}</mark>")
+        last = m.end()
+    out.append(_escape_text(snippet[last:]))
+    return "".join(out)
+
+
+def _escape_text(text: str) -> str:
+    """Escape segment text for an HTML text context (quotes stay literal)."""
+    import html
+    return html.escape(text, quote=False)
 
 
 def _run_content_search(
@@ -1263,6 +1200,8 @@ def _run_content_search(
             WHERE book_content_fts MATCH :q
               AND f.book_id = :book_id
               AND bc.archived_at IS NULL
+              AND f.archived_at IS NULL
+              AND bk.archived_at IS NULL
             ORDER BY rank
             LIMIT :limit
             """
@@ -1287,6 +1226,8 @@ def _run_content_search(
             JOIN books bk ON bk.id = f.book_id
             WHERE book_content_fts MATCH :q
               AND bc.archived_at IS NULL
+              AND f.archived_at IS NULL
+              AND bk.archived_at IS NULL
             ORDER BY rank
             LIMIT :limit
             """
@@ -1320,7 +1261,7 @@ def _run_content_search(
 def within_book_search(
     book_id: int,
     q: str,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=_CONTENT_SEARCH_MAX_LIMIT),
     advanced: bool = False,
 ):
     """FTS5 content search within a single book."""
@@ -1336,7 +1277,7 @@ def within_book_search(
 @app.get("/api/search/content", response_model=List[ContentSearchHit])
 def cross_library_search(
     q: str,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=_CONTENT_SEARCH_MAX_LIMIT),
     advanced: bool = False,
 ):
     """FTS5 content search across all books."""
@@ -3638,8 +3579,8 @@ def get_web_interface() -> str:
                     '<div class="book-title">' + escapeHtml(book.title) + '</div>' +
                     '<div class="book-author">' + escapeHtml(author) + '</div>' +
                     '<div class="book-meta">' +
-                        book.files.map(f => '<span class="badge badge-format">' + f.format.toUpperCase() + '</span>').join('') +
-                        (book.language ? '<span class="badge badge-language">' + book.language.toUpperCase() + '</span>' : '') +
+                        book.files.map(f => '<span class="badge badge-format">' + escapeHtml(f.format.toUpperCase()) + '</span>').join('') +
+                        (book.language ? '<span class="badge badge-language">' + escapeHtml(book.language.toUpperCase()) + '</span>' : '') +
                     '</div>' +
                     (rating ? '<div class="book-rating">' + rating + '</div>' : '') +
                 '</div>' +
@@ -3656,10 +3597,10 @@ def get_web_interface() -> str:
                     '<div class="book-list-title">' + (book.favorite ? '&#11088; ' : '') + escapeHtml(book.title) + '</div>' +
                     '<div class="book-list-author">' + escapeHtml(author) + '</div>' +
                     '<div class="book-list-meta">' +
-                        (book.publication_date ? '<span>&#128197; ' + book.publication_date + '</span>' : '') +
-                        (book.language ? '<span>&#127760; ' + book.language.toUpperCase() + '</span>' : '') +
-                        book.files.map(f => '<span>&#128196; ' + f.format.toUpperCase() + '</span>').join('') +
-                        (book.rating ? '<span>&#11088; ' + book.rating + '</span>' : '') +
+                        (book.publication_date ? '<span>&#128197; ' + escapeHtml(book.publication_date) + '</span>' : '') +
+                        (book.language ? '<span>&#127760; ' + escapeHtml(book.language.toUpperCase()) + '</span>' : '') +
+                        book.files.map(f => '<span>&#128196; ' + escapeHtml(f.format.toUpperCase()) + '</span>').join('') +
+                        (book.rating ? '<span>&#11088; ' + escapeHtml(book.rating) + '</span>' : '') +
                     '</div>' +
                 '</div>' +
             '</div>';
@@ -3679,8 +3620,8 @@ def get_web_interface() -> str:
                     '<td><span class="table-title" onclick="showBookDetails(' + book.id + ')">' +
                         (book.favorite ? '&#11088; ' : '') + escapeHtml(book.title) + '</span></td>' +
                     '<td>' + escapeHtml(book.authors.join(', ') || '-') + '</td>' +
-                    '<td>' + (book.publication_date ? book.publication_date.substring(0,4) : '-') + '</td>' +
-                    '<td>' + book.files.map(f => f.format.toUpperCase()).join(', ') + '</td>' +
+                    '<td>' + escapeHtml(book.publication_date ? book.publication_date.substring(0,4) : '-') + '</td>' +
+                    '<td>' + escapeHtml(book.files.map(f => f.format.toUpperCase()).join(', ')) + '</td>' +
                     '<td>' + (book.rating ? '&#9733;'.repeat(Math.round(book.rating)) : '-') + '</td>' +
                 '</tr>').join('') +
                 '</tbody></table>';
@@ -3749,11 +3690,11 @@ def get_web_interface() -> str:
             container.innerHTML = userViews.map(view => `
                 <div class="nav-item ${currentFilter === 'view' && currentViewName === view.name ? 'active' : ''}"
                      data-view="${escapeHtml(view.name)}"
-                     onclick="setViewFilter('${escapeHtml(view.name)}')"
+                     onclick="setViewFilter(this.dataset.view)"
                      title="${escapeHtml(view.description || '')}">
                     <span class="nav-item-icon">&#128209;</span>
                     ${escapeHtml(view.name)}
-                    ${view.count !== null ? `<span class="nav-item-count">${view.count}</span>` : ''}
+                    ${view.count !== null ? `<span class="nav-item-count">${escapeHtml(view.count)}</span>` : ''}
                 </div>
             `).join('');
         }
@@ -3893,13 +3834,13 @@ def get_web_interface() -> str:
                     }
                     html += '<div class="detail-section"><div class="detail-label">Download</div><div class="detail-tags">' +
                         book.files.map(f =>
-                            '<a href="/api/books/' + book.id + '/files/' + f.format.toLowerCase() + '" target="_blank" class="file-btn">' +
-                            '&#128196; ' + f.format.toUpperCase() + ' <span style="opacity:0.7">(' + formatBytes(f.size_bytes) + ')</span></a>'
+                            '<a href="/api/books/' + book.id + '/files/' + encodeURIComponent(f.format.toLowerCase()) + '" target="_blank" class="file-btn">' +
+                            '&#128196; ' + escapeHtml(f.format.toUpperCase()) + ' <span style="opacity:0.7">(' + formatBytes(f.size_bytes) + ')</span></a>'
                         ).join('') + '</div></div>';
                 }
 
                 if (book.authors && book.authors.length > 0) {
-                    html += '<div class="detail-section"><div class="detail-label">Authors</div><div class="detail-value">' + book.authors.join(', ') + '</div></div>';
+                    html += '<div class="detail-section"><div class="detail-label">Authors</div><div class="detail-value">' + escapeHtml(book.authors.join(', ')) + '</div></div>';
                 }
 
                 if (book.subtitle) {
@@ -3907,15 +3848,15 @@ def get_web_interface() -> str:
                 }
 
                 if (book.description) {
-                    html += '<div class="detail-section"><div class="detail-label">Description</div><div class="detail-value">' + book.description + '</div></div>';
+                    html += '<div class="detail-section"><div class="detail-label">Description</div><div class="detail-value">' + sanitizeDescription(book.description) + '</div></div>';
                 }
 
                 const meta = [];
-                if (book.publisher) meta.push('Publisher: ' + book.publisher);
-                if (book.publication_date) meta.push('Published: ' + book.publication_date);
-                if (book.language) meta.push('Language: ' + book.language.toUpperCase());
-                if (book.rating) meta.push('Rating: ' + '&#9733;'.repeat(Math.round(book.rating)) + ' (' + book.rating + '/5)');
-                if (book.reading_status) meta.push('Status: ' + book.reading_status);
+                if (book.publisher) meta.push('Publisher: ' + escapeHtml(book.publisher));
+                if (book.publication_date) meta.push('Published: ' + escapeHtml(book.publication_date));
+                if (book.language) meta.push('Language: ' + escapeHtml(book.language.toUpperCase()));
+                if (book.rating) meta.push('Rating: ' + '&#9733;'.repeat(Math.round(book.rating)) + ' (' + escapeHtml(book.rating) + '/5)');
+                if (book.reading_status) meta.push('Status: ' + escapeHtml(book.reading_status));
 
                 if (meta.length > 0) {
                     html += '<div class="detail-section"><div class="detail-label">Details</div><div class="detail-value">' + meta.join(' &bull; ') + '</div></div>';
@@ -4277,10 +4218,43 @@ def get_web_interface() -> str:
         }
 
         function escapeHtml(text) {
-            if (!text) return '';
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            // Safe for text nodes and quoted attribute values. Book metadata
+            // comes from EPUB/PDF files and remote feeds, so every value that
+            // reaches innerHTML goes through here (book-B-B3).
+            if (text === null || text === undefined) return '';
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        // Book descriptions often carry simple HTML (paragraphs, emphasis).
+        // Keep a small allowlist of formatting tags with no attributes and
+        // turn everything else into text. DOMParser builds an inert document:
+        // nothing in it runs or loads while it is being parsed.
+        const DESCRIPTION_TAGS = new Set(['P', 'BR', 'B', 'I', 'EM', 'STRONG', 'UL', 'OL', 'LI', 'BLOCKQUOTE']);
+        const DESCRIPTION_DROP = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'IFRAME', 'OBJECT', 'EMBED', 'NOSCRIPT', 'SVG', 'MATH']);
+        function sanitizeDescription(raw) {
+            const doc = new DOMParser().parseFromString(String(raw), 'text/html');
+            const out = document.createElement('div');
+            (function copy(src, dest) {
+                for (const node of Array.from(src.childNodes)) {
+                    if (node.nodeType === Node.TEXT_NODE) {
+                        dest.appendChild(document.createTextNode(node.textContent));
+                    } else if (node.nodeType === Node.ELEMENT_NODE) {
+                        if (DESCRIPTION_TAGS.has(node.tagName)) {
+                            const el = document.createElement(node.tagName.toLowerCase());
+                            copy(node, el);
+                            dest.appendChild(el);
+                        } else if (!DESCRIPTION_DROP.has(node.tagName)) {
+                            copy(node, dest);
+                        }
+                    }
+                }
+            })(doc.body, out);
+            return out.innerHTML;
         }
 
         function formatBytes(bytes) {

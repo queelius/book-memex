@@ -17,6 +17,7 @@ from typing import Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from sqlalchemy import func
 from fastapi.responses import Response, FileResponse
 
 from .library_db import Library
@@ -124,10 +125,10 @@ def build_entry(book: Book, base_url: str) -> str:
             size_kb = size_bytes // 1024 if size_bytes else 0
             acquisition_links += f"""
     <link rel="http://opds-spec.org/acquisition"
-          href="{base_url}/opds/download/{book_id}/{file.format}"
-          type="{mime}"
+          href="{base_url}/opds/download/{book_id}/{quote(file.format or '')}"
+          type="{escape_xml(mime)}"
           length="{size_bytes}"
-          title="{file.format.upper()} ({size_kb} KB)"/>"""
+          title="{escape_xml((file.format or '').upper())} ({size_kb} KB)"/>"""
 
     # Updated timestamp
     updated = format_datetime(book.updated_at if hasattr(book, 'updated_at') else None)
@@ -177,7 +178,7 @@ def build_feed(
       xmlns:dc="http://purl.org/dc/terms/"
       xmlns:opds="http://opds-spec.org/2010/catalog"
       xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
-  <id>{id}</id>
+  <id>{escape_xml(id)}</id>
   <title>{escape_xml(title)}</title>
   {subtitle_xml}
   <updated>{updated}</updated>
@@ -194,6 +195,11 @@ def build_feed(
 
 # Global library reference (set by server.py)
 _library: Optional[Library] = None
+
+
+def _active_books(lib: Library):
+    """Query over books that are not soft-deleted (archived)."""
+    return lib.session.query(Book).filter(Book.archived_at.is_(None))
 
 
 def set_library(lib: Library):
@@ -402,12 +408,21 @@ async def opds_authors(
     from .db.models import Author
     offset = (page - 1) * limit
 
-    authors = lib.session.query(Author).order_by(Author.sort_name).offset(offset).limit(limit).all()
-    total = lib.session.query(Author).count()
+    # Only authors with at least one active book; counts exclude archived
+    # (soft-deleted) books, which must not surface in the catalog (book-B-B6).
+    grouped = (
+        lib.session.query(Author, func.count(Book.id))
+        .join(Author.books)
+        .filter(Book.archived_at.is_(None))
+        .group_by(Author.id)
+        .order_by(Author.sort_name, Author.id)
+    )
+    total = grouped.count()
+    rows = grouped.offset(offset).limit(limit).all()
+    authors = [a for a, _ in rows]
 
     entries = ""
-    for author in authors:
-        book_count = len(author.books)
+    for author, book_count in rows:
         entries += f"""
   <entry>
     <id>urn:ebk:author:{author.id}</id>
@@ -456,8 +471,9 @@ async def opds_author_books(
         raise HTTPException(status_code=404, detail="Author not found")
 
     offset = (page - 1) * limit
-    books = author.books[offset:offset + limit]
-    total = len(author.books)
+    q = _active_books(lib).join(Book.authors).filter(Author.id == author_id)
+    total = q.count()
+    books = q.order_by(Book.title, Book.id).offset(offset).limit(limit).all()
 
     entries = "".join(build_entry(book, base_url) for book in books)
 
@@ -495,12 +511,19 @@ async def opds_subjects(
     from .db.models import Subject
     offset = (page - 1) * limit
 
-    subjects = lib.session.query(Subject).order_by(Subject.name).offset(offset).limit(limit).all()
-    total = lib.session.query(Subject).count()
+    grouped = (
+        lib.session.query(Subject, func.count(Book.id))
+        .join(Subject.books)
+        .filter(Book.archived_at.is_(None))
+        .group_by(Subject.id)
+        .order_by(Subject.name, Subject.id)
+    )
+    total = grouped.count()
+    rows = grouped.offset(offset).limit(limit).all()
+    subjects = [sub for sub, _ in rows]
 
     entries = ""
-    for subject in subjects:
-        book_count = len(subject.books)
+    for subject, book_count in rows:
         entries += f"""
   <entry>
     <id>urn:ebk:subject:{subject.id}</id>
@@ -549,8 +572,9 @@ async def opds_subject_books(
         raise HTTPException(status_code=404, detail="Subject not found")
 
     offset = (page - 1) * limit
-    books = subject.books[offset:offset + limit]
-    total = len(subject.books)
+    q = _active_books(lib).join(Book.subjects).filter(Subject.id == subject_id)
+    total = q.count()
+    books = q.order_by(Book.title, Book.id).offset(offset).limit(limit).all()
 
     entries = "".join(build_entry(book, base_url) for book in books)
 
@@ -587,6 +611,7 @@ async def opds_languages(request: Request):
     # Get languages with book counts
     languages = (lib.session.query(Book.language, func.count(Book.id))
                  .filter(Book.language.isnot(None))
+                 .filter(Book.archived_at.is_(None))
                  .group_by(Book.language)
                  .order_by(func.count(Book.id).desc())
                  .all())
@@ -595,7 +620,7 @@ async def opds_languages(request: Request):
     for lang, count in languages:
         entries += f"""
   <entry>
-    <id>urn:ebk:language:{lang}</id>
+    <id>urn:ebk:language:{escape_xml(lang)}</id>
     <title>{escape_xml(lang)}</title>
     <content type="text">{count} books</content>
     <link rel="subsection" href="{base_url}/opds/language/{quote(lang)}" type="{OPDS_ACQUISITION_MIME}"/>

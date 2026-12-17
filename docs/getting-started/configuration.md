@@ -6,16 +6,18 @@ overridden on the command line.
 
 ## Configuration file location
 
-The path is fixed and kept from the project's `ebk` days for backward
-compatibility:
+The file follows the XDG Base Directory specification:
 
 ```
-~/.config/ebk/config.json
+$XDG_CONFIG_HOME/book-memex/config.json     # default: ~/.config/book-memex/config.json
 ```
 
-If the `~/.config` directory does not exist, book-memex falls back to
-`~/.ebk/config.json`. There are no environment variables that change this
-location, and `XDG_CONFIG_HOME` is not consulted.
+`XDG_CONFIG_HOME` is used only when it is an absolute path. If that file does not
+exist but a config from the project's `ebk` days does, the old file is read and
+saved instead, so an existing setup keeps working and is never split across two
+files. The legacy locations are checked in this order:
+`$XDG_CONFIG_HOME/ebk/config.json`, `~/.config/ebk/config.json`,
+`~/.ebk/config.json`. Nothing is moved.
 
 ## Configuration structure
 
@@ -117,17 +119,18 @@ includes destructive routes.
 
 ```bash
 book-memex config --show            # prints the values actually loaded
-ls -la ~/.config/ebk/config.json
+ls -la ~/.config/book-memex/config.json ~/.config/ebk/config.json
 book-memex config --init            # create it if missing
 ```
 
 ### Invalid JSON
 
-If the file cannot be parsed, book-memex prints a warning and falls back to the
-defaults. To start over:
+If the file cannot be parsed, or holds unknown keys, book-memex prints a warning
+to stderr and falls back to the defaults (stdout stays clean, which matters for
+`mcp-serve`). To start over, move the file aside (here the default location):
 
 ```bash
-mv ~/.config/ebk/config.json ~/.config/ebk/config.json.bak
+mv ~/.config/book-memex/config.json ~/.config/book-memex/config.json.bak
 book-memex config --init
 ```
 

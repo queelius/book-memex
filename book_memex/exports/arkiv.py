@@ -14,7 +14,9 @@ Record URI scheme::
     book-memex://marginalia/<uuid>
     book-memex://reading/<uuid>
 
-Only non-archived rows (``archived_at IS NULL``) are emitted.
+Only non-archived rows (``archived_at IS NULL``) are emitted. Notes keep
+their text when a linked book is archived, but references to archived books
+are stripped; reading sessions of archived books are omitted.
 
 Compression choice prioritises longevity: ``.zip`` and ``.tar.gz`` are
 both ubiquitous on every OS (30+ years of universal tooling). Modern
@@ -34,6 +36,7 @@ from arkiv import bundle_format, records_to_jsonl, write_bundle
 from sqlalchemy.orm import Session
 
 from ..db.models import Book, Marginalia, ReadingSession
+from .projection import active_books_of, scope_for, session_is_active
 
 
 __all__ = ["export_arkiv", "ArkivExporter", "SCHEMA", "MEMBER"]
@@ -322,6 +325,10 @@ class ArkivExporter:
             .order_by(Marginalia.id.asc())
         )
         for m in q:
+            # Keep the authored note even when its books are archived, but
+            # strip references to archived books (book-B-B6): an arkiv bundle
+            # is interchange, not a recovery snapshot of archived rows.
+            linked = active_books_of(m)
             yield {
                 "kind": "marginalia",
                 "uri": m.uri,
@@ -333,8 +340,8 @@ class ArkivExporter:
                 "category": m.category,
                 "color": m.color,
                 "pinned": bool(m.pinned),
-                "scope": m.scope,
-                "book_uris": [b.uri for b in m.books],
+                "scope": scope_for(m, linked),
+                "book_uris": [b.uri for b in linked],
                 "created_at": _iso(m.created_at),
                 "updated_at": _iso(m.updated_at),
             }
@@ -346,6 +353,8 @@ class ArkivExporter:
             .order_by(ReadingSession.id.asc())
         )
         for rs in q:
+            if not session_is_active(rs):
+                continue  # its book is archived and not in the bundle
             yield {
                 "kind": "reading",
                 "uri": rs.uri,

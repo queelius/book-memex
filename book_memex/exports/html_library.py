@@ -20,6 +20,9 @@ from typing import List, Optional, Dict, Any
 import json
 from datetime import datetime
 
+from .html_safety import json_for_script
+from .projection import active_books_of, scope_for
+
 
 def export_to_html(
     books: List,
@@ -127,8 +130,8 @@ def export_to_html(
                     'color': m.color,
                     'category': m.category,
                     'pinned': m.pinned,
-                    'scope': m.scope,
-                    'book_ids': [b.id for b in m.books],
+                    'scope': scope_for(m, active_books_of(m)),
+                    'book_ids': [b.id for b in active_books_of(m)],
                     'created_at': m.created_at.isoformat() if m.created_at else None,
                 }
                 for m in sorted(
@@ -173,11 +176,14 @@ def _generate_html_template(
 ) -> str:
     """Generate the complete HTML template with embedded CSS and JavaScript."""
 
-    books_json = json.dumps(books_data, indent=None, ensure_ascii=False)
-    stats_json = json.dumps(stats, indent=None, ensure_ascii=False)
-    nav_json = json.dumps(nav_data, indent=None, ensure_ascii=False)
-    base_url_json = json.dumps(base_url, ensure_ascii=False)
-    views_json = json.dumps(views or [], indent=None, ensure_ascii=False)
+    # Every blob is embedded in an inline <script>; json_for_script escapes
+    # `<`, `>` and `&` so metadata such as a title containing `</script>`
+    # cannot break out of it (book-B-B4).
+    books_json = json_for_script(books_data, indent=None, ensure_ascii=False)
+    stats_json = json_for_script(stats, indent=None, ensure_ascii=False)
+    nav_json = json_for_script(nav_data, indent=None, ensure_ascii=False)
+    base_url_json = json_for_script(base_url, ensure_ascii=False)
+    views_json = json_for_script(views or [], indent=None, ensure_ascii=False)
     export_date = datetime.now().strftime('%Y-%m-%d %H:%M')
 
     return f'''<!DOCTYPE html>
@@ -1341,9 +1347,8 @@ def _generate_html_template(
                 viewsSection.style.display = 'block';
                 viewsList.innerHTML = VIEWS.map(v => {{
                     const bookCount = v.book_ids ? v.book_ids.length : 0;
-                    const escapedName = v.name.replace(/'/g, "\\\\'");
-                    return `<div class="nav-item" data-view="${{escapedName}}" onclick="setViewFilter('${{escapedName}}')">
-                        <span>📋</span> ${{v.name}}
+                    return `<div class="nav-item" data-view="${{escapeHtml(v.name)}}" onclick="setViewFilter(this.dataset.view)">
+                        <span>📋</span> ${{escapeHtml(v.name)}}
                         <span class="nav-item-count">${{bookCount}}</span>
                     </div>`;
                 }}).join('');
@@ -1373,8 +1378,8 @@ def _generate_html_template(
                 el.style.display = 'block';
                 const items = NAV[type].slice(0, 50);
                 el.innerHTML = items.map(item =>
-                    `<div class="nav-item" style="padding: 6px 12px; font-size: 0.8rem;" onclick="setSubfilter('${{type}}', '${{item.replace(/'/g, "\\\\'")}}')">
-                        ${{item.length > 30 ? item.substring(0, 30) + '...' : item}}
+                    `<div class="nav-item" style="padding: 6px 12px; font-size: 0.8rem;" data-type="${{escapeHtml(type)}}" data-value="${{escapeHtml(item)}}" onclick="setSubfilter(this.dataset.type, this.dataset.value)">
+                        ${{escapeHtml(item.length > 30 ? item.substring(0, 30) + '...' : item)}}
                     </div>`
                 ).join('');
                 if (NAV[type].length > 50) {{
@@ -1411,7 +1416,7 @@ def _generate_html_template(
             currentSubfilter = null;
             currentPage = 1;
             document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
-            document.querySelector(`.nav-item[data-view="${{viewName}}"]`)?.classList.add('active');
+            document.querySelector(`.nav-item[data-view="${{CSS.escape(viewName)}}"]`)?.classList.add('active');
             applyFilters();
             if (window.innerWidth < 1024) toggleSidebar();
         }}
@@ -1646,7 +1651,7 @@ def _generate_html_template(
                 <div class="book-card" onclick="showDetails(${{book.id}})">
                     <div class="book-cover">
                         ${{marginaliaBadge}}
-                        ${{coverUrl ? `<img src="${{coverUrl}}" alt="" loading="lazy" onerror="this.parentElement.innerHTML='<div class=\\'book-cover-placeholder\\'>📖</div>'">` : '<div class="book-cover-placeholder">📖</div>'}}
+                        ${{coverUrl ? `<img src="${{escapeHtml(coverUrl)}}" alt="" loading="lazy" onerror="this.parentElement.innerHTML='<div class=\\'book-cover-placeholder\\'>📖</div>'">` : '<div class="book-cover-placeholder">📖</div>'}}
                     </div>
                     <div class="book-info">
                         <div class="book-title">${{escapeHtml(book.title)}}</div>
@@ -1654,7 +1659,7 @@ def _generate_html_template(
                         <div class="book-meta">
                             ${{book.personal?.favorite ? '<span class="book-badge badge-favorite">⭐</span>' : ''}}
                             ${{book.personal?.queue_position ? `<span class="book-badge badge-queue">#${{book.personal.queue_position}}</span>` : ''}}
-                            ${{book.files.map(f => `<span class="book-badge badge-format">${{f.format}}</span>`).join('')}}
+                            ${{book.files.map(f => `<span class="book-badge badge-format">${{escapeHtml(f.format)}}</span>`).join('')}}
                         </div>
                         ${{rating ? `<div class="book-rating">${{rating}}</div>` : ''}}
                     </div>
@@ -1669,7 +1674,7 @@ def _generate_html_template(
             return `
                 <div class="book-list-item" onclick="showDetails(${{book.id}})">
                     <div class="book-list-cover">
-                        ${{coverUrl ? `<img src="${{coverUrl}}" alt="" loading="lazy">` : ''}}
+                        ${{coverUrl ? `<img src="${{escapeHtml(coverUrl)}}" alt="" loading="lazy">` : ''}}
                     </div>
                     <div class="book-list-info">
                         <div class="book-list-title">
@@ -1677,9 +1682,9 @@ def _generate_html_template(
                         </div>
                         <div class="book-list-author">${{escapeHtml(author)}}</div>
                         <div class="book-list-meta">
-                            ${{book.publication_date ? `<span>📅 ${{book.publication_date}}</span>` : ''}}
-                            ${{book.language ? `<span>🌐 ${{book.language.toUpperCase()}}</span>` : ''}}
-                            ${{book.files.map(f => `<span>📄 ${{f.format.toUpperCase()}}</span>`).join('')}}
+                            ${{book.publication_date ? `<span>📅 ${{escapeHtml(book.publication_date)}}</span>` : ''}}
+                            ${{book.language ? `<span>🌐 ${{escapeHtml(book.language.toUpperCase())}}</span>` : ''}}
+                            ${{book.files.map(f => `<span>📄 ${{escapeHtml(f.format.toUpperCase())}}</span>`).join('')}}
                             ${{book.personal?.rating ? `<span>⭐ ${{book.personal.rating}}</span>` : ''}}
                         </div>
                     </div>
@@ -1707,8 +1712,8 @@ def _generate_html_template(
                             <tr onclick="showDetails(${{book.id}})">
                                 <td><span class="table-title">${{book.personal?.favorite ? '⭐ ' : ''}}${{escapeHtml(book.title)}}</span></td>
                                 <td>${{escapeHtml(book.authors.map(a => a.name).join(', ') || '-')}}</td>
-                                <td>${{book.publication_date?.substring(0, 4) || '-'}}</td>
-                                <td>${{book.files.map(f => f.format.toUpperCase()).join(', ')}}</td>
+                                <td>${{escapeHtml(book.publication_date?.substring(0, 4) || '-')}}</td>
+                                <td>${{escapeHtml(book.files.map(f => f.format.toUpperCase()).join(', '))}}</td>
                                 <td>${{book.personal?.rating ? '★'.repeat(Math.round(book.personal.rating)) : '-'}}</td>
                                 <td class="marginalia-cell">${{noteCount > 0 ? '📝 ' + noteCount : '—'}}</td>
                             </tr>
@@ -1816,7 +1821,7 @@ def _generate_html_template(
             let html = '';
 
             if (coverUrl) {{
-                html += `<div class="modal-cover"><img src="${{coverUrl}}" alt="" onerror="this.style.display='none'"></div>`;
+                html += `<div class="modal-cover"><img src="${{escapeHtml(coverUrl)}}" alt="" onerror="this.style.display='none'"></div>`;
             }}
 
             if (book.subtitle) {{
@@ -1857,8 +1862,8 @@ def _generate_html_template(
 
             const meta = [];
             if (book.publisher) meta.push(`Publisher: ${{escapeHtml(book.publisher)}}`);
-            if (book.publication_date) meta.push(`Published: ${{book.publication_date}}`);
-            if (book.language) meta.push(`Language: ${{book.language.toUpperCase()}}`);
+            if (book.publication_date) meta.push(`Published: ${{escapeHtml(book.publication_date)}}`);
+            if (book.language) meta.push(`Language: ${{escapeHtml(book.language.toUpperCase())}}`);
             if (book.page_count) meta.push(`Pages: ${{book.page_count}}`);
             if (meta.length) {{
                 html += `<div class="detail-section"><div class="detail-label">Details</div><div class="detail-value">${{meta.join(' • ')}}</div></div>`;
@@ -1871,12 +1876,12 @@ def _generate_html_template(
             if (book.files.length) {{
                 html += `<div class="detail-section"><div class="detail-label">Files</div><ul class="file-list">${{book.files.map(f => {{
                     const url = BASE_URL ? BASE_URL + '/' + f.path : f.path;
-                    return `<li class="file-item"><a href="${{url}}" class="file-link" target="_blank">${{f.format.toUpperCase()}}</a><span class="file-size">${{formatBytes(f.size_bytes)}}</span></li>`;
+                    return `<li class="file-item"><a href="${{escapeHtml(url)}}" class="file-link" target="_blank">${{escapeHtml(f.format.toUpperCase())}}</a><span class="file-size">${{formatBytes(f.size_bytes)}}</span></li>`;
                 }}).join('')}}</ul></div>`;
             }}
 
             if (book.identifiers.length) {{
-                html += `<div class="detail-section"><div class="detail-label">Identifiers</div><div class="detail-value">${{book.identifiers.map(i => `${{i.scheme.toUpperCase()}}: ${{i.value}}`).join('<br>')}}</div></div>`;
+                html += `<div class="detail-section"><div class="detail-label">Identifiers</div><div class="detail-value">${{book.identifiers.map(i => `${{escapeHtml(i.scheme.toUpperCase())}}: ${{escapeHtml(i.value)}}`).join('<br>')}}</div></div>`;
             }}
 
             document.getElementById('modal-body').innerHTML = html;
@@ -1921,10 +1926,14 @@ def _generate_html_template(
         }}
 
         function escapeHtml(text) {{
-            if (!text) return '';
-            const div = document.createElement('div');
-            div.textContent = text;
-            return div.innerHTML;
+            // Safe for text nodes and quoted attribute values.
+            if (text === null || text === undefined) return '';
+            return String(text)
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
         }}
 
         function formatBytes(bytes) {{

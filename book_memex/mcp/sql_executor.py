@@ -10,6 +10,12 @@ _AUTHORIZER_ALLOWED = frozenset({
     sqlite3.SQLITE_FUNCTION,
 })
 
+# PRAGMAs the authorizer admits, by name, only as reads (no argument). FTS5's
+# virtual-table constructor reads ``PRAGMA data_version``; without it every
+# FTS table (books_fts, book_content_fts, ...) fails with "vtable constructor
+# failed" (book-B review R1, book-A-B6).
+_AUTHORIZER_PRAGMAS = frozenset({"data_version"})
+
 _SELECT_PREFIX = re.compile(r"^\s*SELECT\b", re.IGNORECASE)
 
 DEFAULT_MAX_ROWS = 1000
@@ -26,8 +32,11 @@ def readonly_uri(db_path: Path) -> str:
 
 
 def _sqlite_authorizer(action, arg1, arg2, db_name, trigger_name):
-    """SQLite authorizer callback — only allows SELECT/READ/FUNCTION."""
+    """SQLite authorizer: SELECT/READ/FUNCTION plus the read-only PRAGMAs above."""
     if action in _AUTHORIZER_ALLOWED:
+        return sqlite3.SQLITE_OK
+    if (action == sqlite3.SQLITE_PRAGMA and arg2 is None
+            and (arg1 or "").lower() in _AUTHORIZER_PRAGMAS):
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
 

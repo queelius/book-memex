@@ -2,12 +2,15 @@
 Configuration management for EBK.
 
 Handles loading and saving user configuration from:
-- XDG config directory: ~/.config/ebk/config.json
-- Fallback: ~/.ebk/config.json
-- Legacy: ~/.ebkrc (for backward compatibility)
+- ``$XDG_CONFIG_HOME/book-memex/config.json`` (default ``~/.config/book-memex/``)
+- Legacy, used only when the file above does not exist:
+  ``$XDG_CONFIG_HOME/ebk/config.json``, ``~/.config/ebk/config.json`` or
+  ``~/.ebk/config.json``
 """
 
 import json
+import os
+import sys
 from pathlib import Path
 from typing import Dict, Any, Optional
 from dataclasses import dataclass, asdict, field
@@ -68,26 +71,47 @@ class EBKConfig:
         )
 
 
+def _config_home() -> Path:
+    """``$XDG_CONFIG_HOME`` when set to an absolute path, else ``~/.config``."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg and Path(xdg).is_absolute():
+        return Path(xdg)
+    return Path.home() / ".config"
+
+
 def get_config_path() -> Path:
     """
     Get configuration file path.
 
-    Follows XDG Base Directory specification:
-    1. $XDG_CONFIG_HOME/ebk/config.json (usually ~/.config/ebk/config.json)
-    2. Fallback: ~/.ebk/config.json
+    Follows the XDG Base Directory specification:
+
+    1. ``$XDG_CONFIG_HOME/book-memex/config.json`` (default
+       ``~/.config/book-memex/config.json``).
+    2. If that file does not exist but a pre-rename config does
+       (``$XDG_CONFIG_HOME/ebk/config.json``, ``~/.config/ebk/config.json``
+       or ``~/.ebk/config.json``, in that order), the legacy file is used for
+       reading and saving, so an existing setup keeps working and is never
+       split across two files. Nothing is moved.
 
     Returns:
         Path to config file
     """
-    # Try XDG config directory first
-    xdg_config_home = Path.home() / ".config"
-    if xdg_config_home.exists():
-        config_dir = xdg_config_home / "ebk"
-    else:
-        # Fallback to ~/.ebk
-        config_dir = Path.home() / ".ebk"
-
-    return config_dir / "config.json"
+    config_home = _config_home()
+    current = config_home / "book-memex" / "config.json"
+    if current.exists():
+        return current
+    # The pre-rename code always used ~/.config/ebk, whatever XDG_CONFIG_HOME
+    # said, so that path stays a candidate when XDG_CONFIG_HOME points
+    # elsewhere (book-B review R6).
+    legacy_candidates = (
+        config_home / "ebk" / "config.json",
+        Path.home() / ".config" / "ebk" / "config.json",
+        Path.home() / ".ebk" / "config.json",
+    )
+    for legacy in legacy_candidates:
+        if legacy.exists():
+            return legacy
+    return current
 
 
 def load_config() -> EBKConfig:
@@ -107,9 +131,12 @@ def load_config() -> EBKConfig:
         with open(config_path, 'r') as f:
             data = json.load(f)
         return EBKConfig.from_dict(data)
-    except (json.JSONDecodeError, OSError) as e:
-        print(f"Warning: Failed to load config from {config_path}: {e}")
-        print("Using default configuration")
+    except (json.JSONDecodeError, OSError, TypeError, AttributeError, ValueError) as e:
+        # A malformed file (bad JSON, unknown keys, wrong shapes) falls back
+        # to defaults. stderr, never stdout: `mcp-serve` speaks JSON-RPC on stdout
+        # (book-B-B21).
+        print(f"Warning: Failed to load config from {config_path}: {e}", file=sys.stderr)
+        print("Using default configuration", file=sys.stderr)
         return EBKConfig()
 
 

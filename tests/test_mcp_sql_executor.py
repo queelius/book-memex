@@ -44,6 +44,24 @@ class TestReadOnlySQLExecutor:
         result = executor.execute("PRAGMA table_info(books)")
         assert "error" in result
 
+    def test_fts_tables_are_queryable(self, executor):
+        """FTS5 reads PRAGMA data_version when it opens a table; the
+        authorizer admits that one read-only pragma (review R1, book-A-B6)."""
+        for table in ("books_fts", "book_content_fts"):
+            result = executor.execute(f"SELECT * FROM {table} WHERE {table} MATCH 'x'")
+            assert "error" not in result, (table, result)
+            assert result["row_count"] == 0
+
+    def test_only_data_version_pragma_is_admitted(self):
+        import sqlite3
+        from book_memex.mcp.sql_executor import _sqlite_authorizer
+
+        ok, deny = sqlite3.SQLITE_OK, sqlite3.SQLITE_DENY
+        assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, "data_version", None, "main", None) == ok
+        assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, "data_version", "1", "main", None) == deny
+        for name in ("table_info", "journal_mode", "writable_schema", None):
+            assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, name, None, "main", None) == deny
+
     def test_parameterized_query(self, executor):
         result = executor.execute(
             "SELECT name FROM sqlite_master WHERE type=?", params=["table"]

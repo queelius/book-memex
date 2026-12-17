@@ -43,16 +43,25 @@ are skipped), and the higher rating and more advanced reading status win.
 
 ## Purging
 
-`book purge` physically removes every book matching the criteria. It is a dry
-run unless you pass `--execute`:
+`book purge` removes every book matching the criteria. It needs at least one
+criterion (`--no-files`, `--no-supported-formats`, `--language`, `--format`,
+`--unread`, `--max-rating`, `--author`, `--subject`) and is a dry run unless
+you pass `--execute`.
+
+`--execute` archives the matches (a soft delete, like `book delete`): they
+disappear from listings, search, views, exports and OPDS, but keep their
+files, notes and reading history, and `book restore <id>` brings them back.
+To remove them for good, add `--hard`; `--hard --delete-files` also deletes
+their files and covers from disk, which is what frees space.
 
 ```bash
-book-memex book purge ~/my-library --no-files
-book-memex book purge ~/my-library --no-supported-formats --execute
-book-memex book purge ~/my-library --unread --max-rating 2 --execute --delete-files
+book-memex book purge ~/my-library --no-files                          # preview
+book-memex book purge ~/my-library --no-supported-formats --execute    # archive
+book-memex book purge ~/my-library --unread --max-rating 2 --execute --hard --delete-files
+book-memex query list ~/my-library --archived                          # what is archived
 ```
 
-For reversible removal of individual books use `book delete` (a soft delete).
+`--delete-files` without `--hard` is refused.
 
 ## Rebuilding indexes
 

@@ -411,15 +411,42 @@
 
   /* ── Progress sync ─────────────────────────────────────────── */
 
+  // Saves are debounced for 2 s. The latest unsaved position is kept in
+  // pendingProgress and flushed when the page is hidden or closed, so a
+  // quick close (or a mobile tab switch) does not lose it.
+  var pendingProgress = null;
+
   function syncProgress(anchor, percentage) {
+    pendingProgress = { book_id: BOOK.id, anchor: anchor, percentage: percentage };
     clearTimeout(progressDebounce);
     progressDebounce = setTimeout(function () {
-      api("PATCH", "/api/reading/progress", {
-        book_id: BOOK.id,
-        anchor: anchor,
-        percentage: percentage,
-      });
+      var body = pendingProgress;
+      pendingProgress = null;
+      if (body) api("PATCH", "/api/reading/progress", body);
     }, 2000);
+  }
+
+  function flushProgress() {
+    if (!pendingProgress) return;
+    clearTimeout(progressDebounce);
+    var body = JSON.stringify(pendingProgress);
+    pendingProgress = null;
+    try {
+      // keepalive lets the request outlive the page; PATCH sets the exact
+      // position (sendBeacon can only POST).
+      fetch("/api/reading/progress", {
+        method: "PATCH",
+        keepalive: true,
+        headers: { "Content-Type": "application/json" },
+        body: body,
+      });
+    } catch (err) {
+      // The POST endpoint only moves progress forward, which is fine here.
+      navigator.sendBeacon(
+        "/api/reading/progress",
+        new Blob([body], { type: "application/json" })
+      );
+    }
   }
 
   // URL fragment mirrors the current anchor so the reader URL is
@@ -777,7 +804,15 @@
       hideHighlightToolbar();
     });
 
-    window.addEventListener("beforeunload", endSession);
+    window.addEventListener("beforeunload", function () {
+      flushProgress();
+      endSession();
+    });
+    // pagehide/visibilitychange fire reliably on mobile, unlike beforeunload.
+    window.addEventListener("pagehide", flushProgress);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") flushProgress();
+    });
   }
 
   /* ── Init ──────────────────────────────────────────────────── */

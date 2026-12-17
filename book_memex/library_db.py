@@ -71,7 +71,8 @@ class Library:
         Returns:
             Library instance
         """
-        library_path = Path(library_path)
+        # "~/books" must not become a literal ./~ directory (book-B-B26).
+        library_path = Path(library_path).expanduser()
         init_db(library_path, echo=echo)
         # Hold the thread-local registry proxy rather than a single resolved
         # Session (see R3): when this Library is shared across request threads

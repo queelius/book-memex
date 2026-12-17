@@ -18,6 +18,8 @@ install(show_locals=True)
 
 # Initialize Rich Console
 console = Console()
+# Warnings that must not end up in redirected command output.
+err_console = Console(stderr=True)
 
 # Configure logging to use Rich's RichHandler. Logs go to stderr: stdout is
 # reserved for command output, and for `mcp-serve` it is the JSON-RPC channel,
@@ -83,6 +85,9 @@ def resolve_library_path(library_path: Optional[Path]) -> Path:
             console.print("[yellow]Either provide a path or set default with:[/yellow]")
             console.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
             raise typer.Exit(code=1)
+
+    # A config value or a quoted argument can carry a literal "~" (book-B-B26).
+    library_path = Path(library_path).expanduser()
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
@@ -199,7 +204,7 @@ def init(
     """
     from .library_db import Library
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
 
     if library_path.exists() and any(library_path.iterdir()):
         console.print(f"[yellow]Warning: Directory {library_path} already exists and is not empty[/yellow]")
@@ -308,7 +313,9 @@ def backup(
     Create a backup of the library.
 
     Creates a compressed archive containing the database and optionally
-    book files and covers.
+    book files and covers. The database is captured with SQLite's backup
+    API, so the copy is consistent even while `serve` or `mcp-serve` is
+    writing.
 
     Examples:
         book-memex lib backup -o library-backup.tar.gz
@@ -316,89 +323,73 @@ def backup(
         book-memex lib backup ~/my-library -o full-backup.tar.gz
     """
     import tarfile
+    import tempfile
     import zipfile
-    import shutil
-    from datetime import datetime
+    from .exports.sqlite_snapshot import snapshot_sqlite
 
     library_path = resolve_library_path(library_path)
+    output = output.expanduser()
 
-    if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+    db_path = library_path / "library.db"
+    files_dir = library_path / "files"
+    covers_dir = library_path / "covers"
+
+    if not db_path.exists():
+        console.print(f"[red]Error: Database not found: {db_path}[/red]")
         raise typer.Exit(code=1)
 
+    # Determine archive type
+    output_str = str(output).lower()
+    is_tar = output_str.endswith('.tar.gz') or output_str.endswith('.tgz')
+    is_zip = output_str.endswith('.zip')
+
+    if not is_tar and not is_zip:
+        console.print("[red]Error: Output must be .tar.gz, .tgz, or .zip[/red]")
+        raise typer.Exit(code=1)
+
+    # An archive written under files/ or covers/ would be swept into itself.
+    out_resolved = output.resolve()
+    for managed in (files_dir, covers_dir):
+        if out_resolved.is_relative_to(managed.resolve()):
+            console.print(f"[red]Error: Output must not be inside {managed}[/red]")
+            raise typer.Exit(code=1)
+
     try:
-        db_path = library_path / "library.db"
-        files_dir = library_path / "files"
-        covers_dir = library_path / "covers"
-
-        if not db_path.exists():
-            console.print(f"[red]Error: Database not found: {db_path}[/red]")
-            raise typer.Exit(code=1)
-
         console.print(f"[cyan]Creating backup of {library_path}...[/cyan]")
-
-        # Determine archive type
-        output_str = str(output).lower()
-        is_tar = output_str.endswith('.tar.gz') or output_str.endswith('.tgz')
-        is_zip = output_str.endswith('.zip')
-
-        if not is_tar and not is_zip:
-            console.print("[red]Error: Output must be .tar.gz, .tgz, or .zip[/red]")
-            raise typer.Exit(code=1)
 
         file_count = 0
         total_size = 0
 
-        if is_tar:
-            with tarfile.open(output, "w:gz") as tar:
-                # Always include database
-                console.print("  Adding database...")
-                tar.add(db_path, arcname="library.db")
-                total_size += db_path.stat().st_size
-                file_count += 1
+        with tempfile.TemporaryDirectory(prefix="book-memex-backup-") as tmpdir:
+            console.print("  Snapshotting database...")
+            snapshot = snapshot_sqlite(db_path, Path(tmpdir) / "library.db")
 
-                # Include files if requested
-                if include_files and files_dir.exists():
-                    console.print("  Adding book files...")
-                    for f in files_dir.rglob("*"):
-                        if f.is_file():
-                            tar.add(f, arcname=f"files/{f.relative_to(files_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
+            members = [(snapshot, "library.db")]
+            if include_files and files_dir.exists():
+                members += [
+                    (f, f"files/{f.relative_to(files_dir)}")
+                    for f in sorted(files_dir.rglob("*")) if f.is_file()
+                ]
+            if include_covers and covers_dir.exists():
+                members += [
+                    (f, f"covers/{f.relative_to(covers_dir)}")
+                    for f in sorted(covers_dir.rglob("*")) if f.is_file()
+                ]
 
-                # Include covers if requested
-                if include_covers and covers_dir.exists():
-                    console.print("  Adding covers...")
-                    for f in covers_dir.rglob("*"):
-                        if f.is_file():
-                            tar.add(f, arcname=f"covers/{f.relative_to(covers_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
-        else:
-            with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
-                # Always include database
-                console.print("  Adding database...")
-                zf.write(db_path, "library.db")
-                total_size += db_path.stat().st_size
-                file_count += 1
-
-                # Include files if requested
-                if include_files and files_dir.exists():
-                    console.print("  Adding book files...")
-                    for f in files_dir.rglob("*"):
-                        if f.is_file():
-                            zf.write(f, f"files/{f.relative_to(files_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
-
-                # Include covers if requested
-                if include_covers and covers_dir.exists():
-                    console.print("  Adding covers...")
-                    for f in covers_dir.rglob("*"):
-                        if f.is_file():
-                            zf.write(f, f"covers/{f.relative_to(covers_dir)}")
-                            total_size += f.stat().st_size
-                            file_count += 1
+            if include_files or include_covers:
+                console.print("  Adding book files and covers...")
+            if is_tar:
+                with tarfile.open(output, "w:gz") as tar:
+                    for src, arcname in members:
+                        tar.add(src, arcname=arcname)
+                        total_size += src.stat().st_size
+                        file_count += 1
+            else:
+                with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as zf:
+                    for src, arcname in members:
+                        zf.write(src, arcname)
+                        total_size += src.stat().st_size
+                        file_count += 1
 
         backup_size = output.stat().st_size
 
@@ -407,75 +398,186 @@ def backup(
         console.print(f"  Original size: {total_size / 1024 / 1024:.1f} MB")
         console.print(f"  Backup size: {backup_size / 1024 / 1024:.1f} MB")
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error creating backup: {e}[/red]")
         raise typer.Exit(code=1)
+
+
+def _extract_backup(backup_file: Path, dest: Path) -> None:
+    """Extract a ``lib backup`` archive into ``dest`` without escaping it.
+
+    Tar members go through the ``data`` extraction filter (no absolute paths,
+    no ``..``, no links that leave ``dest``, no device files). Zip members are
+    checked the same way before extraction.
+    """
+    import tarfile
+    import zipfile
+
+    dest_resolved = dest.resolve()
+
+    def _inside(name: str) -> bool:
+        target = (dest_resolved / name).resolve()
+        return target == dest_resolved or target.is_relative_to(dest_resolved)
+
+    name = str(backup_file).lower()
+    if name.endswith(('.tar.gz', '.tgz')):
+        with tarfile.open(backup_file, "r:gz") as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(dest, filter="data")
+            else:  # pragma: no cover - Python without PEP 706 backport
+                members = tar.getmembers()
+                for m in members:
+                    if not (m.isfile() or m.isdir()) or not _inside(m.name):
+                        raise ValueError(f"unsafe archive member: {m.name!r}")
+                tar.extractall(dest, members=members)
+    elif name.endswith('.zip'):
+        with zipfile.ZipFile(backup_file, 'r') as zf:
+            for member in zf.namelist():
+                if not _inside(member):
+                    raise ValueError(f"unsafe archive member: {member!r}")
+            zf.extractall(dest)
+    else:
+        raise ValueError("backup must be a .tar.gz, .tgz or .zip file")
+
+
+# Signatures of the pre-fix plaintext path heuristic (book-B-B22, M1): it took
+# the author from the first component of an absolute path and the title from
+# the parent directory, so a file under /home/... was credited to "home" and
+# every untitled upload saved under /tmp was titled and authored "tmp".
+# `lib check --identity` reports books carrying them; nothing is changed.
+_LEGACY_PATH_AUTHORS = frozenset({
+    "home", "tmp", "Users", "mnt", "media", "var", "opt", "srv", "root",
+    "Volumes", "private", "run", "data",
+})
+_LEGACY_PATH_TITLES = frozenset({"tmp"})
+
+
+def _free_backup_name(target: Path) -> Path:
+    """``<target>.bak-<timestamp>``, with ``-2``, ``-3``... if that name is taken.
+
+    Two restores within one second used to pick the same name, and the
+    rename onto the existing ``.bak`` directory failed (book-B review R4).
+    """
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = target.with_name(f"{target.name}.bak-{stamp}")
+    n = 2
+    while os.path.lexists(candidate):
+        candidate = target.with_name(f"{target.name}.bak-{stamp}-{n}")
+        n += 1
+    return candidate
 
 
 @lib_app.command()
 def restore(
     backup_file: Path = typer.Argument(..., help="Backup file to restore (.tar.gz or .zip)"),
     library_path: Path = typer.Argument(..., help="Target library path (will be created)"),
-    force: bool = typer.Option(False, "--force", "-f", help="Overwrite existing library"),
+    force: bool = typer.Option(False, "--force", "-f", help="Replace an existing library (the old one is kept as a .bak directory)"),
 ):
     """
     Restore a library from backup.
 
-    Extracts a backup archive to create or restore a library.
+    The archive is extracted into a temporary directory next to the target
+    and its database is checked with `PRAGMA integrity_check` first. Only a
+    backup that passes replaces the target, by rename. With --force, an
+    existing library is renamed to `<name>.bak-<timestamp>` rather than
+    deleted, so a bad restore never loses the current library.
 
     Examples:
         book-memex lib restore backup.tar.gz ~/restored-library
-        book-memex lib restore backup.zip ~/my-library --force   # Overwrite existing
+        book-memex lib restore backup.zip ~/my-library --force   # Replace existing
     """
-    import tarfile
-    import zipfile
     import shutil
+    import tempfile
+    from .exports.sqlite_snapshot import integrity_ok
 
-    if not backup_file.exists():
+    backup_file = backup_file.expanduser()
+    library_path = library_path.expanduser()
+
+    if not backup_file.is_file():
         console.print(f"[red]Error: Backup file not found: {backup_file}[/red]")
         raise typer.Exit(code=1)
 
-    if library_path.exists():
-        if not force:
-            console.print(f"[red]Error: Library path exists: {library_path}[/red]")
-            console.print("[yellow]Use --force to overwrite[/yellow]")
+    target = library_path.resolve()
+    backup_resolved = backup_file.resolve()
+    if backup_resolved.is_relative_to(target):
+        console.print(
+            f"[red]Error: The backup file is inside the target library ({target}).[/red]"
+        )
+        console.print("[yellow]Move the backup outside the library, then restore.[/yellow]")
+        raise typer.Exit(code=1)
+
+    if target.exists() and not force:
+        console.print(f"[red]Error: Library path exists: {library_path}[/red]")
+        console.print("[yellow]Use --force to replace it (the old library is kept as a .bak directory)[/yellow]")
+        raise typer.Exit(code=1)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
+
+    console.print(f"[cyan]Restoring from {backup_file}...[/cyan]")
+    try:
+        _extract_backup(backup_file, staging)
+        ok, detail = integrity_ok(staging / "library.db")
+        if not ok:
+            raise ValueError(detail)
+    except Exception as e:
+        shutil.rmtree(staging, ignore_errors=True)
+        console.print(f"[red]Error restoring backup: {e}[/red]")
+        console.print("[yellow]Nothing was changed.[/yellow]")
+        raise typer.Exit(code=1)
+
+    previous = None
+    if target.exists():
+        previous = _free_backup_name(target)
+        try:
+            os.rename(target, previous)
+        except OSError as e:
+            # Nothing moved yet (EBUSY on a mount point, a name taken in a
+            # race...). The staging copy can be as large as the library, so
+            # never leave it behind.
+            shutil.rmtree(staging, ignore_errors=True)
+            console.print(f"[red]Error restoring backup: cannot move the existing library aside: {e}[/red]")
+            console.print("[yellow]Nothing was changed.[/yellow]")
             raise typer.Exit(code=1)
-        else:
-            console.print(f"[yellow]Removing existing library...[/yellow]")
-            shutil.rmtree(library_path)
+        try:
+            os.rename(staging, target)
+        except OSError as e:
+            shutil.rmtree(staging, ignore_errors=True)
+            console.print(f"[red]Error restoring backup: {e}[/red]")
+            try:
+                os.rename(previous, target)
+            except OSError as back_err:
+                console.print(
+                    f"[red]Could not move the existing library back ({back_err}); "
+                    f"it is intact at {previous}[/red]"
+                )
+            else:
+                console.print("[yellow]The existing library was put back unchanged.[/yellow]")
+            raise typer.Exit(code=1)
+    else:
+        try:
+            os.rename(staging, target)
+        except OSError as e:
+            shutil.rmtree(staging, ignore_errors=True)
+            console.print(f"[red]Error restoring backup: {e}[/red]")
+            console.print("[yellow]Nothing was changed.[/yellow]")
+            raise typer.Exit(code=1)
+
+    console.print(f"\n[green]✓ Library restored to: {library_path}[/green]")
+    if previous is not None:
+        console.print(f"  Previous library kept at: {previous}")
+        console.print("  [dim]Delete it once you have checked the restored library.[/dim]")
 
     try:
-        library_path.mkdir(parents=True, exist_ok=True)
-
-        backup_str = str(backup_file).lower()
-        is_tar = backup_str.endswith('.tar.gz') or backup_str.endswith('.tgz')
-
-        console.print(f"[cyan]Restoring from {backup_file}...[/cyan]")
-
-        if is_tar:
-            with tarfile.open(backup_file, "r:gz") as tar:
-                tar.extractall(library_path)
-        else:
-            with zipfile.ZipFile(backup_file, 'r') as zf:
-                zf.extractall(library_path)
-
-        # Verify database exists
-        db_path = library_path / "library.db"
-        if not db_path.exists():
-            console.print(f"[red]Error: Backup does not contain library.db[/red]")
-            raise typer.Exit(code=1)
-
-        console.print(f"\n[green]✓ Library restored to: {library_path}[/green]")
-
-        # Show stats
         from .library_db import Library
-        lib = Library.open(library_path)
+        lib = Library.open(target)
         book_count = lib.query().count()
         lib.close()
         console.print(f"  Books: {book_count}")
-
     except Exception as e:
-        console.print(f"[red]Error restoring backup: {e}[/red]")
+        console.print(f"[yellow]Restored, but could not open the library: {e}[/yellow]")
         raise typer.Exit(code=1)
 
 
@@ -484,7 +586,8 @@ def check(
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     fix: bool = typer.Option(False, "--fix", help="Attempt to fix issues (remove orphan DB entries)"),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Show all files, not just issues"),
-    identity: bool = typer.Option(False, "--identity", help="Report books whose stored unique_id no longer matches the canonical generator"),
+    identity: bool = typer.Option(False, "--identity", help="Report books whose stored unique_id no longer matches the canonical generator, and books that look like several books merged into one"),
+    verify_hashes: bool = typer.Option(False, "--verify-hashes", help="Re-hash every file (SHA-256) and compare with the stored hash; reads the whole library"),
 ):
     """
     Check library integrity and report issues.
@@ -493,30 +596,36 @@ def check(
     - Missing files: Database entries pointing to non-existent files
     - Orphan files: Files on disk not tracked in database
     - Books without files: Book entries with no associated files
-    - Hash mismatches: Files whose content doesn't match stored hash
+    - Hash mismatches (--verify-hashes): files whose content no longer
+      matches the SHA-256 stored at import (bit rot, edits)
     - Identity drift (--identity): rows whose stored unique_id differs from
-      what the canonical generator would produce today
+      what the canonical generator would produce today, plus books that
+      look like unrelated books merged into one record (two files of one
+      format, or an author/title such as "home" or "tmp" taken from a file
+      path by older imports)
 
     Examples:
         book-memex lib check                    # Check default library
         book-memex lib check ~/my-library       # Check specific library
         book-memex lib check --fix              # Remove orphan DB entries
         book-memex lib check --verbose          # Show all checked files
+        book-memex lib check --verify-hashes    # Also re-hash every file
         book-memex lib check --identity         # Reconcile durable IDs
     """
     from .library_db import Library
-    import hashlib
     import os
 
     library_path = resolve_library_path(library_path)
 
     if identity:
         from .db.models import Book
-        from .ident import compute_unique_id
+        from .ident import CONTENT_ID_PREFIX, compute_unique_id, content_unique_id
 
         lib = Library.open(library_path)
         try:
             mismatches = []
+            merged = []
+            path_derived = []
             for book in lib.session.query(Book).all():
                 meta = {
                     "title": book.title,
@@ -526,8 +635,36 @@ def check(
                     },
                 }
                 expected = compute_unique_id(meta)
+                if book.unique_id.startswith(CONTENT_ID_PREFIX):
+                    # Untitled imports take their id from the first file's hash.
+                    content_ids = {content_unique_id(f.file_hash) for f in book.files}
+                    if book.unique_id in content_ids:
+                        expected = book.unique_id
                 if book.unique_id != expected:
                     mismatches.append((book.id, book.unique_id, expected, book.title))
+
+                # Before the identity fix (book-B-M1), untitled files in one
+                # folder, and every untitled upload, were attached to one book
+                # as extra "formats". Two files of the same format in one book
+                # is the tell-tale sign.
+                formats = [(f.format or "").lower() for f in book.files]
+                dup_formats = sorted({fmt for fmt in formats if formats.count(fmt) > 1})
+                if dup_formats:
+                    merged.append((book.id, book.title, len(formats), dup_formats))
+
+                # The same heuristic also merged untitled files of *different*
+                # formats, and its signature is in the metadata itself: the
+                # author was the first absolute path component ("home",
+                # "tmp", "Users"...) and every untitled temp-file upload was
+                # titled "tmp".
+                path_authors = sorted(
+                    a.name for a in book.authors if a.name in _LEGACY_PATH_AUTHORS
+                )
+                path_title = book.title in _LEGACY_PATH_TITLES
+                if path_authors or path_title:
+                    path_derived.append(
+                        (book.id, book.title, path_authors, path_title, sorted(set(formats)), len(formats))
+                    )
 
             if not mismatches:
                 console.print("[green]✓ All book unique_ids match the canonical generator[/green]")
@@ -543,6 +680,41 @@ def check(
                 console.print(
                     "\n[dim]These are not auto-fixed: changing a unique_id would break "
                     "existing book-memex://book/<id> references in trails and marginalia.[/dim]"
+                )
+
+            if not merged:
+                console.print("[green]✓ No book has two files of the same format[/green]")
+            else:
+                console.print(
+                    f"\n[yellow]{len(merged)} book(s) hold several files of one format; "
+                    f"they may be distinct books merged into one record:[/yellow]"
+                )
+                for bid, title, count, dups in merged:
+                    console.print(f"  • [{bid}] {title}: {count} files ({', '.join(dups)} repeated)")
+                console.print(
+                    "\n[dim]Review them with `book-memex book info <id>`. Nothing is split "
+                    "automatically.[/dim]"
+                )
+
+            if not path_derived:
+                console.print("[green]✓ No book has a path-derived author or title[/green]")
+            else:
+                console.print(
+                    f"\n[yellow]{len(path_derived)} book(s) carry an author or title taken from a "
+                    f"file path by older imports; they may be misattributed, or several "
+                    f"untitled files merged into one record:[/yellow]"
+                )
+                for bid, title, authors, by_title, fmts, count in path_derived:
+                    signs = [f"author '{a}'" for a in authors]
+                    if by_title:
+                        signs.append(f"title '{title}'")
+                    console.print(
+                        f"  • [{bid}] {title}: {count} file(s) ({', '.join(fmts) or 'none'}); "
+                        f"{', '.join(signs)}"
+                    )
+                console.print(
+                    "\n[dim]Fix the metadata with `book-memex book edit <id>`. The book's id is "
+                    "kept, so existing references stay valid.[/dim]"
                 )
             return
         finally:
@@ -594,6 +766,24 @@ def check(
                     elif verbose:
                         console.print(f"  [green]✓ {rel_path}[/green]")
 
+        # Re-hash files on request (streams every byte, so opt-in).
+        if verify_hashes:
+            console.print("\n[bold]Verifying file hashes...[/bold]")
+            for f in db_files:
+                file_path = library_path / f.path
+                if not file_path.exists():
+                    continue  # already reported as missing
+                actual = File.compute_hash(file_path)
+                if actual != f.file_hash:
+                    issues["hash_mismatches"].append({
+                        "id": f.id,
+                        "path": f.path,
+                        "book_id": f.book_id,
+                    })
+                    console.print(f"  [red]✗ Hash mismatch: {f.path}[/red]")
+                elif verbose:
+                    console.print(f"  [green]✓ {f.path}[/green]")
+
         # Check for books without files
         console.print("\n[bold]Checking for books without files...[/bold]")
         books_without_files = lib.session.query(Book).filter(
@@ -641,6 +831,8 @@ def check(
         if total_issues > 0 and not fix:
             raise typer.Exit(code=1)
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error checking library: {e}[/red]")
         raise typer.Exit(code=1)
@@ -690,19 +882,27 @@ def import_add(
             extracted = extract_metadata(str(file_path))
             metadata.update(extracted)
 
-        # Override with CLI arguments
-        if title:
-            metadata['title'] = title
-        if authors:
-            metadata['creators'] = [a.strip() for a in authors.split(',')]
+        # Override with CLI arguments. Naming the book replaces the
+        # content-hash identity used for untitled files.
+        from .extract_metadata import apply_metadata_overrides
+        apply_metadata_overrides(
+            metadata,
+            title=title,
+            creators=[a.strip() for a in authors.split(',')] if authors else None,
+        )
         if subjects:
             metadata['subjects'] = [s.strip() for s in subjects.split(',')]
         if language:
             metadata['language'] = language
 
-        # Ensure title exists
-        if 'title' not in metadata:
+        # Ensure title exists. With no name at all, the id comes from the
+        # file content so unrelated files with one stem do not merge.
+        if not metadata.get('title'):
             metadata['title'] = file_path.stem
+            if not metadata.get('creators'):
+                from .db.models import File as _File
+                from .ident import IDENTITY_HASH_KEY
+                metadata[IDENTITY_HASH_KEY] = _File.compute_hash(file_path)
 
         # Import book
         book = lib.add_book(
@@ -798,6 +998,8 @@ def import_calibre(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error importing Calibre library: {e}[/red]")
         logger.exception("Calibre import error details:")
@@ -986,6 +1188,8 @@ def import_folder(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error importing folder: {e}[/red]")
         logger.exception("Folder import error details:")
@@ -1010,10 +1214,8 @@ def import_url(
         book-memex import url https://example.com/book.pdf ~/my-library
     """
     import httpx
-    import re
-    import tempfile
     from .library_db import Library
-    from .extract_metadata import extract_metadata
+    from . import remote_import
 
     library_path = resolve_library_path(library_path)
 
@@ -1021,78 +1223,35 @@ def import_url(
         console.print("[red]Error: Invalid URL. Must start with http:// or https://[/red]")
         raise typer.Exit(code=1)
 
-    supported_extensions = {'.pdf', '.epub', '.mobi', '.azw', '.azw3', '.txt'}
-
     try:
         lib = Library.open(library_path)
+        try:
+            console.print(f"Downloading from: {url}")
+            # Streamed into a private temp dir under the original file name;
+            # removed on every path (book-B-B25).
+            with remote_import.download_dir() as tmp_dir:
+                with httpx.Client(follow_redirects=True, timeout=60.0) as client:
+                    tmp_path = remote_import.download(url, tmp_dir, client=client)
+                size_kb = tmp_path.stat().st_size / 1024
+                console.print(f"Downloaded: {tmp_path.name} ({size_kb:.1f} KB)")
+                book = remote_import.import_local_file(
+                    lib, tmp_path, extract_text=not no_text, extract_cover=not no_cover
+                )
 
-        console.print(f"Downloading from: {url}")
+            if book:
+                console.print(f"[green]✓ Imported: {book.title}[/green]")
+                console.print(f"  ID: {book.id}")
+                console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+            else:
+                console.print("[yellow]Import failed or book already exists[/yellow]")
+        finally:
+            lib.close()
 
-        with httpx.Client(follow_redirects=True, timeout=60.0) as client:
-            response = client.get(url)
-            response.raise_for_status()
-
-            # Try to determine filename
-            filename = None
-            content_disposition = response.headers.get('content-disposition', '')
-            if 'filename=' in content_disposition:
-                match = re.search(r'filename[*]?=["\']?([^"\';]+)', content_disposition)
-                if match:
-                    filename = match.group(1)
-
-            if not filename:
-                from urllib.parse import urlparse, unquote
-                parsed = urlparse(url)
-                filename = unquote(parsed.path.split('/')[-1])
-
-            if not filename:
-                filename = 'downloaded_book'
-
-            # Check extension
-            ext = Path(filename).suffix.lower()
-            if ext not in supported_extensions:
-                content_type = response.headers.get('content-type', '')
-                if 'pdf' in content_type:
-                    ext = '.pdf'
-                elif 'epub' in content_type:
-                    ext = '.epub'
-                else:
-                    console.print(f"[red]Error: Unsupported file type. Supported: {', '.join(supported_extensions)}[/red]")
-                    lib.close()
-                    raise typer.Exit(code=1)
-                filename = Path(filename).stem + ext
-
-            # Save to temp file
-            with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                tmp.write(response.content)
-                tmp_path = Path(tmp.name)
-
-        console.print(f"Downloaded: {filename} ({len(response.content) / 1024:.1f} KB)")
-
-        # Extract metadata and import
-        metadata = extract_metadata(str(tmp_path))
-        if 'title' not in metadata or not metadata['title']:
-            metadata['title'] = Path(filename).stem
-
-        book = lib.add_book(
-            tmp_path,
-            metadata=metadata,
-            extract_text=not no_text,
-            extract_cover=not no_cover
-        )
-
-        # Clean up temp file
-        tmp_path.unlink()
-
-        if book:
-            console.print(f"[green]✓ Imported: {book.title}[/green]")
-            console.print(f"  ID: {book.id}")
-            console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
-        else:
-            console.print("[yellow]Import failed or book already exists[/yellow]")
-
-        lib.close()
-
+    except typer.Exit:
+        raise
+    except remote_import.RemoteImportError as e:
+        console.print(f"[red]Error: {e}[/red]")
+        raise typer.Exit(code=1)
     except httpx.HTTPError as e:
         console.print(f"[red]Error downloading file: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1122,10 +1281,11 @@ def import_opds(
     """
     import httpx
     import xml.etree.ElementTree as ET
-    import tempfile
     from urllib.parse import urljoin
     from .library_db import Library
     from .extract_metadata import extract_metadata
+    from .ident import IDENTITY_HASH_KEY
+    from . import remote_import
 
     library_path = resolve_library_path(library_path)
 
@@ -1174,8 +1334,8 @@ def import_opds(
                 task = progress.add_task("[cyan]Importing from OPDS...", total=len(entries))
 
                 for entry in entries:
-                    title_el = entry.find('atom:title', ns) or entry.find('title')
-                    title = title_el.text if title_el is not None else 'Unknown'
+                    title_el = remote_import.find_child(entry, 'atom:title', 'title', ns=ns)
+                    title = (title_el.text or 'Unknown') if title_el is not None else 'Unknown'
                     progress.update(task, description=f"[cyan]Importing: {title[:40]}...")
 
                     try:
@@ -1202,37 +1362,23 @@ def import_opds(
                         if not acquisition_link.startswith(('http://', 'https://')):
                             acquisition_link = urljoin(opds_url, acquisition_link)
 
-                        # Download file
-                        file_response = client.get(acquisition_link, timeout=60.0)
-                        file_response.raise_for_status()
+                        # Download into a private temp dir (always removed).
+                        with remote_import.download_dir() as tmp_dir:
+                            tmp_path = remote_import.download(
+                                acquisition_link, tmp_dir, client=client, default_ext='.epub'
+                            )
+                            metadata = extract_metadata(str(tmp_path))
+                            if title != 'Unknown' and metadata.get(IDENTITY_HASH_KEY):
+                                # The file names nothing: show the feed's title,
+                                # keep the content-derived id.
+                                metadata['title'] = title
 
-                        # Determine extension
-                        content_type = file_response.headers.get('content-type', '')
-                        if 'epub' in content_type:
-                            ext = '.epub'
-                        elif 'pdf' in content_type:
-                            ext = '.pdf'
-                        elif 'mobi' in content_type:
-                            ext = '.mobi'
-                        else:
-                            ext = '.epub'
-
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
-                            tmp.write(file_response.content)
-                            tmp_path = Path(tmp.name)
-
-                        metadata = extract_metadata(str(tmp_path))
-                        if 'title' not in metadata or not metadata['title']:
-                            metadata['title'] = title
-
-                        book = lib.add_book(
-                            tmp_path,
-                            metadata=metadata,
-                            extract_text=not no_text,
-                            extract_cover=not no_cover
-                        )
-
-                        tmp_path.unlink()
+                            book = lib.add_book(
+                                tmp_path,
+                                metadata=metadata,
+                                extract_text=not no_text,
+                                extract_cover=not no_cover
+                            )
 
                         if book:
                             imported += 1
@@ -1254,6 +1400,8 @@ def import_opds(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except httpx.HTTPError as e:
         console.print(f"[red]Error fetching OPDS feed: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1282,123 +1430,52 @@ def import_isbn(
         book-memex import isbn 0134685997 ~/my-library
     """
     import httpx
-    import re
     from .library_db import Library
-    from .db.models import Book, Author, Subject, Identifier
-    from .services.import_service import get_sort_name
+    from . import remote_import
 
     library_path = resolve_library_path(library_path)
 
-    # Clean ISBN
-    clean_isbn = re.sub(r'[^0-9X]', '', isbn.upper())
-
-    if len(clean_isbn) not in (10, 13):
-        console.print("[red]Error: Invalid ISBN. Must be 10 or 13 digits.[/red]")
+    try:
+        clean_isbn = remote_import.validate_isbn(isbn)
+    except remote_import.RemoteImportError as e:
+        console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
 
     try:
         lib = Library.open(library_path)
+        try:
+            existing = remote_import.find_book_by_isbn(lib.session, clean_isbn)
+            if existing is not None:
+                state = " (archived)" if existing.archived_at is not None else ""
+                console.print(
+                    f"[yellow]Already in library{state}: [{existing.id}] {existing.title}[/yellow]"
+                )
+                return
 
-        console.print(f"Looking up ISBN: {clean_isbn}")
-
-        metadata = None
-
-        with httpx.Client(timeout=15.0) as client:
-            # Try Google Books API first
-            google_url = f"https://www.googleapis.com/books/v1/volumes?q=isbn:{clean_isbn}"
-            response = client.get(google_url)
-
-            if response.status_code == 200:
-                data = response.json()
-                if data.get('totalItems', 0) > 0:
-                    volume = data['items'][0]['volumeInfo']
-                    metadata = {
-                        'title': volume.get('title', 'Unknown'),
-                        'subtitle': volume.get('subtitle'),
-                        'authors': volume.get('authors', []),
-                        'publisher': volume.get('publisher'),
-                        'publication_date': volume.get('publishedDate'),
-                        'description': volume.get('description'),
-                        'page_count': volume.get('pageCount'),
-                        'language': volume.get('language'),
-                        'subjects': volume.get('categories', []),
-                    }
-                    console.print("[dim]Found in Google Books[/dim]")
-
-            # Fallback to Open Library
+            console.print(f"Looking up ISBN: {clean_isbn}")
+            with httpx.Client(timeout=15.0) as client:
+                metadata = remote_import.lookup_isbn(clean_isbn, client)
             if not metadata:
-                ol_url = f"https://openlibrary.org/api/books?bibkeys=ISBN:{clean_isbn}&format=json&jscmd=data"
-                response = client.get(ol_url)
+                console.print(f"[red]Error: No book found for ISBN: {clean_isbn}[/red]")
+                raise typer.Exit(code=1)
 
-                if response.status_code == 200:
-                    data = response.json()
-                    key = f"ISBN:{clean_isbn}"
-                    if key in data:
-                        book_data = data[key]
-                        metadata = {
-                            'title': book_data.get('title', 'Unknown'),
-                            'subtitle': book_data.get('subtitle'),
-                            'authors': [a.get('name') for a in book_data.get('authors', [])],
-                            'publisher': book_data.get('publishers', [{}])[0].get('name') if book_data.get('publishers') else None,
-                            'publication_date': book_data.get('publish_date'),
-                            'page_count': book_data.get('number_of_pages'),
-                            'subjects': [s.get('name') for s in book_data.get('subjects', [])],
-                        }
-                        console.print("[dim]Found in Open Library[/dim]")
+            # Canonical isbn_<n> id, FTS row, identifier row (book-B-B27).
+            book, _created = remote_import.create_book_from_isbn(lib, clean_isbn, metadata)
 
-        if not metadata:
-            console.print(f"[red]Error: No book found for ISBN: {clean_isbn}[/red]")
+            console.print(f"[green]✓ Created: {book.title}[/green]")
+            console.print(f"  ID: {book.id}")
+            if book.authors:
+                console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+            if book.publisher:
+                console.print(f"  Publisher: {book.publisher}")
+            if book.subjects:
+                console.print(f"  Subjects: {', '.join(s.name for s in book.subjects[:5])}")
+            console.print(f"  [dim]Note: This is a metadata-only entry (no file attached)[/dim]")
+        finally:
             lib.close()
-            raise typer.Exit(code=1)
 
-        # Create book entry
-        book = Book(
-            title=metadata['title'],
-            subtitle=metadata.get('subtitle'),
-            publisher=metadata.get('publisher'),
-            publication_date=metadata.get('publication_date'),
-            description=metadata.get('description'),
-            page_count=metadata.get('page_count'),
-            language=metadata.get('language'),
-        )
-
-        # Add authors
-        for author_name in metadata.get('authors', []):
-            if author_name:
-                author = lib.session.query(Author).filter_by(name=author_name).first()
-                if not author:
-                    author = Author(name=author_name, sort_name=get_sort_name(author_name))
-                    lib.session.add(author)
-                book.authors.append(author)
-
-        # Add subjects
-        for subject_name in metadata.get('subjects', []):
-            if subject_name:
-                subject = lib.session.query(Subject).filter_by(name=subject_name).first()
-                if not subject:
-                    subject = Subject(name=subject_name)
-                    lib.session.add(subject)
-                book.subjects.append(subject)
-
-        # Add ISBN identifier
-        identifier = Identifier(scheme='isbn', value=clean_isbn)
-        book.identifiers.append(identifier)
-
-        lib.session.add(book)
-        lib.session.commit()
-
-        console.print(f"[green]✓ Created: {book.title}[/green]")
-        console.print(f"  ID: {book.id}")
-        if book.authors:
-            console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
-        if book.publisher:
-            console.print(f"  Publisher: {book.publisher}")
-        if book.subjects:
-            console.print(f"  Subjects: {', '.join(s.name for s in book.subjects[:5])}")
-        console.print(f"  [dim]Note: This is a metadata-only entry (no file attached)[/dim]")
-
-        lib.close()
-
+    except typer.Exit:
+        raise
     except httpx.HTTPError as e:
         console.print(f"[red]Error looking up ISBN: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1542,13 +1619,17 @@ def sql(
     query: str = typer.Argument(..., help="SQL query to execute (SELECT only)"),
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     format: str = typer.Option("table", "--format", "-f", help="Output format: table, json, csv"),
-    limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Limit number of rows (overrides LIMIT in query)"),
+    limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Maximum rows to return (default 1000). A LIMIT in the query still applies; a warning goes to stderr when rows are cut off"),
 ):
     """
-    Execute raw SQL queries against the library database.
+    Execute a read-only SQL query against the library database.
 
-    Only SELECT queries are allowed for safety. This is a power-user feature
-    for advanced filtering, aggregations, and custom reports.
+    The query runs on a read-only connection with an SQLite authorizer that
+    only permits reads (the same runner as the MCP execute_sql tool), so
+    column names such as created_at or updated_at are fine. Only statements
+    starting with SELECT are accepted. --limit caps the rows returned
+    (default 1000); when the cap cuts rows off, a warning goes to stderr, so
+    a redirected `--format csv > file` export is never cut short silently.
 
     Available tables: books, authors, subjects, files, covers, tags,
     personal_metadata, marginalia, marginalia_books, books_fts (full-text search)
@@ -1560,7 +1641,7 @@ def sql(
         book-memex query sql "SELECT * FROM books_fts WHERE books_fts MATCH 'python'" --format csv
     """
     import io
-    import sqlite3
+    from .mcp.tools import execute_sql_impl
 
     library_path = resolve_library_path(library_path)
     db_path = library_path / 'library.db'
@@ -1569,73 +1650,48 @@ def sql(
         console.print(f"[red]Error: Database not found at {db_path}[/red]")
         raise typer.Exit(code=1)
 
-    # Security check: only allow SELECT queries
-    query_stripped = query.strip().upper()
-    if not query_stripped.startswith('SELECT'):
-        console.print("[red]Error: Only SELECT queries are allowed[/red]")
-        console.print("[yellow]Use other book-memex commands to modify data[/yellow]")
+    max_rows = 1000 if limit is None else limit
+    if max_rows < 1:
+        console.print("[red]Error: --limit must be at least 1[/red]")
         raise typer.Exit(code=1)
 
-    # Check for potentially dangerous operations even in SELECT context
-    dangerous_patterns = ['DROP', 'DELETE', 'INSERT', 'UPDATE', 'CREATE', 'ALTER', 'ATTACH', 'DETACH']
-    for pattern in dangerous_patterns:
-        if pattern in query_stripped:
-            console.print(f"[red]Error: Query contains disallowed keyword: {pattern}[/red]")
-            raise typer.Exit(code=1)
-
-    # Apply limit if specified
-    if limit is not None and 'LIMIT' not in query_stripped:
-        query = f"{query.rstrip(';')} LIMIT {limit}"
-
-    try:
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-
-        cursor.execute(query)
-        rows = cursor.fetchall()
-
-        if not rows:
-            console.print("[yellow]No results[/yellow]")
-            conn.close()
-            return
-
-        # Get column names
-        columns = [description[0] for description in cursor.description]
-
-        if format == "json":
-            # JSON output
-            result = [dict(zip(columns, row)) for row in rows]
-            console.print(json.dumps(result, indent=2, default=str))
-
-        elif format == "csv":
-            # CSV output
-            output = io.StringIO()
-            writer = csv.writer(output)
-            writer.writerow(columns)
-            for row in rows:
-                writer.writerow(row)
-            console.print(output.getvalue())
-
-        else:  # table format (default)
-            table = Table(show_header=True, header_style="bold cyan")
-            for col in columns:
-                table.add_column(col)
-
-            for row in rows:
-                table.add_row(*[str(v) if v is not None else "" for v in row])
-
-            console.print(table)
-
-        console.print(f"\n[dim]{len(rows)} row(s) returned[/dim]")
-        conn.close()
-
-    except sqlite3.Error as e:
-        console.print(f"[red]SQL Error: {e}[/red]")
+    # The old keyword denylist rejected valid queries (any column containing
+    # CREATE/UPDATE/DELETE) and ran on a read-write connection (book-B-B12).
+    result = execute_sql_impl(db_path, query, max_rows=max_rows)
+    if "error" in result:
+        console.print(f"[red]SQL Error: {result['error']}[/red]")
         raise typer.Exit(code=1)
-    except Exception as e:
-        console.print(f"[red]Error executing query: {e}[/red]")
-        raise typer.Exit(code=1)
+
+    columns = result["columns"]
+    rows = result["rows"]
+    if not rows:
+        console.print("[yellow]No results[/yellow]")
+        return
+
+    if format == "json":
+        payload = [dict(zip(columns, row)) for row in rows]
+        console.print(json.dumps(payload, indent=2, default=str))
+    elif format == "csv":
+        output = io.StringIO()
+        writer = csv.writer(output)
+        writer.writerow(columns)
+        for row in rows:
+            writer.writerow(row)
+        console.print(output.getvalue())
+    else:  # table format (default)
+        table = Table(show_header=True, header_style="bold cyan")
+        for col in columns:
+            table.add_column(col)
+        for row in rows:
+            table.add_row(*[str(v) if v is not None else "" for v in row])
+        console.print(table)
+
+    console.print(f"\n[dim]{len(rows)} row(s) returned[/dim]")
+    if result.get("truncated"):
+        err_console.print(
+            f"[yellow]Warning: output stopped at {len(rows)} row(s) (--limit); "
+            f"the query has more. Raise --limit to get them.[/yellow]"
+        )
 
 
 @query_app.command(name="list")
@@ -1649,6 +1705,7 @@ def list_books(
     favorite: Optional[bool] = typer.Option(None, "--favorite", "-f", help="Filter by favorite status"),
     reading_status: Optional[str] = typer.Option(None, "--status", "-S", help="Filter by reading status (reading, completed, unread)"),
     view_name: Optional[str] = typer.Option(None, "--view", "-v", help="List books from a named view"),
+    archived: bool = typer.Option(False, "--archived", help="List only archived (soft-deleted) books; restore with `book restore`"),
 ):
     """
     List books in database-backed library with optional filtering.
@@ -1667,10 +1724,15 @@ def list_books(
         book-memex list --status completed        # Completed books
         book-memex list --view favorites          # List from a view
         book-memex list --view "programming"      # List from custom view
+        book-memex query list --archived          # Soft-deleted books
     """
     from .library_db import Library
 
     library_path = resolve_library_path(library_path)
+
+    if archived and view_name:
+        console.print("[red]Error: --archived cannot be combined with --view (views list live books only)[/red]")
+        raise typer.Exit(code=1)
 
     try:
         lib = Library.open(library_path)
@@ -1695,6 +1757,11 @@ def list_books(
         else:
             # Build query with filters
             query = lib.query()
+            if archived:
+                # QueryBuilder hides archived rows; start from them instead
+                # and keep the other filters (book-B-B16).
+                from .db.models import Book as _Book
+                query._query = lib.session.query(_Book).filter(_Book.archived_at.isnot(None))
 
             if author:
                 query = query.filter_by_author(author)
@@ -1716,9 +1783,9 @@ def list_books(
             books = query.all()
 
         if not books:
-            console.print("[yellow]No books found[/yellow]")
+            console.print("[yellow]No archived books[/yellow]" if archived else "[yellow]No books found[/yellow]")
         else:
-            table = Table(title="Books")
+            table = Table(title="Archived books" if archived else "Books")
             table.add_column("ID", style="cyan")
             table.add_column("Title", style="green")
             table.add_column("Authors", style="blue")
@@ -1749,6 +1816,8 @@ def list_books(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing books: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1848,6 +1917,8 @@ def book_info(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error getting book info: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1895,6 +1966,8 @@ def book_status(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error updating status: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1941,6 +2014,8 @@ def book_progress(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error updating progress: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1953,79 +2028,15 @@ def book_open(
     format: Optional[str] = typer.Option(None, "--format", "-f", help="Preferred format (pdf, epub, etc.)"),
 ):
     """
-    Open a book file in the default application.
+    Open a book file in the default application (alias of `book read`).
 
     Examples:
         book-memex book open 42                # Open first available file
         book-memex book open 42 --format pdf   # Open PDF version
     """
-    import subprocess
-    import platform
-    from .library_db import Library
-
-    library_path = resolve_library_path(library_path)
-
-    try:
-        lib = Library.open(library_path)
-        book = lib.get_book(book_id)
-
-        if not book:
-            console.print(f"[yellow]Book {book_id} not found[/yellow]")
-            lib.close()
-            raise typer.Exit(code=1)
-
-        if not book.files:
-            console.print(f"[yellow]Book has no files attached[/yellow]")
-            lib.close()
-            raise typer.Exit(code=1)
-
-        # Find the file to open
-        file_to_open = None
-        if format:
-            for f in book.files:
-                if f.format and f.format.lower() == format.lower():
-                    file_to_open = f
-                    break
-            if not file_to_open:
-                console.print(f"[yellow]No {format} file found for this book[/yellow]")
-                available = ", ".join(f.format for f in book.files if f.format)
-                console.print(f"[dim]Available formats: {available}[/dim]")
-                lib.close()
-                raise typer.Exit(code=1)
-        else:
-            # Prefer PDF, then EPUB, then first available
-            for preferred in ["pdf", "epub", "mobi"]:
-                for f in book.files:
-                    if f.format and f.format.lower() == preferred:
-                        file_to_open = f
-                        break
-                if file_to_open:
-                    break
-            if not file_to_open:
-                file_to_open = book.files[0]
-
-        # Build the full file path
-        file_path = library_path / "files" / file_to_open.path
-        if not file_path.exists():
-            console.print(f"[red]File not found: {file_path}[/red]")
-            lib.close()
-            raise typer.Exit(code=1)
-
-        # Open the file
-        system = platform.system()
-        if system == "Darwin":
-            subprocess.run(["open", str(file_path)])
-        elif system == "Windows":
-            subprocess.run(["start", "", str(file_path)], shell=True)
-        else:  # Linux and others
-            subprocess.run(["xdg-open", str(file_path)])
-
-        console.print(f"[green]Opened: {file_to_open.format} ({book.title})[/green]")
-        lib.close()
-
-    except Exception as e:
-        console.print(f"[red]Error opening book: {e}[/red]")
-        raise typer.Exit(code=1)
+    # This used to be a second copy of `book read` that built
+    # <lib>/files/files/... paths and always failed (book-B-B7).
+    read_book(book_id, library_path, text=False, page=None, format_choice=format)
 
 
 @book_app.command(name="rate")
@@ -2178,10 +2189,13 @@ def book_delete(
 
     try:
         lib = Library.open(library_path)
-        book = lib.get_book(book_id)
+        # A hard delete must reach archived books too; otherwise an archived
+        # book could never be purged from the CLI (book-B-B16).
+        book = lib.get_book(book_id, include_archived=hard)
 
         if not book:
-            console.print(f"[yellow]Book {book_id} not found[/yellow]")
+            hint = " (archived books need --hard)" if lib.get_book(book_id, include_archived=True) else ""
+            console.print(f"[yellow]Book {book_id} not found{hint}[/yellow]")
             lib.close()
             raise typer.Exit(code=1)
 
@@ -2206,14 +2220,60 @@ def book_delete(
                 lib.close()
                 return
 
+        title = book.title
         lib.delete_book(book_id, hard=hard, delete_files=delete_files)
         verb = "Deleted" if hard else "Archived"
-        console.print(f"[green]✓ {verb} book: {book.title}[/green]")
+        console.print(f"[green]✓ {verb} book: {title}[/green]")
+        if not hard:
+            console.print(f"[dim]Undo with: book-memex book restore {book_id}[/dim]")
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error deleting book: {e}[/red]")
+        raise typer.Exit(code=1)
+
+
+@book_app.command(name="restore")
+def book_restore(
+    book_id: int = typer.Argument(..., help="ID of an archived (soft-deleted) book"),
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
+):
+    """
+    Restore a soft-deleted (archived) book.
+
+    Clears archived_at, so the book reappears in listings, search, views
+    and exports with its reading history, notes and files intact.
+    List archived books with `book-memex query list --archived`.
+
+    Example:
+        book-memex book restore 42
+    """
+    from .library_db import Library
+    from .core.soft_delete import restore as _restore_row
+
+    library_path = resolve_library_path(library_path)
+    try:
+        lib = Library.open(library_path)
+        try:
+            book = lib.get_book(book_id, include_archived=True)
+            if book is None:
+                console.print(f"[yellow]Book {book_id} not found[/yellow]")
+                raise typer.Exit(code=1)
+            if book.archived_at is None:
+                console.print(f"[yellow]Book {book_id} is not archived[/yellow]")
+                return
+            _restore_row(lib.session, book)
+            lib.session.commit()
+            console.print(f"[green]✓ Restored book: {book.title}[/green]")
+        finally:
+            lib.close()
+    except typer.Exit:
+        raise
+    except Exception as e:
+        console.print(f"[red]Error restoring book: {e}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2325,6 +2385,8 @@ def book_edit(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error editing book: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2462,6 +2524,8 @@ def book_merge(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error merging books: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2666,6 +2730,8 @@ def book_bulk_edit(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error in bulk edit: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2766,6 +2832,8 @@ def book_similar(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error finding similar books: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2918,6 +2986,8 @@ def book_export(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting book: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2931,43 +3001,59 @@ def purge(
     no_supported_formats: bool = typer.Option(False, "--no-supported-formats", help="Purge books without supported ebook formats (pdf, epub, mobi, azw3)"),
     language: Optional[str] = typer.Option(None, "--language", help="Purge books in this language"),
     format_filter: Optional[str] = typer.Option(None, "--format", help="Purge books with this format only"),
-    unread: bool = typer.Option(False, "--unread", help="Purge unread books only"),
-    max_rating: Optional[int] = typer.Option(None, "--max-rating", help="Purge books with rating <= this (1-5)"),
+    unread: bool = typer.Option(False, "--unread", help="Purge books whose reading status is 'unread'"),
+    max_rating: Optional[int] = typer.Option(None, "--max-rating", help="Purge rated books with rating <= this (1-5)"),
     author: Optional[str] = typer.Option(None, "--author", help="Purge books by this author (partial match)"),
     subject: Optional[str] = typer.Option(None, "--subject", help="Purge books with this subject (partial match)"),
     # Safety options
     dry_run: bool = typer.Option(True, "--dry-run/--execute", help="Show what would be deleted without deleting"),
-    delete_files: bool = typer.Option(False, "--delete-files", help="Also delete associated files from disk")
+    hard: bool = typer.Option(False, "--hard", help="Permanently delete the rows (and their reading history) instead of archiving them"),
+    delete_files: bool = typer.Option(False, "--delete-files", help="With --hard, also delete the books' files and covers from disk"),
 ):
     """
-    Remove books from library based on filtering criteria.
+    Remove books from the library that match filtering criteria.
 
-    By default runs in dry-run mode to show what would be deleted.
-    Use --execute to actually perform the deletion.
-
-    WARNING: This operation cannot be undone!
+    At least one criterion is required. By default this is a dry run.
+    --execute archives the matching books (soft delete: hidden from
+    listings and exports, restorable with `book restore`). Add --hard to
+    delete the rows permanently, and --hard --delete-files to remove
+    their files too.
 
     Examples:
         # Preview books without files
         book-memex book purge ~/my-library --no-files
 
-        # Preview books without supported ebook formats
-        book-memex book purge ~/my-library --no-supported-formats
-
-        # Delete books without files (after confirming)
-        book-memex book purge ~/my-library --no-files --execute
-
-        # Delete books with only unsupported formats
+        # Archive books without supported ebook formats
         book-memex book purge ~/my-library --no-supported-formats --execute
 
-        # Delete unread books with rating <= 2 and their files
-        book-memex book purge ~/my-library --unread --max-rating 2 --execute --delete-files
+        # Permanently delete unread books rated 2 or lower, with their files
+        book-memex book purge ~/my-library --unread --max-rating 2 --execute --hard --delete-files
 
-        # Delete all books in a specific language
+        # Archive all books in a specific language
         book-memex book purge ~/my-library --language fr --execute
     """
     from .library_db import Library
     from rich.table import Table
+
+    library_path = library_path.expanduser()
+    criteria = [
+        no_files, no_supported_formats, language, format_filter, unread,
+        max_rating is not None, author, subject,
+    ]
+    if not any(criteria):
+        # Without a criterion the query is "every live book" (book-B-B8).
+        console.print(
+            "[red]Error: purge needs at least one criterion "
+            "(--no-files, --no-supported-formats, --language, --format, --unread, "
+            "--max-rating, --author, --subject).[/red]"
+        )
+        raise typer.Exit(code=1)
+    if delete_files and not hard:
+        console.print(
+            "[red]Error: --delete-files requires --hard (an archived book keeps its "
+            "files so it can be restored).[/red]"
+        )
+        raise typer.Exit(code=1)
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
@@ -2976,10 +3062,8 @@ def purge(
     try:
         lib = Library.open(library_path)
 
-        # Build filtered query
+        # Build filtered query (live books only).
         query = lib.query()
-
-        # Apply filters
         if language:
             query = query.filter_by_language(language)
         if author:
@@ -2988,23 +3072,21 @@ def purge(
             query = query.filter_by_subject(subject)
         if format_filter:
             query = query.filter_by_format(format_filter)
-        if max_rating is not None:
-            # Get books with rating <= max_rating
-            query = query.filter_by_rating(0, max_rating)
         if unread:
-            # Filter for unread status
-            from .db.models import PersonalMetadata
-            query.query = query.query.join(PersonalMetadata).filter(
-                PersonalMetadata.reading_status == 'unread'
-            )
+            query = query.filter_by_reading_status("unread")
 
         books = query.all()
 
-        # Filter for no files if requested
+        # Rating is filtered here rather than with filter_by_rating, which
+        # would join the personal-metadata table a second time.
+        if max_rating is not None:
+            books = [
+                b for b in books
+                if b.personal is not None and b.personal.rating is not None
+                and b.personal.rating <= max_rating
+            ]
         if no_files:
             books = [b for b in books if len(b.files) == 0]
-
-        # Filter for no supported formats if requested
         if no_supported_formats:
             SUPPORTED_FORMATS = {'pdf', 'epub', 'mobi', 'azw3', 'azw', 'djvu', 'fb2', 'txt'}
             books = [
@@ -3017,8 +3099,8 @@ def purge(
             lib.close()
             return
 
-        # Display what will be purged
-        table = Table(title=f"Books to {'DELETE' if not dry_run else 'purge'} ({len(books)} total)")
+        action = "DELETE" if hard else "archive"
+        table = Table(title=f"Books to {action if not dry_run else 'purge'} ({len(books)} total)")
         table.add_column("ID", style="cyan")
         table.add_column("Title", style="white")
         table.add_column("Authors", style="blue")
@@ -3030,7 +3112,7 @@ def purge(
             files = ", ".join(f.format for f in book.files) or "None"
             table.add_row(
                 str(book.id),
-                book.title[:50],
+                (book.title or "")[:50],
                 authors[:30],
                 files,
                 book.language or "?"
@@ -3043,48 +3125,40 @@ def purge(
 
         if dry_run:
             console.print("\n[yellow]This is a DRY RUN - no changes will be made[/yellow]")
-            console.print("[yellow]Use --execute to actually delete these books[/yellow]")
-            if delete_files:
-                console.print("[yellow]--delete-files will also remove files from disk[/yellow]")
-        else:
-            # Confirm deletion
-            console.print("\n[red]WARNING: This will permanently delete these books![/red]")
+            console.print("[yellow]Use --execute to archive these books (add --hard to delete them)[/yellow]")
+            lib.close()
+            return
+
+        if hard:
+            console.print("\n[red]WARNING: this permanently deletes these books, their "
+                          "reading sessions and reviews.[/red]")
             if delete_files:
                 console.print("[red]This will also DELETE FILES from disk![/red]")
+        else:
+            console.print("\n[yellow]These books will be archived (restore with "
+                          "`book-memex book restore <id>`).[/yellow]")
 
-            confirm = typer.confirm("Are you sure you want to proceed?")
-            if not confirm:
-                console.print("[yellow]Purge cancelled[/yellow]")
-                lib.close()
-                return
+        if not typer.confirm("Are you sure you want to proceed?"):
+            console.print("[yellow]Purge cancelled[/yellow]")
+            lib.close()
+            return
 
-            # Perform deletion
-            deleted_count = 0
-            files_deleted = 0
-            total_size = 0
+        # Library.delete_book handles soft delete, cascades, file and cover
+        # removal, and the books_fts cleanup that a raw session.delete skipped.
+        file_count = sum(len(b.files) for b in books) if delete_files else 0
+        book_ids = [b.id for b in books]
+        for book_id in book_ids:
+            lib.delete_book(book_id, hard=hard, delete_files=delete_files)
 
-            for book in books:
-                # Delete files from disk if requested
-                if delete_files:
-                    for file in book.files:
-                        file_path = library_path / file.path
-                        if file_path.exists():
-                            total_size += file.size_bytes
-                            file_path.unlink()
-                            files_deleted += 1
-
-                # Delete from database
-                lib.session.delete(book)
-                deleted_count += 1
-
-            lib.session.commit()
-
-            console.print(f"\n[green]✓ Deleted {deleted_count} books from database[/green]")
-            if delete_files:
-                console.print(f"[green]✓ Deleted {files_deleted} files ({total_size / (1024**2):.1f} MB)[/green]")
+        verb = "Deleted" if hard else "Archived"
+        console.print(f"\n[green]✓ {verb} {len(book_ids)} books[/green]")
+        if delete_files:
+            console.print(f"[green]✓ Removed up to {file_count} files from disk[/green]")
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error during purge: {e}[/red]")
         import traceback
@@ -3112,27 +3186,43 @@ def note_add(
 
     library_path = resolve_library_path(library_path)
 
+    if book_id < 0:
+        console.print("[red]Error: book id must be positive (or 0 for a collection-level note)[/red]")
+        raise typer.Exit(code=1)
+
     try:
         lib = Library.open(library_path)
-        book_ids = [book_id] if book_id > 0 else None
-        entry_id = lib.add_marginalia(
-            book_ids=book_ids,
-            content=content,
-            highlighted_text=highlight,
-            page_number=page,
-            category=category,
-        )
+        try:
+            # Validate before writing: the service silently skips unknown ids
+            # and would commit a stray collection-level note (book-B-B18).
+            book = None
+            if book_id > 0:
+                book = lib.get_book(book_id)
+                if book is None:
+                    archived = lib.get_book(book_id, include_archived=True) is not None
+                    why = "is archived (restore it first)" if archived else "not found"
+                    console.print(f"[red]Error: book {book_id} {why}; no note was added[/red]")
+                    raise typer.Exit(code=1)
 
-        if book_id > 0:
-            book = lib.get_book(book_id)
-            loc_info = f" (page {page})" if page else ""
-            console.print(f"[green]✓ Added marginalia to '{book.title}'{loc_info}[/green]")
-        else:
-            console.print("[green]✓ Added collection-level marginalia[/green]")
-        console.print(f"  ID: {entry_id}")
+            entry_id = lib.add_marginalia(
+                book_ids=[book_id] if book is not None else None,
+                content=content,
+                highlighted_text=highlight,
+                page_number=page,
+                category=category,
+            )
 
-        lib.close()
+            if book is not None:
+                loc_info = f" (page {page})" if page else ""
+                console.print(f"[green]✓ Added marginalia to '{book.title}'{loc_info}[/green]")
+            else:
+                console.print("[green]✓ Added collection-level marginalia[/green]")
+            console.print(f"  ID: {entry_id}")
+        finally:
+            lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error adding marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3189,6 +3279,8 @@ def note_list(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3234,6 +3326,8 @@ def note_extract(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error extracting marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3278,6 +3372,8 @@ def note_export(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting marginalia: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3367,6 +3463,7 @@ def export_json(
                         "created_at": m.created_at.isoformat() if m.created_at else None,
                     }
                     for m in book.marginalia
+                    if m.archived_at is None
                 ]
 
             export_data["books"].append(book_data)
@@ -3632,6 +3729,8 @@ def export_html(
         console.print(f"  Open {output_file} in a web browser to view your library")
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to HTML: {e}[/red]")
         import traceback
@@ -4039,7 +4138,11 @@ def export_echo(
     library_path: Path = typer.Argument(..., help="Path to library"),
     output_dir: Path = typer.Argument(..., help="Output directory for ECHO archive"),
     view: Optional[str] = typer.Option(None, "--view", "-V", help="Export only books from this view"),
-    include_db: bool = typer.Option(True, "--db/--no-db", help="Include SQLite database copy"),
+    include_db: Optional[bool] = typer.Option(
+        None, "--db/--no-db",
+        help="Include a snapshot of the SQLite database (default: on for a full export; "
+        "never with --view, since the database holds every book)",
+    ),
     owner_name: str = typer.Option("Unknown", "--owner", help="Owner name for README"),
 ):
     """
@@ -4048,9 +4151,13 @@ def export_echo(
     Creates an ECHO-compliant directory with:
     - README.md explaining the archive
     - books.jsonl (one book per line)
-    - library.db (SQLite database copy, optional)
+    - library.db (SQLite database snapshot; full exports only)
     - covers/ directory with cover images
     - by-author/ directory with markdown indexes
+
+    With --view, only the selected books are written and the database is
+    never included: it holds the whole library, including soft-deleted books
+    and notes, so shipping it would defeat the view.
 
     ECHO is a philosophy for durable personal data archives.
     Learn more: https://github.com/alextowell/longecho
@@ -4120,9 +4227,16 @@ def export_echo(
             }
             entries.append(entry)
 
-        # Determine database path
+        # The database holds every book (archived ones included), so a
+        # subset export never ships it (book-B-B1).
         db_path = None
-        if include_db and hasattr(lib, 'db_path'):
+        if view:
+            if include_db:
+                console.print(
+                    "[yellow]--db ignored with --view: the database contains books "
+                    "outside the view.[/yellow]"
+                )
+        elif include_db is not False:
             db_path = lib.db_path
 
         result = do_echo_export(
@@ -4291,6 +4405,8 @@ def read_book(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error viewing book: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4363,6 +4479,8 @@ def review_add(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error adding review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4455,6 +4573,8 @@ def review_list(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing reviews: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4503,6 +4623,8 @@ def review_show(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error showing review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4571,6 +4693,8 @@ def review_edit(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error editing review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4626,6 +4750,8 @@ def review_delete(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error deleting review: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4687,8 +4813,11 @@ def serve(
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
-    # Resolve host and port
-    server_host = host if host is not None else config.server.host
+    # Resolve host and port. An empty host means loopback: uvicorn would bind
+    # "" to every interface (book-B-B11).
+    from .web_security import is_loopback_host, normalize_bind_host
+
+    server_host = normalize_bind_host(host if host is not None else config.server.host)
     server_port = port if port is not None else config.server.port
     auto_open = config.server.auto_open_browser and not no_open
 
@@ -4697,8 +4826,8 @@ def serve(
     # uploads). Binding a non-loopback host puts all of that on the network,
     # so require a conscious opt-in rather than letting a config edit do it
     # silently. CORS does not protect here (it only constrains browsers).
-    _loopback = {"127.0.0.1", "localhost", "::1", ""}
-    if server_host not in _loopback and not allow_remote:
+    loopback = is_loopback_host(server_host)
+    if not loopback and not allow_remote:
         console.print(
             f"[red]Refusing to bind {server_host!r}: the REST API is unauthenticated "
             f"and includes destructive routes (delete, file unlink, upload).[/red]"
@@ -4708,7 +4837,7 @@ def serve(
             "trusted network.[/yellow]"
         )
         raise typer.Exit(code=1)
-    if server_host not in _loopback:
+    if not loopback:
         console.print(
             "[yellow]⚠ Bound to a non-loopback host: the unauthenticated REST API "
             "(including DELETE with file unlink) is reachable by any host that can "
@@ -4719,11 +4848,11 @@ def serve(
         import uvicorn
     except ImportError:
         console.print("[red]Error: uvicorn is not installed[/red]")
-        console.print("[yellow]Install with: pip install uvicorn[/yellow]")
+        console.print("[yellow]Install with: pip install 'book-memex[server]'[/yellow]")
         raise typer.Exit(code=1)
 
     try:
-        from .server import create_app
+        from . import server as server_module
 
         console.print(f"[blue]Starting book-memex server...[/blue]")
         console.print(f"[blue]Library: {library_path}[/blue]")
@@ -4733,22 +4862,36 @@ def serve(
         # Auto-open browser
         if auto_open:
             # Use localhost for browser even if binding to 0.0.0.0
-            browser_host = "localhost" if server_host == "0.0.0.0" else server_host
+            browser_host = "localhost" if server_host in ("0.0.0.0", "::") else server_host
             url = f"http://{browser_host}:{server_port}"
             console.print(f"[dim]Opening browser to {url}...[/dim]")
             webbrowser.open(url)
 
-        # Create app with library
-        app_instance = create_app(library_path)
-
-        # Run server
-        uvicorn.run(
-            app_instance,
-            host=server_host,
-            port=server_port,
-            reload=reload,
-            log_level="info"
-        )
+        if reload:
+            # uvicorn's reloader re-imports the app in a child process, so it
+            # needs an import string plus the launch settings in the
+            # environment (book-B-B10).
+            os.environ[server_module.ENV_SERVE_LIBRARY] = str(library_path.resolve())
+            os.environ[server_module.ENV_SERVE_ALLOW_REMOTE] = "1" if allow_remote else "0"
+            os.environ[server_module.ENV_SERVE_HOST] = server_host
+            uvicorn.run(
+                "book_memex.server:create_app_from_env",
+                factory=True,
+                host=server_host,
+                port=server_port,
+                reload=True,
+                log_level="info",
+            )
+        else:
+            app_instance = server_module.create_app(
+                library_path, allow_remote=allow_remote, bind_host=server_host
+            )
+            uvicorn.run(
+                app_instance,
+                host=server_host,
+                port=server_port,
+                log_level="info"
+            )
 
     except KeyboardInterrupt:
         console.print("\n[yellow]Server stopped[/yellow]")
@@ -4895,7 +5038,7 @@ def tag_list(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -4955,6 +5098,8 @@ def tag_list(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error listing tags: {e}[/red]")
         raise typer.Exit(code=1)
@@ -4975,7 +5120,7 @@ def tag_tree(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5034,6 +5179,8 @@ def tag_tree(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error displaying tag tree: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5061,7 +5208,7 @@ def tag_add(
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5095,6 +5242,8 @@ def tag_add(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error adding tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5117,7 +5266,7 @@ def tag_remove(
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5145,6 +5294,8 @@ def tag_remove(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error removing tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5166,7 +5317,7 @@ def tag_rename(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5200,6 +5351,8 @@ def tag_rename(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error renaming tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5223,7 +5376,7 @@ def tag_delete(
     from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5274,6 +5427,8 @@ def tag_delete(
         console.print(f"[red]Error: {e}[/red]")
         console.print(f"[yellow]Hint: Use -r flag to delete tag with children[/yellow]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error deleting tag: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5295,7 +5450,7 @@ def tag_stats(
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Tag
 
-    library_path = Path(library_path)
+    library_path = Path(library_path).expanduser()
     if not library_path.exists():
         console.print(f"[red]Error: Library not found at {library_path}[/red]")
         raise typer.Exit(code=1)
@@ -5357,6 +5512,8 @@ def tag_stats(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error getting tag statistics: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5458,6 +5615,8 @@ def queue_add(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5492,6 +5651,8 @@ def queue_remove(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5528,6 +5689,8 @@ def queue_move(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5859,6 +6022,8 @@ def view_delete(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6151,6 +6316,8 @@ def view_edit(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)

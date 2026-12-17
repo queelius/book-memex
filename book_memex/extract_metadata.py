@@ -1,8 +1,14 @@
+import hashlib
+import logging
 import os
 import xmltodict
 from typing import Dict, Optional
 import pypdf
 from ebooklib import epub
+
+from .ident import IDENTITY_HASH_KEY
+
+logger = logging.getLogger(__name__)
 
 def extract_metadata_from_opf(opf_file: str) -> Dict:
     """
@@ -21,7 +27,7 @@ def extract_metadata_from_opf(opf_file: str) -> Dict:
         with open(opf_file, "r", encoding="utf-8") as f:
             opf_dict = xmltodict.parse(f.read(), process_namespaces=False)
     except Exception as e:
-        print(f"[extract_metadata_from_opf] Error reading '{opf_file}': {e}")
+        logger.warning("extract_metadata_from_opf: cannot read %s: %s", opf_file, e)
         return {}
 
     package = opf_dict.get("package", {})
@@ -182,11 +188,11 @@ def extract_metadata_from_pdf(pdf_path: str) -> Dict:
             # We'll extract 'YYYY-MM-DD'
             date_str = pdf_creation_date[2:10]  # e.g., 20210101
             metadata["date"] = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"
-        # Language not typically stored in PDF metadata
-        metadata["language"] = "unknown-language"
-
-        # For an "identifier," we don't really have a built-in PDF field, so it's optional
-        metadata["identifiers"] = {"pdf:identifier": pdf_path}
+        # PDFs rarely declare a language; leave it unknown (None) rather than
+        # storing the placeholder "unknown-language" as a language code.
+        # No identifier either: the source path is not one, and storing it
+        # leaked local directory names into the library and its exports.
+        metadata["identifiers"] = {}
 
         if pdf_keywords:
             metadata["keywords"] = [kw.strip() for kw in pdf_keywords.split(",") if kw.strip()]
@@ -206,7 +212,7 @@ def extract_metadata_from_pdf(pdf_path: str) -> Dict:
 
 
     except Exception as e:
-        print(f"[extract_metadata_from_pdf] Error reading '{pdf_path}': {e}")
+        logger.warning("extract_metadata_from_pdf: cannot read %s: %s", pdf_path, e)
 
     return metadata
 
@@ -268,37 +274,42 @@ def extract_metadata_from_epub(epub_path: str) -> Dict:
                 scheme = ident_attrs.get("scheme", "unknown")
                 metadata["identifiers"][scheme] = ident_value
     except Exception as e:
-        print(f"[extract_metadata_from_epub] Error reading '{epub_path}': {e}")
+        logger.warning("extract_metadata_from_epub: cannot read %s: %s", epub_path, e)
 
     return metadata
 
 
 def extract_metadata_from_path(file_path: str) -> Dict:
+    """Fallback metadata from the file name alone.
+
+    The title is the file name without its extension. Directory names are
+    never used: the old Calibre-layout heuristic credited every file under
+    /home to an author called "home" and titled it after its folder, so
+    untitled files in one folder (and every temp-file upload) collapsed into
+    a single book (book-B-B22, book-B-M1). Language and date stay unknown.
     """
-    Fallback metadata extraction by interpreting the path as <...>/<author>/<title>.
-    Slugify them to remove invalid characters.
-    """
-    metadata = {
-        "title": None,
+    stem = os.path.splitext(os.path.basename(file_path))[0].strip()
+    return {
+        "title": stem or "Untitled",
         "creators": [],
         "subjects": [],
         "description": "",
-        "language": "unknown-language",
-        "date": "unknown-date",
-        "identifiers": {}
+        "language": None,
+        "date": None,
+        "identifiers": {},
     }
 
-    try:
-        path_parts = file_path.split(os.sep)
-        # path_parts: ['base_dir', 'author_dir', 'title', 'title - author.ext'] ]
-        title = path_parts[-2]
-        creators = path_parts[1].split(",")
-        metadata["title"] = title
-        metadata["creators"] = creators
-    except Exception as e:
-        print(f"[extract_metadata_from_path] Error with '{file_path}': {e}")
 
-    return metadata
+def _file_sha256(path: str) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(1 << 16), b""):
+                digest.update(block)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
 
 def extract_metadata(ebook_file: str, opf_file: Optional[str] = None) -> Dict:
     """
@@ -336,6 +347,37 @@ def extract_metadata(ebook_file: str, opf_file: Optional[str] = None) -> Dict:
     path_metadata = extract_metadata_from_path(ebook_file)
 
     metadata = {key: opf_metadata.get(key) or ebook_metadata.get(key) or value for key, value in ebook_metadata.items()}
+    # OPF data must survive for formats without an embedded extractor (txt, mobi, ...).
+    for key, value in opf_metadata.items():
+        if value and not metadata.get(key):
+            metadata[key] = value
     metadata = {key: metadata.get(key) or value for key, value in path_metadata.items()}
+
+    # Neither the OPF nor the file itself named a title or an author: the
+    # title is just the file name, which says nothing about identity. Derive
+    # the durable id from the file content instead, so distinct untitled files
+    # never merge into one book (see ident.compute_unique_id).
+    has_title = bool(opf_metadata.get("title") or ebook_metadata.get("title"))
+    has_creators = bool(opf_metadata.get("creators") or ebook_metadata.get("creators"))
+    if not has_title and not has_creators:
+        content_hash = _file_sha256(ebook_file)
+        if content_hash:
+            metadata[IDENTITY_HASH_KEY] = content_hash
+    return metadata
+
+
+def apply_metadata_overrides(metadata: Dict, *, title: Optional[str] = None,
+                             creators: Optional[list] = None) -> Dict:
+    """Apply user-supplied title/authors and drop the content-hash identity.
+
+    Once a person names the book, its id derives from that name like any
+    other titled book.
+    """
+    if title:
+        metadata["title"] = title
+    if creators:
+        metadata["creators"] = list(creators)
+    if title or creators:
+        metadata.pop(IDENTITY_HASH_KEY, None)
     return metadata
 

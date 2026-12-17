@@ -11,8 +11,9 @@ for LLM clients.
     This project was previously called `ebk`. The package is now `book_memex`
     and the console script is `book-memex`. A legacy `ebk` command is still
     installed as a deprecation shim that forwards to `book-memex`; it will be
-    removed after v1. The configuration file keeps its old location
-    (`~/.config/ebk/config.json`) for backward compatibility.
+    removed after v1. The configuration file is now
+    `~/.config/book-memex/config.json` (XDG); an existing
+    `~/.config/ebk/config.json` is still read when the new file does not exist.
 
 ## Part of the memex ecosystem
 

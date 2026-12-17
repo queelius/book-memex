@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project overview
 
-**book-memex**. An eBook library manager evolving into the book-domain archive of the `*-memex` family. (The directory, package, and GitHub repo are all `book-memex`/`book_memex` as of 2026-04-22; a legacy `ebk` CLI shim and `~/.config/ebk/config.json` path are retained for backcompat.) See `~/github/memex/CLAUDE.md` for ecosystem conventions and `docs/superpowers/specs/2026-04-15-book-memex-v1-design.md` for the v1 design. Phases 1 (rename + URI-addressable marginalia + soft-delete + CRUD surfaces), 2 (content extraction + FTS5 per-segment search), and 3 (browser reader) are all complete.
+**book-memex**. An eBook library manager evolving into the book-domain archive of the `*-memex` family. (The directory, package, and GitHub repo are all `book-memex`/`book_memex` as of 2026-04-22; a legacy `ebk` CLI shim is retained, and a pre-rename `~/.config/ebk/config.json` is still read when `$XDG_CONFIG_HOME/book-memex/config.json` does not exist.) See `~/github/memex/CLAUDE.md` for ecosystem conventions and `docs/superpowers/specs/2026-04-15-book-memex-v1-design.md` for the v1 design. Phases 1 (rename + URI-addressable marginalia + soft-delete + CRUD surfaces), 2 (content extraction + FTS5 per-segment search), and 3 (browser reader) are all complete.
 
 Key capabilities as of Phase 3:
 - SQLAlchemy + SQLite backend with FTS5 over metadata and per-segment `book_content`.
@@ -22,7 +22,7 @@ make setup              # Create venv and install all deps
 make install-dev        # Dev deps only
 
 # Testing
-pytest                                              # All tests (~1221)
+pytest                                              # All tests (~1356)
 pytest tests/test_server_marginalia.py -v           # Single file
 make test-file FILE=tests/test_server_marginalia.py # Same, via Makefile
 pytest -k "marginalia or reading" -v                # Keyword filter
@@ -41,16 +41,16 @@ twine upload dist/*
 
 ### Package layout
 
-Top-level `book_memex/` mixes a few single-file modules with a handful of packages. Treat `cli.py` (~6k LOC) and `server.py` (~4.3k LOC) as router files that delegate to services. Don't put logic there.
+Top-level `book_memex/` mixes a few single-file modules with a handful of packages. `cli.py` (~6k LOC) and `server.py` (~4.4k LOC, including the inline management SPA) still hold a lot of inline logic. Do not add more: put logic shared by the CLI and REST into a module (`remote_import.py`, `web_security.py`, `exports/projection.py`) or a service.
 
 - **Entrypoints.** `cli.py` (Typer, `book-memex <group> <cmd>`), `library_db.py` (the `Library` class + fluent query API), `server.py` (FastAPI app: all REST endpoints, the `/read/{book_id}` reader shell, OPDS routes).
-- **Single-purpose helpers.** `ident.py` (content hashing for durable IDs), `opds.py` (OPDS 1.2 catalog, ~750 LOC), `search_parser.py`, `extract_metadata.py`, `calibre_import.py`, `config.py` (reads `~/.config/ebk/config.json`; path unchanged for backcompat), `_ebk_alias.py` (legacy `ebk` CLI shim; remove post-v1).
+- **Single-purpose helpers.** `ident.py` (content hashing for durable IDs), `opds.py` (OPDS 1.2 catalog, ~750 LOC), `search_parser.py`, `extract_metadata.py`, `calibre_import.py`, `config.py` (`$XDG_CONFIG_HOME/book-memex/config.json`, falling back to an existing `ebk` config; warnings go to stderr), `remote_import.py` (URL/OPDS downloads and ISBN lookups shared by CLI and REST: streamed, size-capped, temp dirs always removed, ISBN dedupe on the identifier row), `web_security.py` (the `serve` request guard), `_ebk_alias.py` (legacy `ebk` CLI shim; remove post-v1).
 - **`core/`**: pure-Python building blocks with no DB dependency. `uri.py` (URI builder/parser), `soft_delete.py` (`filter_active` / `archive` / `restore` / `hard_delete`), `fts.py` (FTS5 query sanitizer: `safe_fts_query`).
 - **`db/`**: `models.py` (all SQLAlchemy ORM), `session.py` (init, FTS5 trigger setup, `run_all_migrations` hook; `sqlite_url()` builds engine URLs with `URL.create`, never an f-string, so `?`/`#`/`%` in a library path are safe), `migrations.py` (`CURRENT_SCHEMA_VERSION = 12` plus the `MIGRATIONS` list).
 - **`services/`**: one module per domain operation. `marginalia_service`, `reading_session_service`, `personal_metadata_service`, `tag_service`, `queue_service`, `view_service`, `import_service` (`ImportOutcome` / `last_outcome` say whether an import created a book, added a format, or hit a duplicate or a soft-deleted book's file), `export_service`, `text_extraction` (full-file), `content_extraction/{epub,pdf,txt}.py` (per-segment adapters), `content_indexer` (persists segments inside a SAVEPOINT, maintains `book_content_fts`), `content_search` (the one content-search SQL + hit shaper, soft-delete aware), `book_merge` (reviews and view overrides a merge must move), `annotation_extraction` (imports EPUB/PDF annotations).
-- **`mcp/`**: `server.py` registers FastMCP tools (`execute_sql`, `get_schema`, `update_books`, plus ~20 domain tools), each wrapped so a failing call rolls back and every call releases the scoped session (one failed write used to poison the long-lived server); `tools.py` holds the `*_impl` functions that REST and MCP both call; `sql_executor.py` is the read-only SQL runner (`readonly_uri()` builds the `mode=ro` URI from a path; the views DSL `{sql: ...}` selector uses it too).
-- **`server/static/` + `server/templates/`**: reader assets only (`reader.{js,css,html}`, `reader_error.html`). Everything else the web server needs lives inline in `server.py`.
-- **`exports/`**: one exporter per target. `arkiv.py` (JSONL + `schema.yaml`), `hugo.py`, `jinja_export.py`, `html_library.py` + `html_utils.py` + `templates/`, `opds_export.py`, `echo_export.py`, `multi_facet_export.py`, `symlink_dag.py`, `zip.py`; `base_exporter.py` is the shared ABC.
+- **`mcp/`**: `server.py` registers FastMCP tools (`execute_sql`, `get_schema`, `update_books`, plus ~20 domain tools), each wrapped so a failing call rolls back and every call releases the scoped session (one failed write used to poison the long-lived server); `tools.py` holds the `*_impl` functions that REST and MCP both call; `sql_executor.py` is the read-only SQL runner (`readonly_uri()` builds the `mode=ro` URI from a path; the views DSL `{sql: ...}` selector uses it too; the authorizer admits `PRAGMA data_version` as a read so FTS5 tables open).
+- **`server/static/` + `server/templates/`**: reader assets only (`reader.{js,css,html}`, `reader_error.html`). Everything else the web server needs lives inline in `server.py`. Python modules cannot live under `server/` (it would shadow `server.py`), so server helpers sit at the top level.
+- **`exports/`**: one exporter per target. `arkiv.py` (JSONL + `schema.yaml`), `hugo.py`, `jinja_export.py`, `html_library.py` + `html_utils.py` + `templates/`, `opds_export.py`, `echo_export.py`, `multi_facet_export.py`, `symlink_dag.py`, `zip.py`; `base_exporter.py` is the shared ABC. Shared helpers: `html_safety.py` (`json_for_script` for every inline `<script>` JSON blob, `escape_html`), `projection.py` (which books and notes a publication may show), `sqlite_snapshot.py` (backup-API snapshot plus `integrity_ok`).
 - **`views/`**: SICP-style composable DSL (`{select, transform, order}` over `selector` / `predicate` / `transform` / `ordering` primitives) evaluated by `dsl.py` against the library. See the `views/dsl.py` docstring for the grammar; `view_service.py` persists saved views.
 - **`similarity/`**: book-similarity utilities (unchanged pre-Phase 1).
 
@@ -63,7 +63,7 @@ parsed = parse_uri("book-memex://marginalia/abc123")  # → ParsedUri(kind="marg
 ```
 MCP tools accept either a bare uuid or a full URI (see `_extract_uuid` in `mcp/tools.py`). REST endpoints currently take integer book ids (cross-archive URI addressing is MCP-only for now).
 
-**Soft delete.** Add `archived_at TIMESTAMP NULL` to any new record table. Use `book_memex.core.soft_delete.filter_active(query, Model, include_archived=...)` in list queries. Service-layer `archive()` is idempotent (preserves original timestamp on re-archive). REST `DELETE ?hard=true` and MCP tools with `hard=True` opt into cascade delete. A soft-deleted book is hidden from `Library.search`, `get_all_books`, `stats`, the reading queue, virtual libraries, and the MCP content-search and segment tools (`include_archived=True` opts back in; `services.content_search.ACTIVE_CONTENT_SQL` is the segment/file/book predicate). It keeps its queue position, personal tags, reviews and marginalia, so a restore is lossless. `get_record` still resolves it.
+**Soft delete.** Add `archived_at TIMESTAMP NULL` to any new record table. Use `book_memex.core.soft_delete.filter_active(query, Model, include_archived=...)` in list queries. Service-layer `archive()` is idempotent (preserves original timestamp on re-archive). REST `DELETE ?hard=true` and MCP tools with `hard=True` opt into cascade delete. Archived books are restored with `book restore <id>` or `POST /api/books/{id}/restore` and listed with `query list --archived`. A soft-deleted book is hidden from `Library.search`, `get_all_books`, `stats`, the reading queue, virtual libraries, and the MCP content-search and segment tools (`include_archived=True` opts back in; `services.content_search.ACTIVE_CONTENT_SQL` is the segment/file/book predicate). Views (`views/dsl.py`), OPDS, REST content search and every exporter skip archived books too. It keeps its queue position, personal tags, reviews and marginalia, so a restore is lossless. `get_record` still resolves it. Publication exports (html-app, html, json) drop notes whose linked books are all archived and strip archived links from the rest; arkiv (interchange) keeps every live note and strips only the archived links. Collection notes (no linked book) are always kept. `export echo --view` never ships `library.db`.
 
 **Marginalia scope.** `Marginalia.scope` is a Python property (not SQL-queryable) derived from book linkage + location:
 - 0 books → `collection_note`
@@ -92,7 +92,9 @@ results = (lib.query()
     .limit(20).all())
 ```
 
-**REST / MCP parity.** Every REST endpoint has a matching MCP tool (and vice versa). REST uses integer book IDs and returns Pydantic response models. MCP uses URIs where applicable and returns plain dicts. Serialization shape is consistent: `uuid`, `uri`, ISO timestamps, nullable `archived_at`, `scope`/`book_ids`/`book_uris` where relevant.
+**REST and MCP.** The two surfaces overlap but are not at parity: check both before assuming a twin exists. REST uses integer book IDs and returns Pydantic response models. MCP uses URIs where applicable and returns plain dicts. Where both exist the serialization shape matches: `uuid`, `uri`, ISO timestamps, nullable `archived_at`, `scope`/`book_ids`/`book_uris` where relevant.
+
+**Web server security.** `book-memex serve` binds loopback unless `--allow-remote` (an empty host means `127.0.0.1`). `web_security.LocalRequestGuard` rejects non-loopback `Host` headers unless `--allow-remote`, and rejects POST/PUT/PATCH/DELETE carrying a foreign `Origin` (or `Sec-Fetch-Site: cross-site`); requests without `Origin` and all GETs (OPDS) pass. Writes are same-origin only (no trusted foreign origins, no CORS middleware), so another local port such as a dev server on `:3000` is foreign. `/` sends a CSP. Tests admit TestClient's `Host: testserver` through an autouse fixture in `tests/conftest.py`. Any metadata the SPA writes into markup goes through its `escapeHtml`; descriptions go through `sanitizeDescription`.
 
 **Progress semantics.** `POST /api/reading/progress` rejects backward percentage with 409 Conflict. `PATCH /api/reading/progress` always wins. MCP `set_reading_progress_impl(force=True)` is the `PATCH` equivalent.
 
@@ -118,14 +120,14 @@ Key test files:
 - `tests/test_phase1_e2e.py` (REST ↔ MCP round-trip)
 - `tests/test_exports.py::TestArkivExport`
 
-Total: 1221 tests (1218 pass, 3 skip as of 2026-12-17). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
+Total: 1356 tests (1351 pass, 5 skip as of 2026-12-17). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
 
 ## Entry points
 
 - **CLI**: `book-memex` → `book_memex.cli:app`. Legacy `ebk` → `book_memex._ebk_alias:main` (deprecation shim).
 - **Python API**: `from book_memex.library_db import Library; lib = Library.open(path)`.
-- **Web server**: `book-memex serve` → FastAPI on port 8000.
-- **MCP server**: `book-memex mcp-serve [LIBRARY_PATH]` → stdio MCP. Path falls back to `~/.config/ebk/config.json` `library.default_path` when omitted.
+- **Web server**: `book-memex serve` → FastAPI on port 8000 (needs the `server` extra, which includes uvicorn). `--reload` runs the `book_memex.server:create_app_from_env` factory.
+- **MCP server**: `book-memex mcp-serve [LIBRARY_PATH]` → stdio MCP. Path falls back to the config file's `library.default_path` when omitted.
 
 ## Reader (Phase 3)
 
@@ -135,7 +137,7 @@ Browser-based EPUB/PDF reader at `/read/{book_id}` served by `book_memex.server`
 - **Static assets** at `book_memex/server/static/` (`reader.js` ~850 LOC, `reader.css`).
 - **Templates** at `book_memex/server/templates/` (`reader.html`, `reader_error.html`).
 - **Adapter pattern.** `reader.js` defines a `ReaderAdapter` interface with two implementations: `EpubAdapter` wraps EPUB.js 0.3.93 + JSZip 3.10.1, `PdfAdapter` wraps PDF.js 4.0.379 (worker `pdf.worker.min.mjs`). All four libraries are **vendored** under `book_memex/server/static/vendor/` and served from `/static/vendor/` (no CDN), so the reader carries no third-party supply-chain or availability dependency. The shell chooses per-book based on MIME type.
-- **Server-side state.** All reader state is persisted via the existing Phase 1/2 REST endpoints. Highlights go to `Marginalia` (`POST /api/marginalia`), progress to `PersonalMetadata.progress_anchor` + `reading_progress` (`PATCH /api/reading/progress`), sessions to `ReadingSession` (`POST /api/reading/sessions`). The reader does not introduce new state tables or endpoints.
+- **Server-side state.** All reader state is persisted via the existing Phase 1/2 REST endpoints. Highlights go to `Marginalia` (`POST /api/marginalia`), progress to `PersonalMetadata.progress_anchor` + `reading_progress` (`PATCH /api/reading/progress`), sessions to `ReadingSession` (`POST /api/reading/sessions`). A pending (debounced) progress save is flushed on `pagehide` and when the tab is hidden, with a keepalive `fetch`. The reader does not introduce new state tables or endpoints.
 - **Themes.** Three themes (light, dark, sepia). Selection is stored client-side in `localStorage.bookMemexReaderTheme`. CSS custom properties drive the shell; EPUB.js `themes.register()` + `themes.select()` propagates into the rendered EPUB iframe.
 - **Limitations** (see "Known limitations" below).
 
@@ -148,7 +150,7 @@ Browser-based EPUB/PDF reader at `/read/{book_id}` served by `book_memex.server`
 
 ## Deferred post-v1
 
-- Book-level soft-delete propagation is partial: `Library.search`, stats, queue, virtual libraries and the MCP content tools filter archived books; the REST content-search copy in `server.py`, views, OPDS and the non-arkiv exporters are tracked separately (audit 2026-12-17, book-B-B6).
+- REST content search (`_run_content_search` in `server.py`) still carries its own copy of the content-search SQL. Both copies filter archived books, files and segments; switch the REST routes to `services.content_search` so there is one query.
 - Simplify `MarginaliaService` verb surface (legacy `delete` + new `archive`/`restore`/`hard_delete`).
 - Migrate Concept graph to the federation layer (`memex`) once it exists.
 - PDF highlight overlay rendering (see limitations above).
