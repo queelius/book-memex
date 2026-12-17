@@ -3392,6 +3392,7 @@ def export_json(
                         "created_at": m.created_at.isoformat() if m.created_at else None,
                     }
                     for m in book.marginalia
+                    if m.archived_at is None
                 ]
 
             export_data["books"].append(book_data)
@@ -4064,7 +4065,11 @@ def export_echo(
     library_path: Path = typer.Argument(..., help="Path to library"),
     output_dir: Path = typer.Argument(..., help="Output directory for ECHO archive"),
     view: Optional[str] = typer.Option(None, "--view", "-V", help="Export only books from this view"),
-    include_db: bool = typer.Option(True, "--db/--no-db", help="Include SQLite database copy"),
+    include_db: Optional[bool] = typer.Option(
+        None, "--db/--no-db",
+        help="Include a snapshot of the SQLite database (default: on for a full export; "
+        "never with --view, since the database holds every book)",
+    ),
     owner_name: str = typer.Option("Unknown", "--owner", help="Owner name for README"),
 ):
     """
@@ -4073,9 +4078,13 @@ def export_echo(
     Creates an ECHO-compliant directory with:
     - README.md explaining the archive
     - books.jsonl (one book per line)
-    - library.db (SQLite database copy, optional)
+    - library.db (SQLite database snapshot; full exports only)
     - covers/ directory with cover images
     - by-author/ directory with markdown indexes
+
+    With --view, only the selected books are written and the database is
+    never included: it holds the whole library, including soft-deleted books
+    and notes, so shipping it would defeat the view.
 
     ECHO is a philosophy for durable personal data archives.
     Learn more: https://github.com/alextowell/longecho
@@ -4145,9 +4154,16 @@ def export_echo(
             }
             entries.append(entry)
 
-        # Determine database path
+        # The database holds every book (archived ones included), so a
+        # subset export never ships it (book-B-B1).
         db_path = None
-        if include_db and hasattr(lib, 'db_path'):
+        if view:
+            if include_db:
+                console.print(
+                    "[yellow]--db ignored with --view: the database contains books "
+                    "outside the view.[/yellow]"
+                )
+        elif include_db is not False:
             db_path = lib.db_path
 
         result = do_echo_export(

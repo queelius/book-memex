@@ -1404,3 +1404,66 @@ class TestOPDSDownloadEdgeCases:
         # Then: Should return 404
         assert response.status_code == 404
         assert "not found on disk" in response.text.lower() or "not found" in response.text.lower()
+
+
+class TestOPDSSoftDelete:
+    """Archived (soft-deleted) books never surface in OPDS feeds (book-B-B6)."""
+
+    SECRET = "SENTINEL Secret Archived Title"
+
+    @pytest.fixture
+    def archived_client(self, populated_library):
+        lib = populated_library
+        src = lib.library_path / "secret.txt"
+        src.write_text("secret text")
+        secret = lib.add_book(
+            src,
+            metadata={
+                "title": self.SECRET,
+                "creators": ["Hidden Author", "John Doe"],
+                "subjects": ["Hidden Subject", "Python"],
+                "language": "xx",
+            },
+            extract_text=False,
+            extract_cover=False,
+        )
+        lib.delete_book(secret.id)  # soft delete
+        opds.set_library(lib)
+        return TestClient(app), lib
+
+    def test_author_and_subject_lists_skip_archived_only_entries(self, archived_client):
+        client, _ = archived_client
+        for path in ("/opds/authors", "/opds/subjects", "/opds/languages"):
+            body = client.get(path).text
+            assert "Hidden Author" not in body, path
+            assert "Hidden Subject" not in body, path
+            assert "urn:ebk:language:xx" not in body, path
+
+    def test_author_book_counts_exclude_archived(self, archived_client):
+        client, lib = archived_client
+        root = get_xml_root(client.get("/opds/authors").text)
+        ns = {"atom": "http://www.w3.org/2005/Atom"}
+        counts = {
+            e.find("atom:title", ns).text: e.find("atom:content", ns).text
+            for e in root.findall("atom:entry", ns)
+        }
+        assert counts["John Doe"] == "1 books"
+
+    def test_author_and_subject_feeds_exclude_archived(self, archived_client):
+        client, lib = archived_client
+        author = lib.session.query(Author).filter_by(name="John Doe").one()
+        subject = lib.session.query(Subject).filter_by(name="Python").one()
+        for path in (f"/opds/author/{author.id}", f"/opds/subject/{subject.id}"):
+            resp = client.get(path)
+            assert resp.status_code == 200
+            assert self.SECRET not in resp.text, path
+        root = get_xml_root(client.get(f"/opds/subject/{subject.id}").text)
+        ns = {"opensearch": "http://a9.com/-/spec/opensearch/1.1/"}
+        assert root.find("opensearch:totalResults", ns).text == "2"
+
+    def test_feed_id_is_escaped(self, archived_client):
+        client, _ = archived_client
+        resp = client.get("/opds/language/%3Cx%3E")
+        assert resp.status_code == 200
+        assert "<x>" not in resp.text
+        assert is_valid_atom_xml(resp.text)

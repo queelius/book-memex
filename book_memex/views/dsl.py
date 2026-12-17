@@ -195,6 +195,15 @@ class ViewEvaluator:
     # Selector Evaluation
     # =========================================================================
 
+    def _books(self):
+        """Base query over active books.
+
+        Soft-deleted (archived) books never appear in a view (workspace C1):
+        views drive `--view` exports, `/api/views/*/books` and the HTML export
+        sidebar, so every selector starts from this query (book-B-B6).
+        """
+        return self.session.query(Book).filter(Book.archived_at.is_(None))
+
     def _evaluate_selector(
         self,
         selector: Union[str, Dict[str, Any]],
@@ -204,7 +213,7 @@ class ViewEvaluator:
 
         # Primitive: all
         if selector == 'all':
-            return set(self.session.query(Book).all())
+            return set(self._books().all())
 
         # Primitive: none
         if selector == 'none':
@@ -222,13 +231,13 @@ class ViewEvaluator:
             ids = selector['ids']
             if not isinstance(ids, list):
                 raise ValueError(f"'ids' must be a list in {context}")
-            books = self.session.query(Book).filter(Book.id.in_(ids)).all()
+            books = self._books().filter(Book.id.in_(ids)).all()
             return set(books)
 
         # Primitive: single id
         if 'id' in selector:
             book = self.session.get(Book, selector['id'])
-            return {book} if book else set()
+            return {book} if book is not None and book.archived_at is None else set()
 
         # Abstraction: view reference
         if 'view' in selector:
@@ -338,8 +347,8 @@ class ViewEvaluator:
             if not book_ids:
                 return set()
 
-            # Fetch books by ID
-            books = self.session.query(Book).filter(Book.id.in_(book_ids)).all()
+            # Fetch books by ID (active books only)
+            books = self._books().filter(Book.id.in_(book_ids)).all()
             return set(books)
 
         except sqlite3.Error as e:
@@ -368,12 +377,12 @@ class ViewEvaluator:
             return result
 
         if 'not' in predicate:
-            all_books = set(self.session.query(Book).all())
+            all_books = set(self._books().all())
             excluded = self._evaluate_filter(predicate['not'], context)
             return all_books - excluded
 
         # Field predicates
-        query = self.session.query(Book)
+        query = self._books()
         query = self._apply_field_predicates(query, predicate, context)
         return set(query.all())
 

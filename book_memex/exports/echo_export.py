@@ -3,7 +3,7 @@ ECHO format exporter for book-memex e-book library.
 
 Exports library in an ECHO-compliant directory structure with:
 - README.md explaining the archive
-- library.db (SQLite database copy)
+- library.db (SQLite database snapshot, full exports only)
 - books.jsonl (one book per line)
 - covers/ directory with cover images
 - by-author/ directory with markdown indexes
@@ -48,10 +48,16 @@ def export_echo(
         else:
             entries = []
 
-    # Copy database
+    # Snapshot the database through the SQLite backup API (a raw file copy
+    # can tear under a concurrent writer and misses WAL content).
     db_included = False
     if db_path and db_path.exists():
-        shutil.copy2(db_path, output_path / "library.db")
+        from .sqlite_snapshot import snapshot_sqlite
+
+        dest_db = output_path / "library.db"
+        if dest_db.exists():
+            dest_db.unlink()
+        snapshot_sqlite(db_path, dest_db)
         db_included = True
 
     # Export JSONL
@@ -178,7 +184,7 @@ def _generate_echo_readme(
         db_section = """
 ### SQLite Database
 
-The `library.db` file is a copy of the source database.
+The `library.db` file is a snapshot of the whole source database.
 
 Key tables:
 - `books`: id, title, language, publisher, published_date, isbn, ...

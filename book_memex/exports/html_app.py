@@ -47,6 +47,8 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
 
+from .projection import published_note_books, scope_for, session_is_active
+
 _VENDORED_DIR = Path(__file__).parent / "vendored"
 _TEMPLATE_PATH = Path(__file__).parent / "templates" / "html_app.html"
 # gzip level 6 is the sweet spot: near-maximum ratio, modest CPU cost.
@@ -182,13 +184,18 @@ def _build_export_db(library) -> bytes:
             ),
         )
 
-    # Marginalia (archived excluded, see above)
+    # Marginalia (archived excluded, see above). Notes on archived books are
+    # dropped and references to archived books stripped (book-B-B6);
+    # collection-level notes (no linked book) are kept.
     for m in (
         session.query(Marginalia)
         .filter(Marginalia.archived_at.is_(None))
         .order_by(Marginalia.id.asc())
     ):
-        book_uids = [b.unique_id for b in m.books]
+        linked = published_note_books(m)
+        if linked is None:
+            continue
+        book_uids = [b.unique_id for b in linked]
         cur.execute(
             "INSERT INTO marginalia VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             (
@@ -198,7 +205,7 @@ def _build_export_db(library) -> bytes:
                 m.page_number,
                 m.color,
                 1 if m.pinned else 0,
-                m.scope,
+                scope_for(m, linked),
                 json.dumps(book_uids, ensure_ascii=False) if book_uids else None,
                 _iso(m.created_at),
                 _iso(m.updated_at),
@@ -206,12 +213,15 @@ def _build_export_db(library) -> bytes:
             ),
         )
 
-    # Reading sessions (archived excluded, see above)
+    # Reading sessions (archived excluded, see above; sessions of archived
+    # books are dropped too).
     for rs in (
         session.query(ReadingSession)
         .filter(ReadingSession.archived_at.is_(None))
         .order_by(ReadingSession.id.asc())
     ):
+        if not session_is_active(rs):
+            continue
         book_uid = rs.book.unique_id if rs.book else None
         cur.execute(
             "INSERT INTO reading_sessions VALUES (?,?,?,?,?,?,?)",

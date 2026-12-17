@@ -20,6 +20,8 @@ from typing import List, Optional, Dict, Any
 import json
 from datetime import datetime
 
+from .projection import active_books_of, scope_for
+
 
 def export_to_html(
     books: List,
@@ -127,8 +129,8 @@ def export_to_html(
                     'color': m.color,
                     'category': m.category,
                     'pinned': m.pinned,
-                    'scope': m.scope,
-                    'book_ids': [b.id for b in m.books],
+                    'scope': scope_for(m, active_books_of(m)),
+                    'book_ids': [b.id for b in active_books_of(m)],
                     'created_at': m.created_at.isoformat() if m.created_at else None,
                 }
                 for m in sorted(
