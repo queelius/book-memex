@@ -314,12 +314,15 @@ def migrate(
         get_schema_version, CURRENT_SCHEMA_VERSION, get_applied_migrations
     )
 
-    library_path = resolve_library_path(library_path)
+    from .open_guard import NotALibraryError, ensure_library
 
-    db_path = library_path / 'library.db'
-    if not db_path.exists():
-        console.print(f"[red]Error: Database not found at {db_path}[/red]")
-        console.print("Use 'book-memex lib init' to create a new library.")
+    library_path = resolve_library_path(library_path)
+    try:
+        # Never migrate somebody else's SQLite file: the migrations wrote
+        # schema_versions, tags and book_tags into one before failing.
+        ensure_library(library_path)
+    except NotALibraryError as exc:
+        _print_unwrapped(exc, out=console)
         raise typer.Exit(code=1)
 
     try:
@@ -377,9 +380,16 @@ def migrate(
             current = get_schema_version(engine)
             console.print(f"[dim]Schema version: {current} / {CURRENT_SCHEMA_VERSION}[/dim]")
 
+    except typer.Exit:
+        raise
     except Exception as e:
-        console.print(f"[red]Error during migration: {e}[/red]")
-        logger.exception("Migration failed")
+        from .db.heavy_migrations import RetiredTablesNotEmptyError
+        from .open_guard import InsufficientSpaceError
+
+        _print_unwrapped(e, prefix="Error during migration: ", out=console)
+        if not isinstance(e, (RetiredTablesNotEmptyError, InsufficientSpaceError)):
+            # An expected refusal is its message; anything else gets the trace.
+            logger.exception("Migration failed")
         raise typer.Exit(code=1)
 
 

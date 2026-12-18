@@ -114,8 +114,12 @@ many of those commands have since been renamed or removed (see the
   named a command that does not exist (`book-memex init`).
 - `lib migrate` drops the unused `concepts`, `book_concepts` and
   `concept_relations` tables, only when all three are empty and after its
-  snapshot; otherwise it stops with their row counts and drops nothing. The
-  `Concept` models are gone (`git show 1e938cd:book_memex/db/models.py`).
+  snapshot; otherwise it stops with their row counts and drops nothing (one
+  message, no traceback). The `Concept` models are gone
+  (`git show 1e938cd:book_memex/db/models.py`).
+- `lib migrate` refuses a `library.db` that is not a book-memex library. It
+  used to add `schema_versions`, `tags` and `book_tags` to any SQLite file
+  there before failing.
 - `update_books` refuses `archived_at` and `changed_at`: archiving goes through
   `archive_record`, which keeps the first archive time.
 - `query search --strict` reports an unknown `field:` on stderr and exits 2.

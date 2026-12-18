@@ -158,3 +158,40 @@ def test_books_still_merge_and_delete_before_the_drop(tmp_path):
         conn.close()
     finally:
         lib.close()
+
+
+def test_migrate_refusal_prints_its_message_without_a_traceback(tmp_path):
+    """An expected refusal (non-empty retired tables) is one message; only
+    an unexpected error gets the logged traceback."""
+    path = _legacy_library(tmp_path / "lib")
+    conn = sqlite3.connect(path / "library.db")
+    conn.execute("INSERT INTO concepts (id, name, created_at) VALUES (1, 'x', '2026-01-01')")
+    conn.commit()
+    conn.close()
+    r = runner.invoke(app, ["lib", "migrate", "--no-backup", str(path)])
+    assert r.exit_code == 1
+    assert "Error during migration: the retired concept tables hold rows" in r.output
+    assert "Traceback" not in r.output and "Migration failed" not in r.output
+
+
+@pytest.mark.parametrize("make", ["foreign", "missing"])
+def test_migrate_refuses_a_path_that_is_not_a_library(tmp_path, make):
+    """`lib migrate` on somebody else's SQLite file wrote schema_versions,
+    tags and book_tags into it before failing on the missing books table."""
+    lib_dir = tmp_path / "lib"
+    if make == "foreign":
+        lib_dir.mkdir()
+        conn = sqlite3.connect(lib_dir / "library.db")
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        conn.commit()
+        conn.close()
+        before = (lib_dir / "library.db").read_bytes()
+    r = runner.invoke(app, ["lib", "migrate", "--no-backup", str(lib_dir)])
+    assert r.exit_code == 1
+    if make == "foreign":
+        assert "not a book-memex library" in r.output
+        assert (lib_dir / "library.db").read_bytes() == before
+        assert _tables(lib_dir / "library.db") == {"notes"}
+    else:
+        assert "`book-memex lib init <path>`" in r.output
+        assert not lib_dir.exists()
