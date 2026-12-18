@@ -291,8 +291,11 @@ Book metadata comes from files and feeds the library does not control. When
 the CLI shows a title, name, path, tag or note, control characters (escape
 sequences, C1 controls) appear as `�`, and in one-line fields so do newlines
 and bidi overrides; text in square brackets is shown as written. Commands
-that print JSON, BibTeX, YAML or an export to stdout print it unchanged, so
-`book export 42 > book.json` matches `book export 42 -o book.json`.
+that print JSON, CSV, BibTeX, YAML or an export to stdout print it unchanged
+when stdout is a file or a pipe: `book export 42 > book.json` holds the
+bytes `book export 42 -o book.json` writes, plus a final newline. On an
+interactive terminal the same output shows control and bidi characters as
+`�`; redirect it or use `-o` to get the exact bytes.
 
 ---
 

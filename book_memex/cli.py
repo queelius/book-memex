@@ -13,7 +13,7 @@ from rich.progress import Progress
 from rich.prompt import Confirm
 from rich.table import Table
 
-from ._display import TerminalSafeRichHandler, harden, safe
+from ._display import TerminalSafeRichHandler, clean_block, harden, safe
 
 # Every console below replaces C0, DEL and C1 controls in what it prints: a
 # backstop for the call sites, which pass archive values through safe()
@@ -59,16 +59,35 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def _on_terminal(stream) -> bool:
+    """Whether ``stream`` is an interactive terminal (False if it cannot say)."""
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
 def _emit(text: str, *, end: str = "\n") -> None:
-    """Write a machine format (JSON, BibTeX, YAML, an export) to stdout as is.
+    """Write a machine format (JSON, CSV, BibTeX, YAML, an export) to stdout.
 
     Not through rich, which read ``[...]`` in the data as markup and wrapped
     lines at the console width (a wrapped JSON string is invalid JSON), and
     not through ``typer.echo``, which strips escape sequences from the data
-    when stdout is not a terminal. Machine output stays byte-exact (D15).
+    when stdout is not a terminal. Redirected or piped, the output is
+    byte-exact (D15).
+
+    On an interactive terminal it is only being looked at, and the formats
+    do not protect it: ``json.dumps`` escapes C0 controls but not C1 or bidi
+    controls (with ``ensure_ascii=False``), and BibTeX, CSV and markdown
+    escape nothing. There :func:`clean_block` shows each control as U+FFFD,
+    keeping newlines and tabs; ``> file`` or ``-o`` gives the exact bytes
+    (D15 review F3).
     """
-    sys.stdout.write(text + end)
-    sys.stdout.flush()
+    out = sys.stdout
+    if _on_terminal(out):
+        text = clean_block(text)
+    out.write(text + end)
+    out.flush()
 
 
 def _import_headline(outcome, book) -> str:
@@ -1922,14 +1941,14 @@ def sql(
 
     if format == "json":
         payload = [dict(zip(columns, row)) for row in rows]
-        sys.stdout.write(json.dumps(payload, indent=2, default=str, ensure_ascii=False) + "\n")
+        _emit(json.dumps(payload, indent=2, default=str, ensure_ascii=False))
     elif format == "csv":
         output = io.StringIO()
         writer = csv.writer(output)
         writer.writerow(columns)
         for row in rows:
             writer.writerow(["" if v is None else _csv_value(v) for v in row])
-        sys.stdout.write(output.getvalue())
+        _emit(output.getvalue(), end="")
     else:  # table format (default)
         table = Table(show_header=True, header_style="bold cyan")
         for col in columns:

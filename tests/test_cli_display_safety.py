@@ -161,6 +161,105 @@ class TestMachineFormatsVerbatim:
         assert "Review " + HOSTILE + " " + LONG + "\n" in r.stdout
 
 
+# --- machine formats on an interactive terminal (review F3) -------------------
+
+# Each prints a machine format to stdout. json.dumps (ensure_ascii=False)
+# passes C1 and bidi controls; BibTeX, CSV and markdown pass everything.
+MACHINE_COMMANDS = [
+    ["book", "export", "{id}", "{path}"],
+    ["book", "export", "{id}", "{path}", "-f", "bibtex"],
+    ["book", "export", "{id}", "{path}", "-f", "opds"],
+    ["book", "info", "{id}", "{path}", "--format", "json"],
+    ["note", "export", "{id}", "{path}"],
+    ["book", "review", "list", "{id}", "{path}", "--format", "markdown"],
+    ["book", "review", "list", "{id}", "{path}", "--format", "json"],
+    ["query", "sql", "SELECT title, publisher FROM books", "{path}", "--format", "json"],
+    ["query", "sql", "SELECT title, publisher FROM books", "{path}", "--format", "csv"],
+    ["view", "export", "hostile-view", "-L", "{path}"],
+]
+
+
+class TestMachineFormatsOnATerminal:
+    @pytest.mark.parametrize("template", MACHINE_COMMANDS,
+                             ids=lambda t: " ".join(a for a in t if "{" not in a))
+    def test_terminal_sees_controls_replaced_pipe_sees_the_bytes(
+        self, hostile_lib, tmp_path, monkeypatch, template,
+    ):
+        from book_memex import cli
+        from book_memex._display import clean_block
+
+        path, book_id = hostile_lib
+        argv = _argv(template, path, book_id, tmp_path)
+        piped = runner.invoke(app, argv)
+        assert piped.exit_code == 0, piped.output
+        monkeypatch.setattr(cli, "_on_terminal", lambda stream: True)
+        tty = runner.invoke(app, argv)
+        assert tty.exit_code == 0, tty.output
+        assert not RAW_CONTROL.search(tty.stdout), sorted(set(RAW_CONTROL.findall(tty.stdout)))
+        assert not BIDI.search(tty.stdout), sorted(set(BIDI.findall(tty.stdout)))
+        # The only difference is the cleaning: the pipe keeps every byte.
+        assert tty.stdout == clean_block(piped.stdout)
+
+    def test_emit_asks_the_stream_itself(self, monkeypatch):
+        import sys
+
+        from book_memex import cli
+        from book_memex._display import clean_block
+
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        class Closed(io.StringIO):
+            def isatty(self):
+                raise ValueError("I/O operation on closed file")
+
+        for stream, expected in ((Tty(), clean_block(HOSTILE) + "\n"),
+                                 (io.StringIO(), HOSTILE + "\n")):
+            monkeypatch.setattr(sys, "stdout", stream)
+            cli._emit(HOSTILE)
+            assert stream.getvalue() == expected
+        assert cli._on_terminal(Closed()) is False
+        assert cli._on_terminal(object()) is False
+
+    @pytest.mark.skipif(not hasattr(__import__("os"), "openpty"), reason="needs a pty")
+    def test_book_export_on_a_real_pseudo_terminal(self, hostile_lib, tmp_path):
+        import os
+        import subprocess
+        import sys
+
+        path, book_id = hostile_lib
+        master, slave = os.openpty()
+        env = {**os.environ, "COLUMNS": "200", "HOME": str(tmp_path),
+               "XDG_CONFIG_HOME": str(tmp_path / ".config")}
+        proc = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sys; from book_memex.cli import run; "
+             "sys.argv = ['book-memex'] + sys.argv[1:]; run()",
+             "book", "export", str(book_id), str(path)],
+            stdout=slave, stderr=subprocess.PIPE, env=env, cwd=tmp_path,
+        )
+        os.close(slave)
+        chunks = []
+        while True:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:  # EIO once the child closed the terminal
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+        os.close(master)
+        err = proc.stderr.read().decode()
+        proc.stderr.close()
+        assert proc.wait(timeout=120) == 0, err
+        # The terminal's line discipline turns each LF into CRLF.
+        out = b"".join(chunks).decode("utf-8").replace("\r\n", "\n")
+        assert not RAW_CONTROL.search(out), sorted(set(RAW_CONTROL.findall(out)))
+        assert not BIDI.search(out), sorted(set(BIDI.findall(out)))
+        assert "31m\ufffdTxt" in out
+
+
 # --- the helper -------------------------------------------------------------
 
 
