@@ -10,11 +10,35 @@ SQLite database with FTS5 full-text search. It ships a Typer CLI, a fluent Pytho
 API, a FastAPI web server with a browser-based EPUB/PDF reader, an MCP server for
 LLM access, and exporters (arkiv JSONL, HTML, OPDS, and more).
 
+## Why this exists
+
+Much of what a person thinks starts in a book. The traces of that reading are
+easy to lose: highlights stay locked in a vendor's app, notes end up on scraps
+of paper, and a remembered passage cannot be found again. book-memex keeps the
+library you own (the files and their metadata) together with what you leave
+while reading: highlights, notes in the margin, reading sessions, and where you
+stopped. It is one SQLite file next to the book files, with a browser reader
+and full-text search over every page.
+
+It is a separate archive because reading has its own shape: positions inside
+long texts, one work in several formats, years of rereading, and its own
+sources, such as Calibre libraries, OPDS catalogs and loose files. Every book,
+note and reading session has a stable `book-memex://` URI, and a fragment can
+point inside a book (`#page=47`, an EPUB CFI, or a byte range in a text file).
+A memex trail can therefore cite page 47 of a book next to the conversation or
+email it led to. An agent can search the text of every book, read the passage
+behind a highlight, and add notes back.
+
 It is a thin domain archive by design: it stores and exposes books and reading
-data. It does **not** compute embeddings or run semantic search; that belongs to
-the `memex` federation layer (see `~/github/memex/CLAUDE.md`). The RAG-ready MCP
-surface (per-segment FTS5 search, URI resolution, SQL) is what the federation
-consumes.
+data. It does **not** call a model, compute embeddings or run semantic search;
+that belongs to the `memex` federation layer (see `~/github/memex/CLAUDE.md`).
+The RAG-ready MCP surface (per-segment FTS5 search, URI resolution, SQL) is what
+the federation consumes. Zotero and Readwise also keep highlights, for papers
+and for e-reader exports. book-memex differs in keeping the book files and the
+reading record together, locally, under the shared memex contract. One gap
+remains: a highlight stores its position and the highlighted text, but not the
+text around it, so nothing re-anchors it if text extraction changes. The W3C
+Web Annotation model's quote selectors are the known way to fix that.
 
 ---
 
@@ -80,11 +104,12 @@ pip install .
 ### Optional extras
 
 ```bash
-pip install book-memex[mcp]    # MCP server (FastMCP)
+pip install book-memex[mcp]    # MCP server (official MCP Python SDK)
 pip install book-memex[server] # `serve` web UI, REST API, OPDS catalog and reader
+pip install book-memex[similarity] # book-similarity utilities (`book similar`)
 pip install book-memex[docs]   # documentation tooling
 pip install book-memex[dev]    # development + test dependencies
-pip install book-memex[all]    # everything
+pip install book-memex[all]    # mcp + server + similarity
 ```
 
 > Requires Python 3.10+.
@@ -128,7 +153,7 @@ The CLI is a tree of sub-apps: `book-memex <group> <command>`.
 
 ```bash
 # Library lifecycle
-book-memex lib init|migrate|backup|restore|check
+book-memex lib init|migrate|repair-content|journal-mode|backup|restore|check
 
 # Import
 book-memex import add|folder|calibre|isbn|url|opds|arkiv
@@ -171,6 +196,9 @@ book-memex config --server-host 127.0.0.1 --server-port 8080 --library-path ~/bo
 # Servers
 book-memex serve [LIBRARY]          # FastAPI web UI + reader (needs the server extra)
 book-memex mcp [LIBRARY_PATH]       # MCP server over stdio (alias: mcp-serve)
+
+# Version and paths
+book-memex about
 ```
 
 The configuration file is `$XDG_CONFIG_HOME/book-memex/config.json`
@@ -299,12 +327,15 @@ The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`)
   return `has_more` and `next_offset`. Archived records stay out of default
   results, and so do the reading sessions of an archived book and notes
   whose books are all archived; `include_archived=true` shows them.
-- `add_marginalia`, `list_marginalia`, `update_marginalia`, the reading-session
-  and progress tools, `update_books`, and `archive_record` / `restore_record`
-  for books, notes and sessions. Hard delete over MCP (`hard=true`) is refused
+- `add_marginalia`, `list_marginalia`, `update_marginalia`;
+  `start_reading_session`, `end_reading_session`, `list_reading_sessions`,
+  `get_reading_progress`, `set_reading_progress`; `update_books`; and
+  `archive_record` / `restore_record` for books, notes and sessions. Hard delete over MCP (`hard=true`) is refused
   unless the server runs with `BOOK_MEMEX_MCP_HARD_DELETE=1`; the CLI keeps
   `book-memex book delete <id> --hard`. Hard deletes leave a row in
-  `tombstones` (`uri`, `kind`, `deleted_at`).
+  `tombstones` (`uri`, `kind`, `deleted_at`). `BOOK_MEMEX_SQL_DEFAULT_LIMIT`,
+  `BOOK_MEMEX_SQL_MAX_LIMIT`, `BOOK_MEMEX_SQL_MAX_BYTES` and
+  `BOOK_MEMEX_SQL_DEADLINE_S` change the `execute_sql` bounds.
 
 The older tool names (`get_marginalia`, `delete_marginalia`,
 `restore_marginalia`, `delete_reading_session`, `restore_reading_session`,
@@ -378,7 +409,7 @@ migration, `backups/`.
 ```bash
 make setup          # create venv and install all deps
 make install-dev    # dev deps only
-pytest              # run the test suite
+pytest              # run the test suite (1629 passed, 5 skipped on 2026-12-18)
 make lint           # flake8, mypy, pylint
 make format         # black, isort
 ```
