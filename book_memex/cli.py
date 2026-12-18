@@ -1,4 +1,5 @@
 import os
+import sys
 import json
 import csv
 from pathlib import Path
@@ -48,6 +49,18 @@ logging.basicConfig(
     handlers=[RichHandler(console=Console(stderr=True), rich_tracebacks=True)]
 )
 logger = logging.getLogger(__name__)
+
+
+def _emit(text: str, *, end: str = "\n") -> None:
+    """Write a machine format (JSON, BibTeX, YAML, an export) to stdout as is.
+
+    Not through rich, which read ``[...]`` in the data as markup and wrapped
+    lines at the console width (a wrapped JSON string is invalid JSON), and
+    not through ``typer.echo``, which strips escape sequences from the data
+    when stdout is not a terminal. Machine output stays byte-exact (D15).
+    """
+    sys.stdout.write(text + end)
+    sys.stdout.flush()
 
 
 def _import_headline(outcome, book) -> str:
@@ -2118,7 +2131,7 @@ def book_info(
                     "progress": pm.reading_progress,
                     "personal_tags": pm.personal_tags,
                 }
-            console.print(json.dumps(data, indent=2, default=str))
+            _emit(json.dumps(data, indent=2, default=str))
         else:
             table = Table(title=f"Book #{book.id}", show_header=False)
             table.add_column("Field", style="cyan")
@@ -3049,7 +3062,7 @@ def book_similar(
                 }
                 for b, score in similar
             ]
-            console.print(json.dumps(result, indent=2))
+            _emit(json.dumps(result, indent=2))
         else:
             console.print(f"\n[bold]Books similar to '{book.title}':[/bold]\n")
 
@@ -3149,7 +3162,7 @@ def book_export(
                 output.write_text(result)
                 console.print(f"[green]✓ Exported to {output}[/green]")
             else:
-                console.print(result)
+                _emit(result)
 
         elif format == "bibtex":
             # Generate BibTeX entry
@@ -3175,7 +3188,7 @@ def book_export(
                 output.write_text(bibtex)
                 console.print(f"[green]✓ Exported BibTeX to {output}[/green]")
             else:
-                console.print(bibtex)
+                _emit(bibtex)
 
         elif format == "opds":
             from .exports.opds_export import build_entry
@@ -3185,7 +3198,7 @@ def book_export(
                 output.write_text(entry)
                 console.print(f"[green]✓ Exported OPDS entry to {output}[/green]")
             else:
-                console.print(entry)
+                _emit(entry)
 
         elif format == "files":
             if not output:
@@ -3604,7 +3617,7 @@ def note_export(
             count = service.count(book_id)
             console.print(f"[green]✓ Exported {count} marginalia to {output}[/green]")
         else:
-            console.print(result)
+            _emit(result)
 
         lib.close()
 
@@ -4800,18 +4813,18 @@ def review_list(
                     "created_at": r.created_at.isoformat() if r.created_at else None,
                     "updated_at": r.updated_at.isoformat() if r.updated_at else None,
                 })
-            console.print(json.dumps(data, indent=2))
+            _emit(json.dumps(data, indent=2))
 
         elif format == "markdown":
-            console.print(f"# Reviews for: {book.title}\n")
+            _emit(f"# Reviews for: {book.title}\n")
             for r in reviews:
-                console.print(f"## {r.title or f'Review #{r.id}'}")
+                _emit(f"## {r.title or f'Review #{r.id}'}")
                 if r.rating:
-                    console.print(f"**Rating:** {'★' * int(r.rating)}{'☆' * (5 - int(r.rating))}")
-                console.print(f"**Type:** {r.review_type}")
-                console.print(f"**Date:** {r.created_at.strftime('%Y-%m-%d') if r.created_at else 'N/A'}\n")
-                console.print(r.content)
-                console.print("\n---\n")
+                    _emit(f"**Rating:** {'★' * int(r.rating)}{'☆' * (5 - int(r.rating))}")
+                _emit(f"**Type:** {r.review_type}")
+                _emit(f"**Date:** {r.created_at.strftime('%Y-%m-%d') if r.created_at else 'N/A'}\n")
+                _emit(r.content)
+                _emit("\n---\n")
 
         else:  # table format
             console.print(f"\n[bold blue]Reviews for: {book.title}[/bold blue]\n")
@@ -6477,7 +6490,7 @@ def view_export(
             svc.export_file(name, output)
             console.print(f"[green]✓ Exported view '{name}' to {output}[/green]")
         else:
-            console.print(yaml_content)
+            _emit(yaml_content, end="")
 
         lib.close()
 
