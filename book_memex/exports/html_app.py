@@ -148,8 +148,7 @@ def _build_export_db(library) -> bytes:
 
     session = library.session
 
-    def _iso(dt) -> str | None:
-        return dt.isoformat() if dt else None
+    from .timestamps import utc_z as _iso  # canonical UTC form (C17)
 
     # Books. Soft-deleted (archived) records must never ship in a published
     # artifact (workspace convention #9 / C1), so filter archived_at IS NULL.

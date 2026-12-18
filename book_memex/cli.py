@@ -3455,6 +3455,7 @@ def export_json(
         book-memex export json ~/my-library ~/favorites.json --view favorites
     """
     import json
+    from .exports.timestamps import now_utc_z, utc_z
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
@@ -3474,7 +3475,7 @@ def export_json(
             books = preload_books(lib.session, lib.get_all_books())
 
         export_data = {
-            "exported_at": datetime.now().isoformat(),
+            "exported_at": now_utc_z(),
             "total_books": len(books),
             "books": []
         }
@@ -3494,7 +3495,7 @@ def export_json(
                 "page_count": book.page_count,
                 "word_count": book.word_count,
                 "files": [{"format": f.format, "size": f.size_bytes, "path": f.path} for f in book.files],
-                "created_at": book.created_at.isoformat(),
+                "created_at": utc_z(book.created_at),
             }
 
             # Add personal metadata if exists
@@ -3516,7 +3517,7 @@ def export_json(
                         "highlighted_text": m.highlighted_text,
                         "page": m.page_number,
                         "category": m.category,
-                        "created_at": m.created_at.isoformat() if m.created_at else None,
+                        "created_at": utc_z(m.created_at),
                     }
                     for m in book.marginalia
                     if m.archived_at is None
@@ -4234,6 +4235,7 @@ def export_echo(
         book-memex export echo ~/my-library ~/archive/ --view favorites --no-db
     """
     from .exports.echo_export import export_echo as do_echo_export
+    from .exports.timestamps import utc_z
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
@@ -4284,7 +4286,7 @@ def export_echo(
                 "file_paths": [bf.path for bf in book.files] if book.files else [],
                 "file_formats": [bf.format for bf in book.files] if book.files else [],
                 "cover_path": cover_path,
-                "added_at": book.created_at.isoformat() if book.created_at else None,
+                "added_at": utc_z(book.created_at),
                 "status": pm.reading_status if pm else None,
                 "rating": pm.rating if pm else None,
                 "favorite": pm.favorite if pm else False,
