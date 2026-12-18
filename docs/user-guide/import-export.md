@@ -60,12 +60,18 @@ book-memex import arkiv ~/my-library ~/archive/          # directory form
 book-memex import arkiv ~/my-library ~/records.jsonl.gz
 ```
 
-Books are inserted or skipped by `unique_id` (existing rows are left untouched, so
-local tags and personal metadata survive); marginalia and reading sessions are
-inserted or skipped by UUID. Reading sessions whose book is not in the library
-are reported as orphaned and skipped. Importing the same bundle twice is safe.
-`--merge` is accepted for parity with other memex archives but does not change
-behavior today.
+Books are matched by `unique_id` (a merged-away id reaches the book it was
+merged into); marginalia and reading sessions by UUID. By default an existing
+record is left as it is, so local tags and personal metadata survive. With
+`--merge` the newer record wins: when the bundle's `updated_at` is later, its
+non-empty fields replace the local ones. Nothing is erased: an empty field never
+clears a local value, a note's book links are unioned, and a local archive is
+never undone. Personal metadata is never changed by an import. Reading sessions
+whose book is not in the library are reported as orphaned and skipped; a note
+about a book that is not in the library keeps that book's URI and is linked to
+it when the book arrives. The import is one transaction, and importing the same
+bundle twice is safe. Identifiers are read as a list of `{scheme, value}` or as
+the older `{scheme: value}` map.
 
 ## Exporting library data
 

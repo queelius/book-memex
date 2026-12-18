@@ -193,6 +193,16 @@ file does not exist; nothing is moved.
   to the target and checks the database before touching anything. An
   existing target needs `--force` and is renamed to
   `<target>.bak-<timestamp>`, not deleted.
+- `lib migrate` applies pending schema steps. The heavy ones (rebuilding an
+  FTS index, backfilling a column) never run when a library is opened; this
+  command runs them after a free-space check and a backup-API snapshot in
+  `<library>/backups/`. Until then everything keeps working on the older
+  schema.
+- A library that still keeps its passage index in the legacy `text_chunks`
+  table (opening it logs a warning) needs `lib repair-content`: it
+  re-extracts every file, can be stopped and rerun, and skips files that are
+  already current. `lib repair-content --finalize` then drops the legacy
+  table and compacts the database (stop `serve` and `mcp-serve` first).
 - `lib check --verify-hashes` re-reads every file and compares it with the
   hash stored at import. `lib check --identity` reports books whose id no
   longer matches the generator, and books that older imports may have
@@ -253,7 +263,8 @@ The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`)
   delete, enums) and hides FTS5 internals and legacy tables.
 - `get_record(uri)` resolves `book-memex://book/<id>`, `marginalia/<uuid>` and
   `reading/<uuid>`, archived records included; a missing record returns
-  `{"status": "not_found", "uri": ...}`. A book URI with `#page=<n>`,
+  `{"status": "not_found", "uri": ...}`. The URI of a book merged into another
+  still resolves: the survivor comes back with `merged_into`. A book URI with `#page=<n>`,
   `#epubcfi(...)` or `#offset=<o>,length=<n>` also returns the text there.
   `get_record_kinds` lists the kinds.
 - `search_books`, `search_content` (passages, library-wide or within one
@@ -308,8 +319,16 @@ hits = lib.search("title:python rating:>=4")
   negation
 - **Comparisons** (numeric fields): `rating:>=4`, `rating:3-5`
 - **Exact filters**: `language:en`, `format:pdf`, `favorite:true`, `status:...`
-- **Phrase searches**: `"machine learning"`
+- **Phrase searches**: `"machine learning"`, also after a field:
+  `title:"deep learning"`
+- **Grouping**: `(python OR java) tricks`
 - FTS5-backed full-text search across titles, descriptions, and extracted text.
+
+Every term is searched as text, punctuation included (`C++`, `self-help`,
+`don't`, `3.14`). A negated term excludes books, so `-java` alone lists the
+books without it and `tag:programming favorite:true NOT java` works. A
+`field:` that is not one of the fields above is an error, not a silent
+no-match; put the term in quotes (`"re:invent"`) to search for it as text.
 
 ---
 
@@ -321,7 +340,8 @@ pieces in `services/`, `remote_import.py` and `web_security.py`; `library_db.py`
 the `Library` class and fluent query API; `core/` has DB-free building blocks
 (URIs, soft delete, FTS5 sanitizer); `db/` holds the ORM, session setup, and
 migrations; `exports/` has one exporter per target. The library directory contains
-`library.db`, hash-prefixed `files/`, and `covers/thumbnails/`.
+`library.db`, hash-prefixed `files/`, `covers/thumbnails/` and, after a
+migration, `backups/`.
 
 ---
 

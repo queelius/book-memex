@@ -62,7 +62,7 @@ book-memex lib check ~/my-library --identity
 | `import opds OPDS_URL [LIBRARY_PATH]` | Import from an OPDS catalog feed. `--limit/-n`. |
 | `import url URL [LIBRARY_PATH]` | Download and import an ebook. |
 | `import isbn ISBN [LIBRARY_PATH]` | Create a metadata-only entry from Google Books / Open Library. |
-| `import arkiv LIBRARY_PATH BUNDLE_PATH` | Import an arkiv bundle (directory, `.zip`, `.tar.gz`, `.tgz`, `.jsonl`, `.jsonl.gz`). Duplicate-safe; `--merge` is accepted for ecosystem parity. |
+| `import arkiv LIBRARY_PATH BUNDLE_PATH` | Import an arkiv bundle (directory, `.zip`, `.tar.gz`, `.tgz`, `.jsonl`, `.jsonl.gz`). Duplicate-safe, one transaction; `--merge` applies newer records (last writer wins by `updated_at`, never erasing local data). |
 
 Note the argument order of `import arkiv`: library first, then bundle.
 

@@ -178,12 +178,25 @@ The FTS5 engine provides:
 `author:` and `subject:` are matched with SQL joins rather than FTS (authors and
 subjects are not in the FTS table), and the filter fields become SQL conditions.
 
+How a query is compiled:
+
+- Every word is searched as text, punctuation included: `C++`, `self-help`,
+  `don't` and `3.14` work as typed.
+- A quoted phrase stays one phrase, also after a field (`title:"deep learning"`).
+- `OR` and parentheses group terms: `(python OR java) tricks`.
+- A negated term (`NOT java`, `-java`, `-title:java`, `-language:fr`) excludes
+  books. A query may consist of negations and filters only.
+- A `field:` that is not listed above is an error, not a silent no-match. Put
+  the term in quotes (`"re:invent"`) to search for it as text. Field names start
+  with a letter, so `10:30` is text.
+
 !!! note "Keeping `books_fts` current"
-    The metadata index (`books_fts`) is filled when a book's text is extracted at
-    import time. A book imported with `--no-text`, or one whose text extraction
-    produced nothing, has no `books_fts` row, so plain-text and `title:` searches
-    will not find it (filter-only queries such as `author:` still do). Run
-    `book-memex reindex-metadata --all -L ~/my-library` to rebuild the index.
+    The metadata index (`books_fts`) is written when a book is imported, edited,
+    merged or imported from an arkiv bundle, and after `book-memex lib migrate`
+    triggers keep titles and descriptions in step. A library from before
+    2026-12 may still lack rows for some books (imported with `--no-text`, or
+    with no extractable text): run `book-memex reindex-metadata --all -L
+    ~/my-library` once.
 
 ## Content search (per segment)
 
