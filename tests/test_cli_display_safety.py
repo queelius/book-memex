@@ -356,17 +356,58 @@ class TestHumanOutputIsInert:
         assert "\\x9b" in r.output and "\\u202e" in r.output
 
 
-def test_show_path_reprs_every_non_printable_character():
+def test_show_path_reprs_every_terminal_control():
     from pathlib import Path
 
     from book_memex.open_guard import migrate_command, show_path
 
     assert show_path(Path("/plain/lib")) == "/plain/lib"
-    for hostile in ("/a\x9bb", "/a\u202eb", "/a\x7fb", "/a\nb", "/a\tb"):
+    for hostile in ("/a\x9bb", "/a\u202eb", "/a\u2066b", "/a\x7fb", "/a\nb", "/a\tb",
+                    "/a\x1b[2Jb", "/a\x85b", "/a\x00b"):
         shown = show_path(Path(hostile))
         assert shown == repr(hostile) and shown.isprintable()
         # Such a path is never pasted into the suggested command (D13).
         assert migrate_command(Path(hostile)) == "book-memex lib migrate <library>"
+
+
+@pytest.mark.parametrize("name", [
+    "My\xa0Books",          # no-break space (macOS writes it in file names)
+    "\u672c\u3000\u68da",  # ideographic space between CJK characters
+    "\U0001f468\u200d\U0001f4bb lib",  # an emoji ZWJ sequence
+    "soft\xadhyphen",
+    "zero\u200bwidth",
+    "new\U000e01f0plane",   # a code point unassigned in Python's database
+])
+def test_show_path_keeps_ordinary_unicode_names(name):
+    """Only D15's controls make a path a repr; isprintable() also refused
+    these, so their `lib migrate` hint lost its copyable path (review F2)."""
+    import shlex
+    from pathlib import Path
+
+    from book_memex.open_guard import migrate_command, show_path
+
+    path = Path("/home/u") / name
+    assert show_path(path) == str(path)
+    command = migrate_command(path)
+    assert command == f"book-memex lib migrate {shlex.quote(str(path))}"
+    assert shlex.split(command)[-1] == str(path)
+
+
+def test_show_path_and_clean_agree_on_what_a_one_line_field_cannot_hold():
+    """open_guard stays stdlib-only, so its set is spelled out: it must be
+    _display's single-line set plus tab."""
+    from pathlib import Path
+
+    from book_memex._display import clean
+    from book_memex.open_guard import show_path
+
+    for cp in range(0x3000):
+        ch = chr(cp)
+        if 0xD800 <= cp <= 0xDFFF:
+            continue
+        path = Path("/a" + ch + "b")
+        reprd = show_path(path) != str(path)
+        assert reprd == (clean(ch) != ch or ch == "\t"), hex(cp)
 
 
 # --- uncaught exceptions under the console script (review F1) ----------------

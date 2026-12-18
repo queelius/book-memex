@@ -32,6 +32,7 @@ is rolling back a hot journal, which every read-write open does.
 
 from __future__ import annotations
 
+import re
 import shlex
 import shutil
 import sqlite3
@@ -175,13 +176,21 @@ def snapshot_before_migrate(library_path: Path, *, reason: str = "pre-migrate") 
     return snapshot_sqlite(db_path, dest)
 
 
+#: What a path must not hold to be shown as written: a C0 control (tab and
+#: newline included), DEL, a C1 control, or a bidi embedding, override or
+#: isolate (closure D15). Narrower than ``str.isprintable``, which also
+#: refuses the no-break and ideographic spaces, ZWJ and unassigned code
+#: points, all ordinary in file names (D15 review F2).
+_UNSHOWABLE = re.compile("[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+
+
 def show_path(path: Path) -> str:
     """A path for a one-line message: as written, or ``repr`` when it holds
-    a character ``repr`` would escape (a C0 or C1 control, DEL, a newline,
-    an escape sequence, a bidi override), so the message stays on one line
-    and cannot drive the terminal (closure D12/D13/D15)."""
+    a terminal control or a bidi control (:data:`_UNSHOWABLE`), so the
+    message stays on one line and cannot drive the terminal (closure
+    D12/D13/D15)."""
     text = str(path)
-    if not text.isprintable():
+    if _UNSHOWABLE.search(text):
         return repr(text)
     return text
 
