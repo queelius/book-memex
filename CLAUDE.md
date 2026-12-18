@@ -22,7 +22,7 @@ make setup              # Create venv and install all deps
 make install-dev        # Dev deps only
 
 # Testing
-pytest                                              # All tests (~1500)
+pytest                                              # All tests (~1630)
 pytest tests/test_server_marginalia.py -v           # Single file
 make test-file FILE=tests/test_server_marginalia.py # Same, via Makefile
 pytest -k "marginalia or reading" -v                # Keyword filter
@@ -125,7 +125,7 @@ Key test files:
 - `tests/test_phase1_e2e.py` (REST ↔ MCP round-trip)
 - `tests/test_exports.py::TestArkivExport`
 
-Total: 1528 tests (1523 pass, 5 skip as of 2026-12-17, track A after the review fixes). The suite copies a template `library.db` into each new library (`tests/conftest.py`) and runs SQLite with `synchronous=OFF`; a full run takes about 5 minutes. Legacy-library tests build old schemas by hand: `tests/test_additive_open.py`, `tests/test_content_repair.py`. Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
+Total: 1634 tests (1629 pass, 5 skip as of 2026-12-17, after merging tracks A and B, in a dev venv with every extra and `node` on PATH; tests that need a missing tool skip). The suite copies a template `library.db` into each new library (`tests/conftest.py`) and runs SQLite with `synchronous=OFF`; a full run took 108 s on the merge. Legacy-library tests build old schemas by hand: `tests/test_additive_open.py`, `tests/test_content_repair.py`. Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
 
 ## Entry points
 

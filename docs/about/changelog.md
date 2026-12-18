@@ -69,6 +69,30 @@ many of those commands have since been renamed or removed (see the
   dependencies gain `arkiv>=0.4.2` and `httpx`; `jinja2` moved to the
   `server` extra.
 
+### December 2026 audit (database, MCP and search)
+
+- The MCP server follows the memex archive contract v2: bounded read-only
+  `execute_sql`, `get_schema` with time zones and enums, `get_record` with
+  text at a page, EPUB CFI or byte offset, `search_books`, `search_content`,
+  `get_segments`, `list_changes`, `recent_activity`, `library_stats`, and
+  `archive_record` / `restore_record` for every record kind. The older tool
+  names stay for one release. Hard delete over MCP needs
+  `BOOK_MEMEX_MCP_HARD_DELETE=1`, and every hard delete leaves a tombstone.
+- The heavy schema steps (FTS rebuilds, trigger installs, backfills) no
+  longer run when a library is opened; `lib migrate` runs them after one
+  snapshot to `<library>/backups/`, and everything works before that.
+- `lib repair-content` rebuilds the passage index of a library whose
+  segments are still in the legacy `text_chunks` table, resumably, and
+  `--finalize` drops that table. Every format of a book is indexed.
+- `lib journal-mode wal|delete` switches the journal mode (opt-in).
+- `import arkiv --merge` applies newer records (last writer wins, never
+  erasing local values), and the import is one transaction. `export arkiv`
+  writes identifiers as a list, so a book with two ISBNs keeps both.
+- Search words are matched literally (`C++`, `self-help`); an unknown
+  `field:` is searched as text; negations exclude books.
+- A book merged into another keeps resolving by its old URI, and a note
+  about a hard-deleted book keeps that book's URI.
+
 ### Removed
 
 Seven exporter modules and their templates had no caller (no CLI command,
