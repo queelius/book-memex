@@ -12,13 +12,16 @@ Every command that is not meant to create a library goes through
 * refuses a path without ``library.db``, or whose ``library.db`` has no
   ``books`` table (:class:`NotALibraryError`); ``lib init`` and the import
   commands pass ``create=True``;
-* reads the applied migrations on a read-only connection and, when a
+* reads the applied migrations (the probes only read, on a ``mode=rw``
+  connection so that a hot journal left by a crash is rolled back as any
+  open would; see :func:`_probe_connect`) and, when a
   migration is pending, first writes a SQLite backup-API snapshot of
   ``library.db`` to ``<library>/backups/`` after checking free disk space
   (:class:`InsufficientSpaceError` otherwise). Opening then applies the
   migrations as before, so the previous schema keeps working until it does.
 
-Nothing here writes to ``library.db``.
+Nothing here writes rows to ``library.db``; the only write SQLite may make
+is rolling back a hot journal, which every read-write open does.
 """
 
 from __future__ import annotations
@@ -55,10 +58,22 @@ class InsufficientSpaceError(Exception):
     """Not enough free disk space for the pre-migration snapshot."""
 
 
-def _readonly_connect(db_path: Path) -> sqlite3.Connection:
-    # Path.as_uri() percent-encodes '#', '?' and '%', so the open stays
-    # read-only and on this file whatever the library path contains.
-    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+def _probe_connect(db_path: Path) -> sqlite3.Connection:
+    """Connection for the read-only probes below.
+
+    ``mode=rw`` never creates a missing file, and the probes only read. It is
+    not ``mode=ro`` because a read-only connection cannot roll back a hot
+    journal: after any crash in the middle of a write (OOM, power loss, the
+    federation killing a call on its timeout) SQLite answers every read with
+    SQLITE_READONLY_ROLLBACK, and the library would look unreadable until
+    something opened it read-write. Rolling the journal back is what any
+    read-write open, ``Library.open`` included, does first anyway
+    (book-B review B-R1).
+
+    Path.as_uri() percent-encodes '#', '?' and '%', so the open stays on this
+    file whatever the library path contains.
+    """
+    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=rw", uri=True)
 
 
 def _tables(conn: sqlite3.Connection) -> set:
@@ -68,13 +83,13 @@ def _tables(conn: sqlite3.Connection) -> set:
 def pending_migrations(library_path: Path) -> List[str]:
     """Names of registered migrations that ``library.db`` has not recorded.
 
-    Read-only. A database without ``schema_versions`` (a library older than
+    Reads only. A database without ``schema_versions`` (a library older than
     migration tracking) reports every migration as pending.
     """
     from .db.migrations import MIGRATIONS
 
     db_path = Path(library_path) / "library.db"
-    conn = _readonly_connect(db_path)
+    conn = _probe_connect(db_path)
     try:
         if "schema_versions" in _tables(conn):
             applied = {r[0] for r in conn.execute("SELECT migration_name FROM schema_versions")}
@@ -130,7 +145,7 @@ def ensure_library(library_path: Path) -> Path:
             "Create one with `book-memex lib init <path>`."
         )
     try:
-        conn = _readonly_connect(db_path)
+        conn = _probe_connect(db_path)
         try:
             tables = _tables(conn)
         finally:

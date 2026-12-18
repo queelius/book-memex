@@ -198,3 +198,63 @@ def test_path_with_hash_and_question_mark(tmp_path):
     assert r.exit_code == 0, r.output
     assert len(list((lib / "backups").glob("*.db"))) == 1
     assert sorted(p.name for p in tmp_path.iterdir()) == ["we#ird?lib %20"]
+
+
+# --- book-B review fixes (B-R1, B-R2, B-R5) --------------------------------
+
+_HOT_JOURNAL_WRITER = r'''
+import os, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute("PRAGMA cache_size=1")
+c.execute("BEGIN")
+c.execute("CREATE TABLE crash_junk(x)")
+c.execute("INSERT INTO crash_junk SELECT randomblob(2000) FROM (WITH RECURSIVE "
+          "n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) SELECT i FROM n)")
+os._exit(0)
+'''
+
+
+def _leave_hot_journal(lib_path: Path) -> Path:
+    """Kill a writer in the middle of a transaction that spilled to disk,
+    as an OOM kill or a federation call timeout would."""
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-c", _HOT_JOURNAL_WRITER, str(lib_path / "library.db")],
+                   check=True)
+    journal = lib_path / "library.db-journal"
+    assert journal.exists() and journal.stat().st_size > 0
+    return journal
+
+
+def _tables_of(lib_path: Path) -> set:
+    conn = sqlite3.connect(lib_path / "library.db")
+    try:
+        return {t for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+
+
+def test_hot_journal_is_rolled_back_not_refused(tmp_path, monkeypatch):
+    """A read-only probe cannot roll back a hot journal (SQLITE_READONLY_ROLLBACK),
+    so every command used to report 'not a book-memex library' after a crash."""
+    lib = _new_library(tmp_path / "lib")
+    journal = _leave_hot_journal(lib)
+    assert open_guard.ensure_library(lib) == lib
+    assert not journal.exists()
+    assert "crash_junk" not in _tables_of(lib)  # the torn transaction is undone
+
+    journal = _leave_hot_journal(lib)
+    r = runner.invoke(app, ["query", "stats", str(lib)])
+    assert r.exit_code == 0, r.output
+    assert not journal.exists()
+
+    import book_memex.mcp.server as mcp_server
+
+    calls = []
+    monkeypatch.setattr(mcp_server, "run_server", lambda path: calls.append(Path(path)))
+    journal = _leave_hot_journal(lib)
+    r = runner.invoke(app, ["mcp", str(lib)])
+    assert r.exit_code == 0, r.output
+    assert calls == [lib] and not journal.exists()
+    assert "crash_junk" not in _tables_of(lib)
