@@ -669,3 +669,88 @@ def test_serve_hands_uvicorn_the_terminal_safe_log_config(tmp_path, monkeypatch,
         "terminal_safe" in handler["filters"] for handler in config["handlers"].values()
     )
     assert "filters" not in LOGGING_CONFIG  # uvicorn's own mapping is left alone
+
+
+# --- extractor warnings (D15 missed site) --------------------------------------
+
+# A PDF name can hold any byte (#xx), and pypdf names a duplicated
+# dictionary key in its warning: ESC, an OSC 52 clipboard write ended by
+# BEL, a UTF-8 C1 CSI and a right-to-left override.
+_PDF_KEY = b"/K#1b#5b2J#1b#5d52;c;SGk=#07#c2#9b#e2#80#aeTxt"
+
+
+def _hostile_pdf(path):
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        + _PDF_KEY + b" 1 " + _PDF_KEY + b" 2 >>",
+    ]
+    out, offsets = b"%PDF-1.4\n", []
+    for number, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + obj + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    path.write_bytes(out)
+
+
+@pytest.fixture
+def pdf_lib(tmp_path):
+    pytest.importorskip("pypdf")
+    pdf = tmp_path / "evil.pdf"
+    _hostile_pdf(pdf)
+    lib = Library.open(tmp_path / "lib")
+    try:
+        lib.add_book(pdf, {"title": "t", "creators": ["a"]}, extract_text=False, extract_cover=False)
+    finally:
+        lib.close()
+    return tmp_path / "lib"
+
+
+def test_content_repair_module_prints_pdf_warnings_inert(pdf_lib, tmp_path):
+    """`python -m book_memex.services.content_repair` configured no logging,
+    so logging's last-resort handler printed pypdf's warning raw."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "HOME": str(tmp_path)}
+    proc = subprocess.run(
+        [sys.executable, "-m", "book_memex.services.content_repair", str(pdf_lib), "--force"],
+        capture_output=True, env=env, cwd=tmp_path, timeout=120,
+    )
+    err = proc.stderr.decode("utf-8")
+    assert proc.returncode == 0, err
+    assert "Multiple definitions in dictionary" in err, err
+    assert "for key /K\ufffd[2J\ufffd]52;c;SGk=\ufffd\ufffd\ufffdTxt" in err
+    # The progress line's own carriage return is the only control left.
+    assert not RAW_CONTROL.search(err.replace("\r", "")), sorted(set(RAW_CONTROL.findall(err)))
+    assert not BIDI.search(err)
+    assert json.loads(proc.stdout)["files_indexed"] == 1
+
+
+def test_lib_repair_content_prints_pdf_warnings_inert(pdf_lib, tmp_path):
+    """The CLI's own log handler cleans the same warning. A subprocess: under
+    pytest, root already has handlers, so the CLI's basicConfig is a no-op."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "HOME": str(tmp_path), "COLUMNS": "200",
+           "XDG_CONFIG_HOME": str(tmp_path / ".config")}
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "import sys; from book_memex.cli import run; "
+         "sys.argv = ['book-memex'] + sys.argv[1:]; run()",
+         "lib", "repair-content", str(pdf_lib), "--force"],
+        capture_output=True, env=env, cwd=tmp_path, timeout=120,
+    )
+    err = proc.stderr.decode("utf-8")
+    assert proc.returncode == 0, err
+    assert "Multiple definitions in dictionary" in err, err
+    assert not RAW_CONTROL.search(err.replace("\r", "")), sorted(set(RAW_CONTROL.findall(err)))
+    assert not BIDI.search(err)
+    assert json.loads(proc.stdout)["files_indexed"] == 1

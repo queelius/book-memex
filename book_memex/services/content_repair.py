@@ -378,7 +378,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     import json
     import sys
 
-    from book_memex._display import clean
+    from book_memex._display import TerminalSafeLogFilter, clean
     from book_memex.db.heavy_migrations import InsufficientSpaceError
 
     parser = argparse.ArgumentParser(
@@ -411,6 +411,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         if result is not None or done == total or done % 100 == 0:
             print(f"\r{done}/{total} files", end="", file=sys.stderr, flush=True)
 
+    # Extractor libraries warn through logging, and pypdf names a PDF's own
+    # dictionary keys, which can hold any byte. With no handler configured,
+    # logging's last-resort handler printed them raw; this one prints the
+    # same "%(message)s" lines cleaned (closure D15).
+    root = logging.getLogger()
+    handler = None
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.addFilter(TerminalSafeLogFilter())
+        root.addHandler(handler)
     try:
         out = run_repair_command(
             library_path, status=args.status, finalize=args.finalize,
@@ -420,6 +430,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     except (RepairIncompleteError, InsufficientSpaceError) as exc:
         print(f"error: {clean(exc)}", file=sys.stderr)
         return 1
+    finally:
+        if handler is not None:
+            root.removeHandler(handler)
     if not (args.status or args.finalize):
         print(file=sys.stderr)
     print(json.dumps(out, indent=2))
