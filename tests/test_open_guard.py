@@ -304,6 +304,37 @@ def test_serve_and_server_init_refuse_pending_migration(tmp_path, monkeypatch):
     assert open_guard.pending_migrations(lib) == ["add_uri_columns"]
 
 
+@pytest.mark.parametrize("command", [["mcp"], ["mcp-serve"], ["serve", "--no-open"]])
+def test_pending_migration_command_can_be_copied_in_one_piece(tmp_path, monkeypatch, command):
+    """The suggested `book-memex lib migrate <path>` stays on one line, as written.
+
+    Rich wrapped the error at 80 columns (stderr is not a terminal), inside the
+    command and the path, and read "[...]" in a path as markup. A long path
+    with brackets and a space shows both; the path comes back shell-quoted.
+    """
+    import shlex
+
+    import uvicorn
+
+    import book_memex.mcp.server as mcp_server
+
+    monkeypatch.delenv("COLUMNS", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(mcp_server, "run_server", lambda path: None)
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    lib = _new_library(tmp_path / ("a long library folder [2026] " * 4).strip())
+    _drop_migration_record(lib, "add_uri_columns")
+    expected = f"book-memex lib migrate {shlex.quote(str(lib))}"
+    assert len(expected) > 120
+
+    r = runner.invoke(app, [command[0], str(lib), *command[1:]])
+
+    assert r.exit_code == 1
+    assert r.stdout == ""
+    assert expected in r.stderr.replace("\r", "")
+    assert f"schema migration pending in {lib} (add_uri_columns)" in r.stderr
+
+
 def test_mcp_missing_path_reports_on_stderr_only(tmp_path, monkeypatch):
     missing = tmp_path / "nope"
     r = runner.invoke(app, ["mcp", str(missing)])

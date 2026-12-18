@@ -29,6 +29,7 @@ is rolling back a hot journal, which every read-write open does.
 
 from __future__ import annotations
 
+import shlex
 import shutil
 import sqlite3
 from datetime import datetime, timezone
@@ -196,7 +197,8 @@ def ensure_library(library_path: Path) -> Path:
 def refuse_if_pending(library_path: Path) -> None:
     """Raise :class:`MigrationPendingError` when a migration is pending.
 
-    The message names the command that applies it (with its snapshot).
+    The message names the command that applies it (with its snapshot), with
+    the path shell-quoted so the command can be pasted as it is.
     """
     library_path = Path(library_path).expanduser()
     pending = pending_migrations(library_path)
@@ -204,7 +206,7 @@ def refuse_if_pending(library_path: Path) -> None:
         names = ", ".join(pending[:4]) + (" ..." if len(pending) > 4 else "")
         raise MigrationPendingError(
             f"schema migration pending in {library_path} ({names}). Run "
-            f"`book-memex lib migrate {library_path}` first; it snapshots library.db "
+            f"`book-memex lib migrate {shlex.quote(str(library_path))}` first; it snapshots library.db "
             "to backups/ and then applies the migration."
         )
 

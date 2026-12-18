@@ -22,6 +22,22 @@ console = Console()
 # Warnings that must not end up in redirected command output.
 err_console = Console(stderr=True)
 
+
+def _print_unwrapped(message: object, *, style: str = "red", prefix: str = "Error: ",
+                     out: Optional[Console] = None) -> None:
+    """Print a message that names a path or a command, on lines rich leaves alone.
+
+    Rich wraps at the console width (80 columns when the stream is not a
+    terminal), which split the suggested ``book-memex lib migrate <path>``
+    inside the command and the path, so it could not be copied in one piece;
+    and it reads ``[...]`` in a path as markup. ``soft_wrap`` turns the
+    wrapping off and the escape keeps the text as written.
+    """
+    text = prefix + escape_markup(str(message))
+    if style:
+        text = f"[{style}]{text}[/{style}]"
+    (err_console if out is None else out).print(text, soft_wrap=True)
+
 # Configure logging to use Rich's RichHandler. Logs go to stderr: stdout is
 # reserved for command output, and for `mcp-serve` it is the JSON-RPC channel,
 # where any stray log line corrupts the protocol.
@@ -94,7 +110,7 @@ def resolve_library_path(library_path: Optional[Path], *, out: Optional[Console]
     library_path = Path(library_path).expanduser()
 
     if not library_path.exists():
-        out.print(f"[red]Error: Library not found: {library_path}[/red]")
+        _print_unwrapped(f"Library not found: {library_path}", out=out)
         raise typer.Exit(code=1)
 
     return library_path
@@ -120,15 +136,15 @@ def open_library(library_path: Path, *, create: bool = False, echo: bool = False
     )
 
     def _notice(snapshot, pending):
-        err_console.print(f"[yellow]{describe_snapshot(snapshot, pending)}[/yellow]")
+        _print_unwrapped(describe_snapshot(snapshot, pending), style="yellow", prefix="")
 
     try:
         return open_existing(library_path, create=create, echo=echo, on_snapshot=_notice)
     except NotALibraryError as exc:
-        err_console.print(f"[red]Error: {exc}[/red]")
+        _print_unwrapped(exc)
         raise typer.Exit(code=1)
     except InsufficientSpaceError as exc:
-        err_console.print(f"[red]Error: {exc}. Free some space, then rerun.[/red]")
+        _print_unwrapped(f"{exc}. Free some space, then rerun.")
         raise typer.Exit(code=1)
 
 
@@ -398,7 +414,7 @@ def repair_content_cmd(
         try:
             ensure_library(library_path)
         except NotALibraryError as exc:
-            err_console.print(f"[red]Error: {exc}[/red]")
+            _print_unwrapped(exc)
             raise typer.Exit(code=1)
     else:
         opener = open_library
@@ -409,7 +425,7 @@ def repair_content_cmd(
             open_library=opener, progress=progress,
         )
     except (RepairIncompleteError, InsufficientSpaceError) as exc:
-        err_console.print(f"[red]{exc}[/red]")
+        _print_unwrapped(exc, prefix="")
         raise typer.Exit(code=1)
     typer.echo(_json.dumps(out, indent=2))
 
@@ -5000,7 +5016,7 @@ def serve(
         library_path = ensure_library(library_path)
         refuse_if_pending(library_path)
     except (NotALibraryError, MigrationPendingError) as exc:
-        err_console.print(f"[red]Error: {exc}[/red]")
+        _print_unwrapped(exc)
         raise typer.Exit(code=1)
 
     # Resolve host and port. An empty host means loopback: uvicorn would bind
@@ -6645,7 +6661,7 @@ def _run_mcp(library_path: Optional[Path]) -> None:
         ensure_library(resolved_path)
         refuse_if_pending(resolved_path)
     except (NotALibraryError, MigrationPendingError) as exc:
-        err_console.print(f"Error: {exc}")
+        _print_unwrapped(exc, style="")
         raise typer.Exit(code=1)
     try:
         from book_memex.mcp.server import run_server
