@@ -39,8 +39,9 @@ many of those commands have since been renamed or removed (see the
   library instead of creating one. Before any migration, `library.db` is
   copied to `<library>/backups/` (`lib migrate --no-backup` skips it).
 - Views compile to one SQL query, and listings and exports load books in
-  batches. On 5,000 synthetic books: `/api/books` 87 to 30 ms (156 to 16
-  statements), the top-rated view 634 to 40 ms, `export html` 8.9 to 2.6 s.
+  batches. On 5,000 synthetic books: `/api/books` 55 to 30 ms warm (156 to
+  16 statements), the top-rated view 634 to 40 ms (1,783 to 11 statements),
+  `export html` 8.9 to 2.6 s (25,727 to 675).
 - `book-memex --help` starts in about a quarter of a second (was about one
   second), because the package no longer imports SQLAlchemy at import time.
 - `query sql` accepts `WITH` (including `RECURSIVE`), `VALUES` and read
