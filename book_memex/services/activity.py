@@ -181,8 +181,10 @@ def _table_exists(session: Session, name: str) -> bool:
 def marginalia_scope_sql(alias: str = "m") -> str:
     """SQL for ``Marginalia.scope`` (a Python property) over the marginalia
     row named *alias*. A JSON ``position`` of None is stored as the text
-    ``'null'``, which counts as no position."""
-    links = f"(SELECT COUNT(*) FROM marginalia_books mb WHERE mb.marginalia_id = {alias}.id)"
+    ``'null'``, which counts as no position. A linked book that was
+    hard-deleted still counts (``orphan_book_uris``, book-A-B15)."""
+    links = (f"((SELECT COUNT(*) FROM marginalia_books mb WHERE mb.marginalia_id = {alias}.id)"
+             f" + COALESCE(json_array_length({alias}.orphan_book_uris), 0))")
     located = (f"({alias}.page_number IS NOT NULL OR "
                f"({alias}.position IS NOT NULL AND {alias}.position != 'null'))")
     return (

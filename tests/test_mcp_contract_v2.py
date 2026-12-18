@@ -340,7 +340,7 @@ def test_get_record_kinds_updated_column(wire):
     assert kinds["book"] == {"kind": "book", "table": "books", "id_column": "unique_id",
                              "updated_column": "updated_at"}
     assert kinds["marginalia"]["updated_column"] == "updated_at"
-    assert "updated_column" not in kinds["reading"]
+    assert kinds["reading"]["updated_column"] == "updated_at"  # added 2026-12 (C16)
 
 
 # ---------------------------------------------------------------------------

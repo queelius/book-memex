@@ -24,6 +24,15 @@ from ..core.soft_delete import (
 logger = logging.getLogger(__name__)
 
 
+class UnknownBookError(LookupError, ValueError):
+    """A note named a book id that does not exist.
+
+    A LookupError (what it is) and a ValueError (what REST callers map to a
+    400). Before 2026-12 unknown ids were dropped silently, so a highlight
+    on a mistyped book became a collection note (audit book-A-B15).
+    """
+
+
 class MarginaliaService:
     """Service for managing marginalia across books."""
 
@@ -59,6 +68,7 @@ class MarginaliaService:
         """
         if not content and not highlighted_text:
             raise ValueError("At least one of content or highlighted_text is required")
+        books = self._books(book_ids or [])
 
         entry = Marginalia(
             content=content,
@@ -72,14 +82,23 @@ class MarginaliaService:
         self.session.add(entry)
         self.session.flush()  # Get the ID
 
-        if book_ids:
-            for book_id in book_ids:
-                book = self.session.get(Book, book_id)
-                if book:
-                    entry.books.append(book)
+        for book in books:
+            entry.books.append(book)
 
         self.session.commit()
         return entry
+
+    def _books(self, book_ids: List[int]) -> List[Book]:
+        """The books for *book_ids* (duplicates dropped, order kept); raises
+        :class:`UnknownBookError` naming the first id that does not exist."""
+        books: List[Book] = []
+        for book_id in book_ids:
+            book = self.session.get(Book, book_id)
+            if book is None:
+                raise UnknownBookError(f"Book {book_id} not found")
+            if book not in books:
+                books.append(book)
+        return books
 
     def get(self, marginalia_id: int) -> Optional[Marginalia]:
         """Get a marginalia entry by ID."""
@@ -180,6 +199,9 @@ class MarginaliaService:
         entry = self.get(marginalia_id)
         if not entry:
             return None
+        # Check the books before changing anything, so an unknown id leaves
+        # the note as it was.
+        books = self._books(book_ids) if book_ids is not None else None
 
         if content is not ...:
             entry.content = content
@@ -191,10 +213,8 @@ class MarginaliaService:
             entry.category = category
         if pinned is not None:
             entry.pinned = pinned
-        if book_ids is not None:
-            entry.books = [
-                b for b in (self.session.get(Book, bid) for bid in book_ids) if b
-            ]
+        if books is not None:
+            entry.books = books
 
         self.session.commit()
         return entry

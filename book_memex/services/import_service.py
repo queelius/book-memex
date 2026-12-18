@@ -131,8 +131,13 @@ class ImportService:
             # Generate unique ID for book
             unique_id = self._generate_unique_id(metadata)
 
-            # Check if book already exists by unique_id
+            # Check if book already exists by unique_id (or was merged into
+            # another book: the format joins the survivor, so the merged-away
+            # URI keeps resolving to one book; book-A-B16)
             existing_book = self.session.query(Book).filter_by(unique_id=unique_id).first()
+            if existing_book is None:
+                from .book_merge import resolve_alias
+                existing_book = resolve_alias(self.session, unique_id)
 
             if existing_book:
                 # Add this file format to existing book
@@ -321,6 +326,11 @@ class ImportService:
             owned=True
         )
         self.session.add(personal)
+
+        # A hard-deleted book imported again gets its notes back: they kept
+        # its URI in orphan_book_uris (book-A-B15).
+        from .book_lifecycle import relink_orphans
+        relink_orphans(self.session, book)
 
         return book
 

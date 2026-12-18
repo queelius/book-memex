@@ -9,7 +9,7 @@ from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import logging
 
-from sqlalchemy import exists, func, literal_column, or_, and_, select, table, text, update
+from sqlalchemy import exists, func, literal_column, or_, and_, select, table, text
 from sqlalchemy.orm import Query, Session
 
 from .db.models import Book, Author, Subject, File, PersonalMetadata
@@ -1045,7 +1045,8 @@ class Library:
         The primary book absorbs metadata and files from secondary books.
         Secondary books are deleted after merging.
 
-        Merge strategy:
+        Merge strategy (shared with the MCP ``merge_into`` path; see
+        :mod:`book_memex.services.book_merge`):
         - Scalar fields: Keep primary's value, fallback to secondary if empty
         - Relationships (authors, subjects, tags): Union of all
         - Files/covers: Move all to primary
@@ -1053,6 +1054,8 @@ class Library:
           primary already has in that view wins; it gains fields only the
           secondary had set)
         - Personal metadata: Keep higher rating, combine dates
+        - Each secondary's URI becomes an alias of the primary, so
+          ``get_record`` still resolves it (with ``merged_into``)
 
         Args:
             primary_id: ID of the book to keep (receives merged data)
@@ -1067,11 +1070,7 @@ class Library:
             >>> merged, deleted = lib.merge_books(42, [43, 44])
             >>> print(f"Merged {len(deleted)} books into {merged.title}")
         """
-        from .db.models import (
-            Book, Author, Subject, Tag, File, Cover, Contributor,
-            Identifier, PersonalMetadata, BookConcept, ReadingSession,
-            utc_now
-        )
+        from .services.book_merge import merge_book_into
 
         # Get primary book
         primary = self.get_book(primary_id)
@@ -1095,202 +1094,20 @@ class Library:
             return primary, []
 
         deleted_ids = []
-
-        # Track existing file hashes to detect duplicates
-        primary_hashes = {f.file_hash for f in primary.files}
-
-        for secondary in secondaries:
-            logger.debug(f"Merging '{secondary.title}' into '{primary.title}'")
-
-            # === Merge scalar fields (prefer non-empty) ===
-            if not primary.subtitle and secondary.subtitle:
-                primary.subtitle = secondary.subtitle
-            if not primary.sort_title and secondary.sort_title:
-                primary.sort_title = secondary.sort_title
-            if not primary.language and secondary.language:
-                primary.language = secondary.language
-            if not primary.publisher and secondary.publisher:
-                primary.publisher = secondary.publisher
-            if not primary.publication_date and secondary.publication_date:
-                primary.publication_date = secondary.publication_date
-            if not primary.series and secondary.series:
-                primary.series = secondary.series
-            if primary.series_index is None and secondary.series_index is not None:
-                primary.series_index = secondary.series_index
-            if not primary.edition and secondary.edition:
-                primary.edition = secondary.edition
-            if not primary.rights and secondary.rights:
-                primary.rights = secondary.rights
-            if not primary.source and secondary.source:
-                primary.source = secondary.source
-            # For description, prefer longer one if both exist
-            if secondary.description:
-                if not primary.description or len(secondary.description) > len(primary.description):
-                    primary.description = secondary.description
-            if primary.page_count is None and secondary.page_count:
-                primary.page_count = secondary.page_count
-            if primary.word_count is None and secondary.word_count:
-                primary.word_count = secondary.word_count
-            # Merge keywords arrays
-            if secondary.keywords:
-                if primary.keywords:
-                    primary.keywords = list(set(primary.keywords + secondary.keywords))
-                else:
-                    primary.keywords = secondary.keywords
-            if not primary.color and secondary.color:
-                primary.color = secondary.color
-            # Keep earliest created_at
-            if secondary.created_at and (not primary.created_at or secondary.created_at < primary.created_at):
-                primary.created_at = secondary.created_at
-
-            # === Merge relationships (union) ===
-            # Authors
-            existing_author_ids = {a.id for a in primary.authors}
-            for author in secondary.authors:
-                if author.id not in existing_author_ids:
-                    primary.authors.append(author)
-
-            # Subjects
-            existing_subject_ids = {s.id for s in primary.subjects}
-            for subject in secondary.subjects:
-                if subject.id not in existing_subject_ids:
-                    primary.subjects.append(subject)
-
-            # Tags
-            existing_tag_ids = {t.id for t in primary.tags}
-            for tag in secondary.tags:
-                if tag.id not in existing_tag_ids:
-                    primary.tags.append(tag)
-
-            # Contributors - move to primary using SQL
-            from .db.models import Contributor as ContributorModel
-            for contrib in list(secondary.contributors):
-                self.session.execute(
-                    update(ContributorModel).where(ContributorModel.id == contrib.id).values(book_id=primary.id)
+        try:
+            for secondary in secondaries:
+                sid = secondary.id
+                merge_book_into(
+                    self.session, secondary, primary,
+                    library_path=self.library_path,
+                    delete_duplicate_files=delete_secondary_files,
                 )
-
-            # Identifiers - move unique ones to primary using SQL
-            from .db.models import Identifier as IdentifierModel
-            existing_identifiers = {(i.scheme, i.value) for i in primary.identifiers}
-            for ident in list(secondary.identifiers):
-                if (ident.scheme, ident.value) not in existing_identifiers:
-                    self.session.execute(
-                        update(IdentifierModel).where(IdentifierModel.id == ident.id).values(book_id=primary.id)
-                    )
-
-            # Files - move to primary (handle duplicates by hash)
-            # Must use SQL UPDATE to bypass cascade delete on the relationship
-            from .db.models import File as FileModel
-
-            for file in list(secondary.files):
-                if file.file_hash in primary_hashes:
-                    # Duplicate file - explicitly delete
-                    if delete_secondary_files:
-                        file_path = self.library_path / file.path
-                        if file_path.exists():
-                            file_path.unlink()
-                            logger.debug(f"Deleted duplicate file: {file_path}")
-                    self.session.execute(
-                        update(FileModel).where(FileModel.id == file.id).values(book_id=None)
-                    )
-                    self.session.delete(file)
-                else:
-                    # Move file to primary using direct SQL to bypass cascade
-                    self.session.execute(
-                        update(FileModel).where(FileModel.id == file.id).values(book_id=primary.id)
-                    )
-                    primary_hashes.add(file.file_hash)
-
-            # Covers - move to primary using SQL to bypass cascade
-            from .db.models import Cover as CoverModel
-            for cover in list(secondary.covers):
-                self.session.execute(
-                    update(CoverModel).where(CoverModel.id == cover.id).values(
-                        book_id=primary.id,
-                        is_primary=False
-                    )
-                )
-
-            # Concepts - move to primary using SQL
-            from .db.models import BookConcept
-            for concept in list(secondary.concepts):
-                self.session.execute(
-                    update(BookConcept).where(BookConcept.id == concept.id).values(book_id=primary.id)
-                )
-
-            # Reading sessions - move to primary using SQL
-            from .db.models import ReadingSession
-            for sess in list(secondary.sessions):
-                self.session.execute(
-                    update(ReadingSession).where(ReadingSession.id == sess.id).values(book_id=primary.id)
-                )
-
-            # Marginalia - add primary to any marginalia that references secondary
-            for entry in list(secondary.marginalia):
-                if primary not in entry.books:
-                    entry.books.append(primary)
-
-            # Reviews and view overrides are authored data (book-A-B4).
-            from .services.book_merge import move_reviews_and_view_overrides
-            move_reviews_and_view_overrides(self.session, secondary.id, primary.id)
-
-            # Expire secondary so ORM doesn't cascade delete moved items
-            self.session.expire(secondary)
-            self.session.flush()
-
-            # Personal metadata - merge intelligently
-            if secondary.personal:
-                if primary.personal:
-                    # Keep higher rating
-                    if secondary.personal.rating and (
-                        not primary.personal.rating or
-                        secondary.personal.rating > primary.personal.rating
-                    ):
-                        primary.personal.rating = secondary.personal.rating
-                    # Keep "read" status over "unread"
-                    status_priority = {'read': 0, 'reading': 1, 'abandoned': 2, 'unread': 3}
-                    if status_priority.get(secondary.personal.reading_status, 3) < status_priority.get(primary.personal.reading_status, 3):
-                        primary.personal.reading_status = secondary.personal.reading_status
-                    # Keep higher progress
-                    if secondary.personal.reading_progress and (
-                        not primary.personal.reading_progress or
-                        secondary.personal.reading_progress > primary.personal.reading_progress
-                    ):
-                        primary.personal.reading_progress = secondary.personal.reading_progress
-                    # Keep favorite if either is favorite
-                    if secondary.personal.favorite:
-                        primary.personal.favorite = True
-                    # Keep earliest date_added
-                    if secondary.personal.date_added and (
-                        not primary.personal.date_added or
-                        secondary.personal.date_added < primary.personal.date_added
-                    ):
-                        primary.personal.date_added = secondary.personal.date_added
-                    # Keep dates if set
-                    if secondary.personal.date_started and not primary.personal.date_started:
-                        primary.personal.date_started = secondary.personal.date_started
-                    if secondary.personal.date_finished and not primary.personal.date_finished:
-                        primary.personal.date_finished = secondary.personal.date_finished
-                    # Merge personal_tags
-                    if secondary.personal.personal_tags:
-                        if primary.personal.personal_tags:
-                            primary.personal.personal_tags = list(set(
-                                primary.personal.personal_tags + secondary.personal.personal_tags
-                            ))
-                        else:
-                            primary.personal.personal_tags = secondary.personal.personal_tags
-                else:
-                    # Move secondary's personal metadata to primary
-                    secondary.personal.book_id = primary.id
-
-            # Delete secondary book
-            deleted_ids.append(secondary.id)
-            self.session.delete(secondary)
-
-        # Update primary's timestamp
-        primary.updated_at = utc_now()
-
-        self.session.commit()
+                deleted_ids.append(sid)
+            self.session.commit()
+        except Exception:
+            self.session.rollback()
+            raise
+        self.session.refresh(primary)
         logger.info(f"Merged {len(deleted_ids)} books into '{primary.title}' (ID: {primary.id})")
 
         return primary, deleted_ids

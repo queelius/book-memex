@@ -515,6 +515,10 @@ class ReadingSession(Base):
     pages_read = Column(Integer, default=0)
     comprehension_score = Column(Float)  # From quiz results
 
+    # Change cursor (memex contract C16): set on create, bumped on every
+    # change, archive and restore. Added on open; NULL for rows older than
+    # the column until `lib migrate` backfills it.
+    updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=True)
     archived_at = Column(DateTime, nullable=True)
 
     book = relationship('Book', back_populates='sessions')
@@ -569,6 +573,12 @@ class Marginalia(Base):
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
     archived_at = Column(DateTime, nullable=True)
 
+    # URIs of linked books that were hard-deleted (JSON list). The link row
+    # cascades away with the book; the note keeps naming it here, still
+    # counts it as a target, and is re-linked when a book with that URI is
+    # imported again (audit book-A-B15, convention C9).
+    orphan_book_uris = Column(JSON, nullable=True)
+
     # Relationships
     books = relationship('Book', secondary=marginalia_books, back_populates='marginalia', lazy='selectin')
 
@@ -585,9 +595,21 @@ class Marginalia(Base):
         return _uri.build_marginalia_uri(self.uuid)
 
     @property
+    def target_uris(self) -> List[str]:
+        """URIs of the books this note is about: the linked books, then any
+        linked book that was hard-deleted since (``orphan_book_uris``)."""
+        uris = [b.uri for b in (self.books or [])]
+        for uri in self.orphan_book_uris or []:
+            if uri not in uris:
+                uris.append(uri)
+        return uris
+
+    @property
     def scope(self) -> str:
-        """Derive marginalia scope from the row's state."""
-        n = len(self.books) if self.books is not None else 0
+        """Derive marginalia scope from the row's state. A book that was
+        hard-deleted still counts (``orphan_book_uris``), so a highlight
+        stays a highlight."""
+        n = len(self.target_uris)
         has_location = self.page_number is not None or self.position is not None
         if n == 0:
             return "collection_note"
@@ -785,6 +807,29 @@ def utc_stamp(dt: Optional[datetime] = None) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+class BookAlias(Base):
+    """A merged-away book id that still resolves (uri-scheme.md, "Merged
+    records"; audit book-A-B16).
+
+    ``merge_books`` deletes the secondary book, so its
+    ``book-memex://book/<unique_id>`` URI, cited by trails and notes, used to
+    stop resolving. The merge now records ``alias_unique_id -> book_id`` and
+    ``get_record`` returns the surviving book with ``merged_into``. Chains
+    resolve to the end: merging B into C re-points A's alias (A was merged
+    into B) to C. Not a record table: no ``archived_at``, not declared in
+    ``get_record_kinds``. Hard-deleting the surviving book removes its
+    aliases and writes a tombstone for each alias URI.
+    """
+    __tablename__ = 'book_aliases'
+
+    alias_unique_id = Column(String(64), primary_key=True)
+    book_id = Column(Integer, ForeignKey('books.id', ondelete='CASCADE'), nullable=False, index=True)
+    merged_at = Column(String(27), nullable=False)  # C17 form
+
+    def __repr__(self):
+        return f"<BookAlias({self.alias_unique_id!r} -> book {self.book_id})>"
+
+
 class Tombstone(Base):
     """A record that was hard-deleted (memex contract C16).
 
@@ -817,3 +862,34 @@ CREATE VIRTUAL TABLE books_fts USING fts5(
     content_rowid='id'
 );
 """
+
+
+# ============================================================================
+# Change cursor upkeep (memex contract C16)
+# ============================================================================
+# ``Book.updated_at`` has ``onupdate``, but that fires only when a books
+# column changes. Personal metadata (rating, status, progress, tags) lives
+# in its own table and the authors/subjects/tags collections in link
+# tables, so an edit to them used to leave the book's change cursor where
+# it was and a sync by ``updated_at`` missed it.
+
+from sqlalchemy import event as _event, inspect as _inspect  # noqa: E402
+from sqlalchemy.orm import Session as _Session  # noqa: E402
+
+
+@_event.listens_for(_Session, "before_flush")
+def _bump_book_change_cursor(session, flush_context, instances):
+    books = set()
+    for obj in list(session.dirty) + list(session.new) + list(session.deleted):
+        if isinstance(obj, PersonalMetadata) and obj.book is not None:
+            books.add(obj.book)
+        elif isinstance(obj, Book) and obj in session.dirty and session.is_modified(obj):
+            books.add(obj)
+    for book in books:
+        if book in session.deleted or _inspect(book).transient:
+            continue
+        # Leave a value the caller set explicitly (an arkiv import keeps
+        # the bundle's time).
+        if _inspect(book).attrs.updated_at.history.has_changes():
+            continue
+        book.updated_at = utc_now()

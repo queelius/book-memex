@@ -204,7 +204,8 @@ def create_mcp_server(
             "records too) to its record, with `uri`, `kind` and the requested "
             "`fragment`. For a book URI with #page=<n>, #epubcfi(...) or "
             "#offset=<o>,length=<n>, `segment` holds up to 4000 characters of "
-            "the text there. A missing record returns "
+            "the text there. A book merged into another resolves to the "
+            "survivor, with `merged_into` (its URI). A missing record returns "
             "{status: \"not_found\", uri}."
         ),
         annotations=READ,
@@ -593,8 +594,9 @@ def create_mcp_server(
         description=(
             "Edit book metadata in batch: {<book id or book URI>: {field: "
             "value}}. Fields: Book and personal columns (see get_schema), "
-            "add_/remove_ tags, authors and subjects; merge_into (alone) merges "
-            "the book into another and deletes it. Returns {updated, errors}."
+            "add_/remove_ tags, authors and subjects; merge_into (alone; a "
+            "book id or URI) merges the book into that one, whose record its "
+            "URI then resolves to. Returns {updated, errors}."
         ),
         annotations=OVERWRITE,
     )

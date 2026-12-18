@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from sqlalchemy import DateTime, delete, inspect as sa_inspect, text, update
+from sqlalchemy import DateTime, inspect as sa_inspect, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -34,8 +34,7 @@ from book_memex.core.fts import fts_query, safe_fts_query
 from book_memex.core.uri import InvalidUriError, build_uri, parse_uri
 from book_memex.db.models import (
     Book, Author, Subject, Tag, PersonalMetadata, Marginalia,
-    ReadingSession, BookContent, Contributor, Identifier, File, Cover,
-    BookConcept, marginalia_books, utc_stamp,
+    ReadingSession, BookContent, File, marginalia_books, utc_stamp,
 )
 from book_memex.mcp.sql_executor import ReadOnlySQLExecutor
 from book_memex.services.content_search import (
@@ -112,7 +111,7 @@ def _resolve_book_ref(
             raise ValueError(f"invalid book URI: {exc}") from None
         if parsed.kind != "book":
             raise ValueError(f"expected a book-memex://book/<id> URI, got kind {parsed.kind!r}")
-        book = session.query(Book).filter(Book.unique_id == parsed.id).first()
+        book = _lookup(session, "book", parsed.id)
         if book is None:
             return None, not_found(book_uri)
         return book, None
@@ -348,93 +347,30 @@ def _validate_fields(fields: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def _merge_book(session: Session, source: Book, target_id: int):
-    """Merge *source* book into the target, moving ALL associated data.
-
-    BM-6: the previous implementation moved only files/covers and unioned
-    authors/subjects/tags, then deleted the source. Everything else
-    (identifiers, contributors, reading sessions, personal metadata,
-    concepts) was destroyed by ORM cascade, and marginalia silently lost
-    their link to the source book. Worse, reassigning child.book_id via the
-    ORM attribute left the children in source's collection, so the cascade
-    on delete(source) could still delete them.
-
-    This mirrors Library.merge_books for a single source->target: children
-    are moved with SQL UPDATE (bypassing the relationship cascade), source
-    is expired before delete so the stale in-memory collections cannot drive
-    a cascade, and personal metadata is merged rather than dropped. No
+def _merge_book(session: Session, source: Book, target_ref: Any):
+    """Merge *source* into the target (an integer id or a book URI) through
+    the shared merge service (``services.book_merge.merge_book_into``), the
+    same code ``Library.merge_books`` runs. The source's URI keeps resolving
+    through ``book_aliases`` (``get_record`` returns ``merged_into``). No
     commit here; the caller (update_books_impl) owns the transaction.
     """
-    if target_id == source.id:
-        raise ValueError("cannot merge a book into itself")
-    target = session.get(Book, target_id)
-    if not target:
-        raise ValueError(f"Target book {target_id} not found")
+    from book_memex.services.book_merge import merge_book_into
 
-    # Collections (union by identity).
-    for a in source.authors:
-        if a not in target.authors:
-            target.authors.append(a)
-    for s in source.subjects:
-        if s not in target.subjects:
-            target.subjects.append(s)
-    for t in source.tags:
-        if t not in target.tags:
-            target.tags.append(t)
-
-    # Move 1:N children with SQL UPDATE so the relationship cascade on
-    # delete(source) cannot take them with it.
-    for model in (Contributor, File, Cover, BookConcept, ReadingSession):
-        session.execute(
-            update(model).where(model.book_id == source.id).values(book_id=target_id)
-        )
-
-    # Identifiers: move only those the target lacks (avoid UNIQUE clashes);
-    # drop exact duplicates.
-    existing_ids = {(i.scheme, i.value) for i in target.identifiers}
-    for ident in list(source.identifiers):
-        if (ident.scheme, ident.value) in existing_ids:
-            session.execute(delete(Identifier).where(Identifier.id == ident.id))
-        else:
-            session.execute(
-                update(Identifier)
-                .where(Identifier.id == ident.id)
-                .values(book_id=target_id)
-            )
-
-    # Marginalia: re-point the M2M link from source to target rather than
-    # letting the highlight degrade to an unanchored note.
-    for entry in list(source.marginalia):
-        if target not in entry.books:
-            entry.books.append(target)
-
-    # Personal metadata: merge into target, or move if target has none.
-    if source.personal is not None:
-        if target.personal is None:
-            session.execute(
-                update(PersonalMetadata)
-                .where(PersonalMetadata.book_id == source.id)
-                .values(book_id=target_id)
-            )
-        else:
-            tp, sp = target.personal, source.personal
-            if sp.rating and (not tp.rating or sp.rating > tp.rating):
-                tp.rating = sp.rating
-            if sp.reading_progress and (
-                not tp.reading_progress or sp.reading_progress > tp.reading_progress
-            ):
-                tp.reading_progress = sp.reading_progress
-            if sp.favorite:
-                tp.favorite = True
-
-    # Reviews and view overrides are authored data (book-A-B4).
-    from book_memex.services.book_merge import move_reviews_and_view_overrides
-    move_reviews_and_view_overrides(session, source.id, target_id)
-
-    # Expire source so its now-stale child collections don't drive a cascade
-    # delete of the rows we just reassigned, then delete the source row.
-    session.expire(source)
-    session.delete(session.get(Book, source.id))
+    if isinstance(target_ref, str) and not target_ref.lstrip("-").isdigit():
+        target, missing = _resolve_book_ref(session, target_ref, None)
+        if missing:
+            raise ValueError(f"Target book {target_ref} not found")
+    else:
+        try:
+            target_id = int(target_ref)
+        except (TypeError, ValueError):
+            raise ValueError("merge_into must be a book id or a book URI") from None
+        if target_id == source.id:
+            raise ValueError("cannot merge a book into itself")
+        target = session.get(Book, target_id)
+        if not target:
+            raise ValueError(f"Target book {target_id} not found")
+    merge_book_into(session, source, target)
 
 
 def _apply_collection_ops(session: Session, book: Book, fields: Dict[str, Any]):
@@ -497,7 +433,11 @@ def _ensure_tag(session: Session, book: Book, tag_path: str):
 
 def _marginalia_to_dict(m: Marginalia) -> Dict[str, Any]:
     """A note as get_record returns it (contract C18 fields plus the older
-    names ``uuid``, ``content`` and ``book_uris``, kept for one release)."""
+    names ``uuid``, ``content`` and ``book_uris``, kept for one release).
+
+    ``target_uris`` also names linked books that were hard-deleted since
+    (``orphan_book_uris``, audit book-A-B15), so a note keeps saying what it
+    was about; ``book_uris`` and ``book_ids`` list live links only."""
     book_uris = [b.uri for b in m.books]
     return {
         "uri": m.uri,
@@ -507,7 +447,7 @@ def _marginalia_to_dict(m: Marginalia) -> Dict[str, Any]:
         "body": m.content,
         "content": m.content,
         "highlighted_text": m.highlighted_text,
-        "target_uris": book_uris,
+        "target_uris": m.target_uris,
         "book_uris": book_uris,
         "book_ids": [b.id for b in m.books],
         "page_number": m.page_number,
@@ -536,6 +476,7 @@ def _reading_session_to_dict(rs: ReadingSession) -> Dict[str, Any]:
         "start_anchor": rs.start_anchor,
         "end_anchor": rs.end_anchor,
         "pages_read": rs.pages_read,
+        "updated_at": _ts(rs.updated_at or rs.end_time or rs.start_time),
         "archived_at": _ts(rs.archived_at),
     }
 
@@ -613,11 +554,13 @@ def _record_key_columns() -> Dict[str, Any]:
     }
 
 
-#: Each kind's mutation-time column (contract C16, decision D4), when it has
-#: one. reading_sessions has none yet.
+#: Each kind's mutation-time column (contract C16, decision D4).
+#: reading_sessions.updated_at is added on open (2026-12); rows older than
+#: the column hold NULL until `lib migrate` backfills them.
 _UPDATED_COLUMNS = {
     "book": Book.updated_at,
     "marginalia": Marginalia.updated_at,
+    "reading": ReadingSession.updated_at,
 }
 
 
@@ -639,9 +582,17 @@ def get_record_kinds_impl() -> Dict[str, Any]:
 
 
 def _lookup(session: Session, kind: str, ident: str):
-    """The record of *kind* with raw id *ident*, archived or not, or None."""
+    """The record of *kind* with raw id *ident*, archived or not, or None.
+
+    A book id merged into another book resolves to the surviving book
+    (``book_aliases``; uri-scheme.md "Merged records")."""
     column = _record_key_columns()[kind]
-    return session.query(column.class_).filter(column == ident).first()
+    obj = session.query(column.class_).filter(column == ident).first()
+    if obj is None and kind == "book":
+        from book_memex.services.book_merge import resolve_alias
+
+        obj = resolve_alias(session, ident)
+    return obj
 
 
 def get_record_impl(session: Session, *, uri: str) -> Dict[str, Any]:
@@ -661,6 +612,8 @@ def get_record_impl(session: Session, *, uri: str) -> Dict[str, Any]:
         return not_found(uri)
     if parsed.kind == "book":
         record = _book_to_dict(obj)
+        if obj.unique_id != parsed.id:  # a merged-away id (book_aliases)
+            record["merged_into"] = obj.uri
     elif parsed.kind == "marginalia":
         record = _marginalia_to_dict(obj)
     else:
@@ -702,10 +655,10 @@ def archive_record_impl(
     ``archived_at``. A missing record returns the C13 not-found payload.
     """
     parsed = parse_uri(uri)
-    canonical = build_uri(parsed.kind, parsed.id)
     obj = _lookup(session, parsed.kind, parsed.id)
     if obj is None:
         return not_found(uri)
+    canonical = obj.uri  # the surviving book's URI for a merged-away id
     if hard:
         if not allow_hard:
             raise PermissionError(hard_delete_refusal(parsed.kind))
@@ -736,10 +689,10 @@ def restore_record_impl(session: Session, *, uri: str) -> Dict[str, Any]:
     no-op. A missing record returns the C13 not-found payload.
     """
     parsed = parse_uri(uri)
-    canonical = build_uri(parsed.kind, parsed.id)
     obj = _lookup(session, parsed.kind, parsed.id)
     if obj is None:
         return not_found(uri)
+    canonical = obj.uri  # the surviving book's URI for a merged-away id
     if parsed.kind == "book":
         from book_memex.services.book_lifecycle import restore_book
 
@@ -770,7 +723,7 @@ def _resolve_book_uris(session: Session, book_uris: List[str]) -> List[int]:
             raise ValueError(f"invalid URI {u!r}: {e}") from e
         if parsed.kind != "book":
             raise ValueError(f"expected a book URI, got {parsed.kind!r}: {u}")
-        book = session.query(Book).filter_by(unique_id=parsed.id).first()
+        book = _lookup(session, "book", parsed.id)
         if book is None:
             raise LookupError(f"Book not found: {u}")
         ids.append(book.id)
