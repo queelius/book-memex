@@ -32,6 +32,33 @@ many of those commands have since been renamed or removed (see the
   marginalia, reading, and content-search tools.
 - `serve` binds loopback by default and requires `--allow-remote` otherwise.
 
+### Removed
+
+Seven exporter modules and their templates had no caller (no CLI command,
+REST route, service or test reached them). They were deleted in December 2026.
+To recover one, read it from the last commit that had it:
+
+```bash
+git show 87221429fd8b22119bbd99c2b190c099eff265c0:book_memex/exports/<file>
+```
+
+| File | What it was |
+|------|-------------|
+| `exports/hugo.py` | Hugo content export (wrapper over `jinja_export`) |
+| `exports/jinja_export.py` | Jinja2 Hugo exporter |
+| `exports/templates/hugo/{book,index,library}.md` | its templates |
+| `exports/multi_facet_export.py` | multi-facet HTML browser |
+| `exports/templates/multi_facet_index.html` | its template |
+| `exports/symlink_dag.py` | tag-hierarchy symlink tree with an HTML index |
+| `exports/templates/advanced_index.html` | its template |
+| `exports/base_exporter.py` | shared ABC for the multi-facet exporter |
+| `exports/html_utils.py` | sanitizers used only by the two above |
+| `exports/zip.py` | zip of a legacy JSON library directory |
+
+`lib backup` (`.tar.gz` / `.zip`) and `export arkiv` (directory, `.zip`,
+`.tar.gz`) cover the archive use; `export html` and `export html-app` cover the
+browsable one.
+
 ## v0.5.1 (2026-03-13)
 
 - Code quality fixes for the MCP module.

@@ -8,7 +8,7 @@
 reading marginalia (highlights and notes), and reading sessions in a SQLAlchemy +
 SQLite database with FTS5 full-text search. It ships a Typer CLI, a fluent Python
 API, a FastAPI web server with a browser-based EPUB/PDF reader, an MCP server for
-LLM access, and exporters (arkiv JSONL, HTML, Hugo, OPDS, and more).
+LLM access, and exporters (arkiv JSONL, HTML, OPDS, and more).
 
 It is a thin domain archive by design: it stores and exposes books and reading
 data. It does **not** compute embeddings or run semantic search; that belongs to
@@ -54,7 +54,8 @@ consumes.
 - **Marginalia and reading sessions**: URI-addressable highlights, notes, and
   reading-progress tracking, over both REST and MCP.
 - **Exporters**: arkiv JSONL (the ecosystem interchange format), self-contained
-  HTML catalog and single-file HTML app, Hugo Markdown, OPDS, CSV/JSON, and more.
+  HTML catalog and single-file HTML app, OPDS, CSV/JSON, Goodreads, Calibre,
+  and an echo/longecho directory.
 - **MCP server** exposing `execute_sql`, `get_schema`, per-segment content search,
   URI resolution, and marginalia/reading tools.
 
