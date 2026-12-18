@@ -161,15 +161,36 @@ def test_view_page_statement_count_is_constant(lib_factory, n):
 
 
 @pytest.mark.parametrize("n", [40, 160])
+def test_user_view_page_stays_loaded_after_count_commit(lib_factory, n):
+    lib = lib_factory(n)
+    svc = ViewService(lib.session)
+    svc.create("mine", definition={"select": {"filter": {"language": "en"}},
+                                   "order": {"by": "title"}})
+    with count_statements(lib) as counter:
+        page, total = svc.evaluate_page("mine", limit=10, offset=2)
+        for tb in page:  # what the REST serializer touches
+            _ = (tb.book.title, tb.book.files, tb.book.covers, tb.book.personal,
+                 tb.book.authors)
+    assert len(page) == 10 and total == svc.count("mine")
+    assert svc.get("mine").cached_count == total
+    assert counter["n"] <= 15, counter["n"]
+
+
+@pytest.mark.parametrize("n", [40, 160])
 def test_rest_listing_statement_count_is_constant(lib_factory, n):
     from fastapi.testclient import TestClient
     from book_memex import server
 
     lib = lib_factory(n)
+    # A user-defined view commits its cached count; before review B-R4 that
+    # commit expired the page and the serializer reloaded every book
+    # (253 statements at n=40).
+    ViewService(lib.session).create("mine", definition={
+        "select": {"filter": {"language": "en"}}, "order": {"by": "title"}})
     server.set_library(lib)
     client = TestClient(server.app)
     for url in ("/api/books?limit=25", "/api/views/all/books?limit=25&offset=3",
-                "/api/views/top-rated/books?limit=25"):
+                "/api/views/top-rated/books?limit=25", "/api/views/mine/books?limit=25"):
         with count_statements(lib) as counter:
             r = client.get(url)
         assert r.status_code == 200, r.text

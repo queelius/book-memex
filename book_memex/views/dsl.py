@@ -177,16 +177,30 @@ class ViewEvaluator:
 
         ``limit=None`` returns everything from ``offset`` on.
         """
+        compiled = self._compile(definition, view_name)
+        total = self._count_compiled(compiled)
+        return self._page_compiled(compiled, limit=limit, offset=offset), total
+
+    def _compile(self, definition: Dict[str, Any], view_name: Optional[str]):
+        """``(where, overrides, order)`` for a definition. A ``{sql: ...}``
+        selector runs here, once, so count and page share its result."""
         context = view_name or '<anonymous>'
         where = self._where(definition, context)
         overrides = self._collect_overrides(definition.get('transform', 'identity'), context, 0)
         order = self._order_keys(definition.get('order', {'by': 'title'}), overrides, context)
-        self._ensure_functions()
+        return where, overrides, order
 
-        total = self.session.execute(
+    def _count_compiled(self, compiled) -> int:
+        where, _overrides, _order = compiled
+        return self.session.execute(
             select(func.count()).select_from(Book).where(where)
         ).scalar_one()
 
+    def _page_compiled(
+        self, compiled, *, limit: Optional[int], offset: int,
+    ) -> List[TransformedBook]:
+        where, overrides, order = compiled
+        self._ensure_functions()
         stmt = select(Book).where(where).order_by(*order, Book.id).options(*self.EAGER_OPTIONS)
         if offset:
             stmt = stmt.offset(offset)
@@ -195,7 +209,7 @@ class ViewEvaluator:
         elif offset:
             stmt = stmt.limit(-1)
         books = self.session.execute(stmt).scalars().all()
-        return [self._transformed(book, overrides) for book in books], total
+        return [self._transformed(book, overrides) for book in books]
 
     def evaluate_ids(
         self,
@@ -224,13 +238,16 @@ class ViewEvaluator:
         if not view:
             raise ValueError(f"View '{view_name}' not found")
 
-        books, total = self.evaluate_page(
-            view.definition, limit=limit, offset=offset, view_name=view_name,
-        )
+        compiled = self._compile(view.definition, view_name)
+        total = self._count_compiled(compiled)
+        # Store the count and commit *before* loading the page: a commit
+        # expires every loaded object, and the eager-loaded books would then
+        # reload one by one in the serializer (about 10 statements per row;
+        # review B-R4).
         view.cached_count = total
         view.cached_at = datetime.now(timezone.utc)
         self.session.commit()
-        return books, total
+        return self._page_compiled(compiled, limit=limit, offset=offset), total
 
     def count(self, definition: Dict[str, Any]) -> int:
         """Count books matching a view definition (one ``COUNT(*)`` query)."""
