@@ -1145,7 +1145,9 @@ def import_calibre(
             lib.close()
             raise typer.Exit(code=0)
 
-        imported = 0
+        from .calibre_import import OUTCOME_TALLY
+
+        counts = {"imported": 0, "duplicates": 0, "archived": 0}
         failed = 0
 
         with Progress() as progress:
@@ -1155,7 +1157,10 @@ def import_calibre(
                 try:
                     book = lib.add_calibre_book(opf_path)
                     if book:
-                        imported += 1
+                        # Counted by what the import did, as REST does: a
+                        # duplicate is not an import (book-B-B18).
+                        outcome = lib.last_import_outcome
+                        counts[OUTCOME_TALLY.get(getattr(outcome, "value", outcome), "imported")] += 1
                     else:
                         failed += 1
                 except Exception as e:
@@ -1165,7 +1170,13 @@ def import_calibre(
                 progress.advance(task)
 
         console.print(f"[green]✓ Import complete[/green]")
-        console.print(f"  Successfully imported: {imported}")
+        console.print(f"  Successfully imported: {counts['imported']}")
+        if counts["duplicates"]:
+            console.print(f"  Already in the library: {counts['duplicates']}")
+        if counts["archived"]:
+            console.print(
+                f"  Files of archived books (left archived): {counts['archived']}"
+            )
         if failed > 0:
             console.print(f"  Failed: {failed}")
 

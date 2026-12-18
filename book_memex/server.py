@@ -849,6 +849,8 @@ def import_calibre(request: CalibreImportRequest):
         return {
             "total": results.get("total", 0),
             "imported": results.get("imported", 0),
+            "duplicates": results.get("duplicates", 0),
+            "archived": results.get("archived", 0),
             "failed": results.get("failed", 0),
             "errors": results.get("errors", [])
         }
@@ -1227,13 +1229,9 @@ def cross_library_search(
     return _run_content_search(lib.session, fts_query, book_id=None, limit=limit)
 
 
-# Where each import outcome is counted in a bulk import's results.
-_OUTCOME_TALLY = {
-    "imported": "imported",
-    "added_format": "imported",
-    "duplicate": "duplicates",
-    "archived_duplicate": "archived",
-}
+# Where each import outcome is counted in a bulk import's results (one
+# table for folder, OPDS and Calibre imports).
+from .calibre_import import OUTCOME_TALLY as _OUTCOME_TALLY  # noqa: E402
 
 
 def _imported_book_response(lib, book) -> dict:

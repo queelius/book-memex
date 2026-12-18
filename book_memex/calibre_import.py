@@ -10,6 +10,15 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+#: Where each import outcome (``ImportOutcome`` value) is counted in a bulk
+#: import's results; shared with the REST folder and OPDS imports.
+OUTCOME_TALLY = {
+    "imported": "imported",
+    "added_format": "imported",
+    "duplicate": "duplicates",
+    "archived_duplicate": "archived",
+}
+
 
 def import_calibre_library(
     calibre_path: Path,
@@ -25,15 +34,20 @@ def import_calibre_library(
         limit: Maximum number of books to import
 
     Returns:
-        Dictionary with import results:
+        Dictionary with import results, counted by what each entry's import
+        did (``Library.last_import_outcome``), like a folder import:
         - total: Number of books found
-        - imported: Number of books successfully imported
+        - imported: New books, or a new format added to an existing book
+        - duplicates: Every file was already in the library
+        - archived: The files belong to a soft-deleted book (it stays archived)
         - failed: Number of books that failed to import
         - errors: List of error messages
     """
     results = {
         "total": 0,
         "imported": 0,
+        "duplicates": 0,
+        "archived": 0,
         "failed": 0,
         "errors": []
     }
@@ -54,7 +68,8 @@ def import_calibre_library(
         try:
             book = library.add_calibre_book(opf_path)
             if book:
-                results["imported"] += 1
+                outcome = getattr(library, "last_import_outcome", None)
+                results[OUTCOME_TALLY.get(getattr(outcome, "value", outcome), "imported")] += 1
             else:
                 results["failed"] += 1
                 results["errors"].append(f"Failed to import: {opf_path.parent.name}")

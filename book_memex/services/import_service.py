@@ -46,6 +46,27 @@ class ImportOutcome(str, Enum):
     FAILED = "failed"                      # nothing was added
 
 
+# Most significant first: what a multi-file import (a Calibre entry) did.
+_OUTCOME_RANK = (
+    ImportOutcome.IMPORTED,
+    ImportOutcome.ADDED_FORMAT,
+    ImportOutcome.ARCHIVED_DUPLICATE,
+    ImportOutcome.DUPLICATE,
+    ImportOutcome.FAILED,
+)
+
+
+def _combined_outcome(outcomes) -> ImportOutcome:
+    """The most significant outcome of several ``import_file`` calls for
+    one book: a new book, else an added format, else a duplicate (of an
+    archived book first), else a failure."""
+    present = {o for o in outcomes if o is not None}
+    for outcome in _OUTCOME_RANK:
+        if outcome in present:
+            return outcome
+    return ImportOutcome.FAILED
+
+
 class ImportService:
     """Service for importing books into the library."""
 
@@ -340,8 +361,11 @@ class ImportService:
                     )
                     self.session.add(contributor)
 
-        # Add identifiers
-        for scheme, value in metadata.get('identifiers', {}).items():
+        # Add identifiers. An OPF without dc:identifier gives None here;
+        # `.get('identifiers', {})` crashed on it and failed the import.
+        for scheme, value in (metadata.get('identifiers') or {}).items():
+            if not value:
+                continue
             identifier = Identifier(
                 book_id=book.id,
                 scheme=scheme,
@@ -546,15 +570,22 @@ class ImportService:
 
         if not ebook_files:
             logger.warning(f"No ebook files found in {book_dir}")
+            self.last_outcome = ImportOutcome.FAILED
             return None
 
         # Import first file (others will be added as formats)
         book = self.import_file(ebook_files[0], metadata)
+        outcomes = [self.last_outcome]
 
         # Import additional formats
         for ebook_file in ebook_files[1:]:
             self.import_file(ebook_file, metadata, extract_text=False, extract_cover=False)
+            outcomes.append(self.last_outcome)
 
+        # One outcome for the Calibre entry, like a single-file import: each
+        # format's import overwrote last_outcome, so a new book whose second
+        # format was a duplicate used to be counted as a duplicate.
+        self.last_outcome = _combined_outcome(outcomes) if book is not None else ImportOutcome.FAILED
         return book
 
     def batch_import(self, file_paths: List[Path], metadata_list: List[Dict[str, Any]],

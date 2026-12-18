@@ -81,9 +81,13 @@ def extract_metadata_from_opf(opf_file: str) -> Dict:
             else:
                 simplified["identifiers"]["unknown"] = identifier
     elif isinstance(identifiers, dict):
+        # A single <dc:identifier opf:scheme=...>: this branch wrote into
+        # None and raised TypeError, which failed the whole Calibre entry.
         scheme = identifiers.get("@opf:scheme", "unknown")
-        text = identifiers.get("#text", "").strip()
-        simplified["identifiers"][scheme] = text
+        text = (identifiers.get("#text") or "").strip()
+        simplified["identifiers"] = {scheme: text} if text else {}
+    elif isinstance(identifiers, str) and identifiers.strip():
+        simplified["identifiers"] = {"unknown": identifiers.strip()}
 
     # -- Contributors (editors, translators, etc)
     contributors_raw = metadata.get("dc:contributor", metadata.get("contributor"))
