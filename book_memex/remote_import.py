@@ -11,6 +11,9 @@ drift apart again (audit book-B-B25, B27, B28, M1):
   with the canonical id from :func:`book_memex.ident.compute_unique_id` and a
   ``books_fts`` row. Existing ids, including older ``md5("isbn:...")`` ids
   minted by the REST endpoint, are never rewritten.
+* A remote OPDS feed is read with a size cap and parsed only after a
+  streaming pre-pass refuses any DTD, so no entity can be declared, expanded
+  or fetched (Wave 2 book-B followup).
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ from __future__ import annotations
 import contextlib
 import re
 import tempfile
+import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from pathlib import Path
 from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
 from urllib.parse import unquote, urlparse
@@ -26,6 +31,9 @@ SUPPORTED_EXTENSIONS = frozenset({".pdf", ".epub", ".mobi", ".azw", ".azw3", ".t
 
 #: Largest download accepted for one ebook (1 GiB).
 MAX_DOWNLOAD_BYTES = 1 << 30
+
+#: Largest OPDS feed document accepted (16 MiB; one page is usually < 1 MiB).
+MAX_FEED_BYTES = 16 << 20
 
 _CONTENT_TYPE_EXT = (("epub", ".epub"), ("pdf", ".pdf"), ("mobi", ".mobi"))
 _FILENAME_RE = re.compile(r"filename\*?=(?:UTF-8'')?[\"']?([^\"';]+)", re.IGNORECASE)
@@ -164,6 +172,67 @@ def import_local_file(lib, path: Path, *, extract_text: bool = True, extract_cov
 # --------------------------------------------------------------------------
 # OPDS feeds
 # --------------------------------------------------------------------------
+
+
+class UnsafeFeedError(ET.ParseError):
+    """A remote feed refused before parsing: it declares a DTD, or is too large.
+
+    A subclass of ``ElementTree.ParseError``, so callers that already report
+    "invalid feed" for malformed XML report these the same way.
+    """
+
+
+def _refuse_dtd(*_args) -> None:
+    raise UnsafeFeedError("the feed declares a DTD (<!DOCTYPE ...>); refused")
+
+
+def parse_feed(data: bytes) -> ET.Element:
+    """Parse an untrusted OPDS (Atom) feed.
+
+    OPDS feeds never need a DTD. A pre-pass with a bare expat parser (no tree
+    built) raises on the first ``<!DOCTYPE``, before any entity declaration
+    is read, so entity expansion ("billion laughs") and external entities
+    cannot happen whatever the expat version. Only then is the tree parsed.
+    """
+    if len(data) > MAX_FEED_BYTES:
+        raise UnsafeFeedError(f"the feed exceeds the {MAX_FEED_BYTES >> 20} MiB limit")
+    probe = expat.ParserCreate()
+    probe.StartDoctypeDeclHandler = _refuse_dtd
+    probe.EntityDeclHandler = _refuse_dtd
+    probe.ExternalEntityRefHandler = _refuse_dtd
+    try:
+        probe.Parse(data, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
+    return ET.fromstring(data)
+
+
+def _read_capped(chunks, max_bytes: int) -> bytes:
+    buf = bytearray()
+    for chunk in chunks:
+        buf += chunk
+        if len(buf) > max_bytes:
+            raise UnsafeFeedError(f"the feed exceeds the {max_bytes >> 20} MiB limit")
+    return bytes(buf)
+
+
+def fetch_feed(url: str, *, client, max_bytes: int = MAX_FEED_BYTES) -> bytes:
+    """GET a feed document with a size cap (sync httpx client)."""
+    with client.stream("GET", url) as response:
+        response.raise_for_status()
+        return _read_capped(response.iter_bytes(), max_bytes)
+
+
+async def afetch_feed(url: str, *, client, max_bytes: int = MAX_FEED_BYTES) -> bytes:
+    """Async twin of :func:`fetch_feed` for ``httpx.AsyncClient``."""
+    async with client.stream("GET", url) as response:
+        response.raise_for_status()
+        buf = bytearray()
+        async for chunk in response.aiter_bytes():
+            buf += chunk
+            if len(buf) > max_bytes:
+                raise UnsafeFeedError(f"the feed exceeds the {max_bytes >> 20} MiB limit")
+        return bytes(buf)
 
 
 def find_child(entry, *tags: str, ns: Optional[Mapping[str, str]] = None):

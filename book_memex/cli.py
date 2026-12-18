@@ -1340,11 +1340,10 @@ def import_opds(
         console.print(f"Fetching OPDS catalog: {opds_url}")
 
         with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-            response = client.get(opds_url)
-            response.raise_for_status()
+            feed = remote_import.fetch_feed(opds_url, client=client)
 
-            # Parse OPDS (Atom) feed
-            root = ET.fromstring(response.content)
+            # Parse the OPDS (Atom) feed; a DTD or an oversized feed is refused.
+            root = remote_import.parse_feed(feed)
 
             # OPDS uses Atom namespace
             ns = {

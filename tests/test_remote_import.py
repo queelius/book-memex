@@ -245,3 +245,67 @@ def test_rest_opds_reports_feed_title(tmp_path, mock_http):
         assert r.json()["errors"] == ["No download link found for: Named Entry"]
     finally:
         lib.close()
+
+
+# --- Remote OPDS feeds: no DTD, size cap (Wave 2 followup) -----------------
+
+LAUGHS = (b'<?xml version="1.0"?>\n<!DOCTYPE feed [\n<!ENTITY a "aaaaaaaaaa">\n'
+          b'<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">\n'
+          b'<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">\n]>\n'
+          b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>&c;</title></entry></feed>')
+EXTERNAL = (b'<?xml version="1.0"?>\n<!DOCTYPE feed SYSTEM "http://example.invalid/feed.dtd">\n'
+            b'<feed xmlns="http://www.w3.org/2005/Atom"/>')
+PLAIN = b'<feed xmlns="http://www.w3.org/2005/Atom"><title>ok</title></feed>'
+
+
+@pytest.mark.parametrize("doc", [LAUGHS, EXTERNAL])
+def test_parse_feed_refuses_any_dtd(doc):
+    with pytest.raises(remote_import.UnsafeFeedError, match="DTD"):
+        remote_import.parse_feed(doc)
+    # Callers that catch ParseError for malformed feeds catch this too.
+    assert issubclass(remote_import.UnsafeFeedError, ET.ParseError)
+
+
+def test_parse_feed_accepts_plain_feeds_and_reports_malformed():
+    root = remote_import.parse_feed(PLAIN)
+    assert root.find("{http://www.w3.org/2005/Atom}title").text == "ok"
+    with pytest.raises(ET.ParseError):
+        remote_import.parse_feed(b"<feed><unclosed></feed>")
+
+
+def test_parse_and_fetch_feed_size_cap(mock_http, monkeypatch):
+    monkeypatch.setattr(remote_import, "MAX_FEED_BYTES", 64)
+    with pytest.raises(remote_import.UnsafeFeedError, match="limit"):
+        remote_import.parse_feed(b" " * 65 + PLAIN)
+    mock_http["handler"] = lambda request: httpx.Response(200, content=b"x" * 5000)
+    with httpx.Client() as client:
+        with pytest.raises(remote_import.UnsafeFeedError, match="limit"):
+            remote_import.fetch_feed("https://example.invalid/opds", client=client, max_bytes=1024)
+
+
+def test_rest_opds_refuses_dtd_feed(tmp_path, mock_http):
+    from fastapi.testclient import TestClient
+    from book_memex import server
+
+    mock_http["handler"] = lambda request: httpx.Response(200, content=LAUGHS)
+    lib = Library.open(tmp_path / "lib")
+    try:
+        server.set_library(lib)
+        r = TestClient(server.app).post("/api/books/import/opds",
+                                        json={"opds_url": "https://example.invalid/opds"})
+    finally:
+        lib.close()
+    assert r.status_code == 400
+    assert "DTD" in r.json()["detail"]
+    assert [str(q.url) for q in mock_http["requests"]] == ["https://example.invalid/opds"]
+
+
+def test_cli_opds_refuses_dtd_feed(tmp_path, mock_http):
+    lib_path = tmp_path / "lib"
+    Library.open(lib_path).close()
+    mock_http["handler"] = lambda request: httpx.Response(200, content=EXTERNAL)
+    r = runner.invoke(app, ["import", "opds", "https://example.invalid/opds", str(lib_path)])
+    assert r.exit_code == 1
+    assert "DTD" in r.output
+    # Only the feed was requested: the external DTD was never fetched.
+    assert [str(q.url) for q in mock_http["requests"]] == ["https://example.invalid/opds"]

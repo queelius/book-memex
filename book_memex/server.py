@@ -867,11 +867,10 @@ async def import_from_opds(request: OPDSImportRequest):
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
             # Fetch OPDS feed
-            response = await client.get(opds_url)
-            response.raise_for_status()
+            feed = await remote_import.afetch_feed(opds_url, client=client)
 
-            # Parse OPDS (Atom) feed
-            root = ET.fromstring(response.content)
+            # Parse the OPDS (Atom) feed; a DTD or an oversized feed is refused.
+            root = remote_import.parse_feed(feed)
 
             # OPDS uses Atom namespace
             ns = {

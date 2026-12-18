@@ -738,17 +738,9 @@ class TestImportErrorHandling:
 
     def test_handles_invalid_xml_gracefully(self, client):
         """Test that invalid XML in OPDS feeds is handled gracefully."""
-        with patch('httpx.AsyncClient') as mock_client_class:
-            mock_response = MagicMock()
-            mock_response.status_code = 200
-            mock_response.content = b"<invalid xml"
+        import httpx
 
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            mock_client_class.return_value = mock_client
-
+        with route_async_clients(lambda request: httpx.Response(200, content=b"<invalid xml")):
             response = client.post("/api/books/import/opds", json={
                 "opds_url": "https://example.com/opds"
             })
@@ -924,18 +916,9 @@ class TestOPDSImportEdgeCases:
             </entry>
         </feed>'''
 
-        mock_feed_response = MagicMock()
-        mock_feed_response.status_code = 200
-        mock_feed_response.content = opds_xml
+        import httpx
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_feed_response)
-
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
+        with route_async_clients(lambda request: httpx.Response(200, content=opds_xml)):
             response = client.post("/api/books/import/opds", json={
                 "opds_url": "https://example.com/opds"
             })
@@ -1170,18 +1153,9 @@ class TestHTTPErrorHandling:
 
     def test_opds_import_handles_malformed_xml(self, client, temp_library):
         """Test that OPDS import handles malformed XML gracefully."""
-        mock_response = MagicMock()
-        mock_response.status_code = 200
-        mock_response.content = b"<not>valid xml"
+        import httpx
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
-
-        mock_client_class = MagicMock()
-        mock_client_class.return_value.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_class.return_value.__aexit__ = AsyncMock(return_value=None)
-
-        with patch('httpx.AsyncClient', mock_client_class):
+        with route_async_clients(lambda request: httpx.Response(200, content=b"<not>valid xml")):
             response = client.post("/api/books/import/opds", json={
                 "opds_url": "https://example.com/opds"
             })
