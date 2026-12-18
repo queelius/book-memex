@@ -5156,10 +5156,17 @@ def serve(
 
     try:
         import uvicorn
+        from uvicorn.config import LOGGING_CONFIG
     except ImportError:
         console.print("[red]Error: uvicorn is not installed[/red]")
         console.print("[yellow]Install with: pip install 'book-memex[server]'[/yellow]")
         raise typer.Exit(code=1)
+
+    from ._display import terminal_safe_log_config
+
+    # uvicorn's handlers print tracebacks and request lines themselves; the
+    # filter cleans each record first (closure D15).
+    log_config = terminal_safe_log_config(LOGGING_CONFIG)
 
     try:
         from . import server as server_module
@@ -5191,6 +5198,7 @@ def serve(
                 port=server_port,
                 reload=True,
                 log_level="info",
+                log_config=log_config,
             )
         else:
             app_instance = server_module.create_app(
@@ -5200,7 +5208,8 @@ def serve(
                 app_instance,
                 host=server_host,
                 port=server_port,
-                log_level="info"
+                log_level="info",
+                log_config=log_config,
             )
 
     except KeyboardInterrupt:

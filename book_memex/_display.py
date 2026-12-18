@@ -32,8 +32,10 @@ XML) never pass through these functions; they are written byte-exact.
 
 from __future__ import annotations
 
+import copy
 import logging
-from typing import List
+import numbers
+from typing import List, Mapping
 
 from rich.console import Console, ConsoleOptions, RenderHook, RenderResult
 from rich.logging import RichHandler
@@ -141,7 +143,63 @@ class TerminalSafeRichHandler(RichHandler):
         return super().render_message(record, clean(message))
 
 
+def _clean_arg(arg: object) -> object:
+    """A log argument with no control in its text; numbers stay numbers
+    (``%d`` and ``%.1f`` still format them)."""
+    if arg is None or isinstance(arg, numbers.Number):
+        return arg
+    return clean(arg)
+
+
+class TerminalSafeLogFilter(logging.Filter):
+    """Cleans each record for a plain-text handler (uvicorn's, under ``serve``).
+
+    uvicorn logs "Exception in ASGI application" with the traceback, and an
+    exception message can carry a title, a file name or request text; its
+    handlers printed all of it raw (closure D15). The filter runs before
+    the formatter, so uvicorn's own colours survive: the message (an
+    exception object too: uvicorn logs some bare) and its arguments become
+    single-line :func:`clean` text (the access log's client address, method
+    and path are arguments), and the traceback and stack a
+    :func:`clean_block`. A message's trailing newlines, which uvicorn puts
+    before a traceback, are kept.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        text = record.msg if isinstance(record.msg, str) else str(record.msg)
+        body = text.rstrip("\n")
+        record.msg = clean(body) + text[len(body):]
+        if isinstance(record.args, tuple):
+            record.args = tuple(_clean_arg(a) for a in record.args)
+        elif isinstance(record.args, Mapping):
+            record.args = {k: _clean_arg(v) for k, v in record.args.items()}
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = clean_block(record.exc_text)
+        if record.stack_info:
+            record.stack_info = clean_block(record.stack_info)
+        return True
+
+
+def terminal_safe_log_config(base: Mapping) -> dict:
+    """A copy of a ``logging.config.dictConfig`` mapping (uvicorn's
+    ``LOGGING_CONFIG``) whose every handler runs :class:`TerminalSafeLogFilter`.
+
+    The filter is named by import path, so the mapping also works in the
+    child process that ``serve --reload`` starts.
+    """
+    config = copy.deepcopy(dict(base))
+    filters = dict(config.get("filters") or {})
+    filters["terminal_safe"] = {"()": f"{__name__}.TerminalSafeLogFilter"}
+    config["filters"] = filters
+    for handler in (config.get("handlers") or {}).values():
+        handler["filters"] = [*handler.get("filters", []), "terminal_safe"]
+    return config
+
+
 __all__ = (
-    "BIDI_CONTROLS", "REPLACEMENT", "TerminalSafeRichHandler", "clean",
-    "clean_block", "harden", "safe",
+    "BIDI_CONTROLS", "REPLACEMENT", "TerminalSafeLogFilter",
+    "TerminalSafeRichHandler", "clean", "clean_block", "harden", "safe",
+    "terminal_safe_log_config",
 )

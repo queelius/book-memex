@@ -588,3 +588,84 @@ def test_console_script_is_the_guarded_entry_point():
     scripts = tomllib.loads(pyproject.read_text())["project"]["scripts"]
     assert scripts["book-memex"] == "book_memex.cli:run"
     assert scripts["ebk"] == "book_memex._ebk_alias:main"
+
+
+# --- serve: uvicorn's own log handlers (D15 missed site) ----------------------
+
+# uvicorn's handlers print "Exception in ASGI application" with the
+# traceback, bare exceptions, reload notices naming files, and the access
+# log; before the filter, an exception message reached stderr raw.
+_UVICORN_LOG = '''
+import logging
+from uvicorn.config import Config, LOGGING_CONFIG
+from book_memex._display import terminal_safe_log_config
+
+async def app(scope, receive, send):
+    pass
+
+Config(app, log_level="info", log_config=terminal_safe_log_config(LOGGING_CONFIG))
+hostile = {hostile!r}
+error = logging.getLogger("uvicorn.error")
+try:
+    raise ValueError("bad title " + hostile)
+except ValueError as exc:
+    error.error("Exception in ASGI application\\n", exc_info=exc)
+error.error(ValueError("bare " + hostile))
+error.warning("detected changes in %s. Reloading...", "dir/" + hostile)
+logging.getLogger("uvicorn.access").info(
+    '%s - "%s %s HTTP/%s" %d', "127.0.0.1:1", "GET", "/x?" + hostile, "1.1", 500,
+)
+'''
+
+
+def test_uvicorn_log_records_are_inert(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    pytest.importorskip("uvicorn")
+    env = {**os.environ, "HOME": str(tmp_path)}
+    proc = subprocess.run(
+        [sys.executable, "-c", _UVICORN_LOG.format(hostile=HOSTILE)],
+        capture_output=True, env=env, cwd=tmp_path, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr.decode()
+    err, out = proc.stderr.decode("utf-8"), proc.stdout.decode("utf-8")
+    for text in (err, out):
+        assert not RAW_CONTROL.search(text), sorted(set(RAW_CONTROL.findall(text)))
+        assert not BIDI.search(text), sorted(set(BIDI.findall(text)))
+    # uvicorn's own layout survives: the traceback follows on the next line.
+    assert "ERROR:    Exception in ASGI application\nTraceback" in err
+    assert "ValueError: bad title Evil\ufffd[2J" in err
+    assert "ERROR:    bare Evil\ufffd" in err and TITLE_SHOWN in err
+    assert "detected changes in dir/Evil\ufffd" in err
+    assert '127.0.0.1:1 - "GET /x?Evil\ufffd' in out and '" 500' in out
+
+
+@pytest.mark.parametrize("extra", [[], ["--reload"]], ids=["serve", "serve --reload"])
+def test_serve_hands_uvicorn_the_terminal_safe_log_config(tmp_path, monkeypatch, extra):
+    uvicorn = pytest.importorskip("uvicorn")
+    from uvicorn.config import LOGGING_CONFIG
+
+    from book_memex import server
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home" / ".config"))
+    for var in (server.ENV_SERVE_LIBRARY, server.ENV_SERVE_ALLOW_REMOTE, server.ENV_SERVE_HOST):
+        monkeypatch.setenv(var, "placeholder")
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: calls.append(k))
+    lib_path = tmp_path / "lib"
+    Library.open(lib_path).close()
+    try:
+        r = runner.invoke(app, ["serve", str(lib_path), "--no-open", *extra])
+    finally:
+        server.configure_guard()
+    assert r.exit_code == 0, r.output
+    (kwargs,) = calls
+    config = kwargs["log_config"]
+    assert config["filters"]["terminal_safe"] == {"()": "book_memex._display.TerminalSafeLogFilter"}
+    assert config["handlers"] and all(
+        "terminal_safe" in handler["filters"] for handler in config["handlers"].values()
+    )
+    assert "filters" not in LOGGING_CONFIG  # uvicorn's own mapping is left alone
