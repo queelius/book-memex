@@ -22,7 +22,7 @@ make setup              # Create venv and install all deps
 make install-dev        # Dev deps only
 
 # Testing
-pytest                                              # All tests (~1440)
+pytest                                              # All tests (~1451)
 pytest tests/test_server_marginalia.py -v           # Single file
 make test-file FILE=tests/test_server_marginalia.py # Same, via Makefile
 pytest -k "marginalia or reading" -v                # Keyword filter
@@ -121,7 +121,7 @@ Key test files:
 - `tests/test_phase1_e2e.py` (REST ↔ MCP round-trip)
 - `tests/test_exports.py::TestArkivExport`
 
-Total: 1440 tests (all pass in a dev venv with every extra and `node` on PATH, as of 2026-12-17; tests that need a missing tool skip). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
+Total: 1451 tests (all pass in a dev venv with every extra and `node` on PATH, as of 2026-12-17; tests that need a missing tool skip). Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
 
 ## Entry points
 
