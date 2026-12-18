@@ -907,59 +907,175 @@ def test_key_value_reports_pass_through_emit(hostile_lib, monkeypatch):
     assert piped == tty == "books_reindexed=2\n"
 
 
-# Calls that write to stdout, by the name they are made through.
-_STDOUT_CALLS = {"print", "typer.echo", "click.echo", "typer.secho", "click.secho"}
+# Calls that write to stdout, by qualified name (an import alias resolved:
+# ``from typer import echo`` makes ``echo(...)`` a ``typer.echo``).
+_STDOUT_CALLS = {
+    "print", "builtins.print", "rich.print", "pprint.pprint", "pprint.pp",
+    "typer.echo", "typer.secho", "click.echo", "click.secho",
+}
+# Names that are stdout itself.
+_STDOUT_NAMES = {"sys.stdout", "sys.__stdout__"}
 
-# Stdout writes outside cli._emit, each with why it is inert.
-_ALLOWED_STDOUT = {
+# Every stdout write in the package, pinned by its source text, with why it
+# is inert. A second write in the same function, or a changed one, fails.
+_EXPECTED_STDOUT = {
+    # The funnel: cleaned on a terminal, byte-exact when piped (D15b).
+    ("cli.py", "_emit", "out = sys.stdout"),
     # One-line notices; the path goes through clean() (D15).
-    ("config.py", "save_config"),
-    ("config.py", "ensure_config_exists"),
+    ("config.py", "save_config", "print(f'Configuration saved to {clean(config_path)}')"),
+    ("config.py", "ensure_config_exists",
+     "print(f'Created default configuration at {clean(config_path)}')"),
     # json.dumps with ensure_ascii: test_content_repair_module_report_is_ascii.
-    ("services/content_repair.py", "main"),
+    ("services/content_repair.py", "main", "print(json.dumps(out, indent=2))"),
 }
 
 
-def _stdout_writes(source: str):
-    """``(function, line, call)`` for each stdout write in ``source``: a
-    print or echo not sent to stderr, and every use of ``sys.stdout``."""
+def _import_aliases(tree) -> dict:
+    """Local name -> qualified name for every import in ``tree``."""
     import ast
 
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.asname:
+                    aliases[a.asname] = a.name
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for a in node.names:
+                aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+    return aliases
+
+
+def _qualified(node, aliases):
+    """Dotted name of a Name/Attribute chain, its base resolved through the
+    module's imports; None for anything else."""
+    import ast
+
+    if isinstance(node, ast.Name):
+        return aliases.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        base = _qualified(node.value, aliases)
+        return base and f"{base}.{node.attr}"
+    return None
+
+
+def _stdout_writes(source: str):
+    """``(function, line, source text)`` for each stdout write in ``source``:
+    a print or echo not sent to stderr, ``os.write`` to fd 1, and every use
+    of ``sys.stdout`` (shown with the node that uses it)."""
+    import ast
+
+    tree = ast.parse(source)
+    aliases = _import_aliases(tree)
     found = []
 
     def visit(node, func):
         for child in ast.iter_child_nodes(node):
             name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else func
-            if isinstance(child, ast.Call) and ast.unparse(child.func) in _STDOUT_CALLS:
-                target = {k.arg: ast.unparse(k.value) for k in child.keywords}
-                if target.get("err") != "True" and target.get("file") != "sys.stderr":
-                    found.append((func, child.lineno, ast.unparse(child.func)))
-            elif isinstance(child, ast.Attribute) and ast.unparse(child) == "sys.stdout":
-                found.append((func, child.lineno, "sys.stdout"))
+            if isinstance(child, ast.Call):
+                called = _qualified(child.func, aliases)
+                kw = {k.arg: k.value for k in child.keywords}
+                to_stderr = (
+                    _qualified(kw["file"], aliases) == "sys.stderr" if "file" in kw
+                    else isinstance(kw.get("err"), ast.Constant) and kw["err"].value is True)
+                fd = child.args[0] if child.args else None
+                if (called in _STDOUT_CALLS and not to_stderr) or (
+                        called == "os.write" and isinstance(fd, ast.Constant) and fd.value == 1):
+                    found.append((func, child.lineno, ast.unparse(child)))
+            elif isinstance(child, (ast.Attribute, ast.Name)) and _qualified(child, aliases) in _STDOUT_NAMES:
+                found.append((func, child.lineno, ast.unparse(node)))
             visit(child, name)
 
-    visit(ast.parse(source), "<module>")
+    visit(tree, "<module>")
     return found
 
 
 def test_every_stdout_write_goes_through_emit():
     """D15b: a machine format reaches stdout only through cli._emit, which
-    cleans it on a terminal; the few other writes are listed with why they
-    are inert. A new print or echo to stdout fails here."""
+    cleans it on a terminal; the few other writes are pinned by their text
+    with why they are inert. A new or changed stdout write fails here."""
+    from collections import Counter
     from pathlib import Path
 
     import book_memex
 
     root = Path(book_memex.__file__).parent
-    stray = []
+    found, where = Counter(), {}
     for module in sorted(root.rglob("*.py")):
         rel = module.relative_to(root).as_posix()
-        for func, line, call in _stdout_writes(module.read_text(encoding="utf-8")):
-            if (rel, func) in _ALLOWED_STDOUT or (rel == "cli.py" and func == "_emit"):
-                continue
-            stray.append(f"{rel}:{line} {func}: {call}")
-    assert not stray, stray
-    # The guard sees what it is meant to see.
+        for func, line, text in _stdout_writes(module.read_text(encoding="utf-8")):
+            found[(rel, func, text)] += 1
+            where.setdefault((rel, func, text), f"{rel}:{line}")
+    expected = Counter(_EXPECTED_STDOUT)
+    unlisted = {where[k]: k for k in found - expected}
+    stale = sorted(expected - found)
+    assert not unlisted, f"stdout writes outside cli._emit: {unlisted}"
+    assert not stale, f"_EXPECTED_STDOUT names writes that are gone: {stale}"
+
+
+def test_stdout_guard_sees_every_form():
+    """The scan behind test_every_stdout_write_goes_through_emit."""
     assert _stdout_writes("def f():\n    print(1)\n    typer.echo(2, err=True)\n") == [
-        ("f", 2, "print")]
-    assert _stdout_writes("def g():\n    out = sys.stdout\n") == [("g", 2, "sys.stdout")]
+        ("f", 2, "print(1)")]
+    assert _stdout_writes("def g():\n    out = sys.stdout\n") == [
+        ("g", 2, "out = sys.stdout")]
+    # A second write in a function that has a pinned one is its own entry.
+    src = "def save_config():\n    print('saved')\n    print(f'repaired {path}')\n"
+    assert [t for _, _, t in _stdout_writes(src)] == ["print('saved')", "print(f'repaired {path}')"]
+    # Calls made through an import alias, and the other ways to reach fd 1.
+    forms = (
+        "from typer import echo\ndef f():\n    echo(x)\n",
+        "from click import secho as say\ndef f():\n    say(x)\n",
+        "from rich import print\ndef f():\n    print(x)\n",
+        "import rich\ndef f():\n    rich.print(x)\n",
+        "from pprint import pprint\ndef f():\n    pprint(x)\n",
+        "import os\ndef f():\n    os.write(1, b'x')\n",
+        "from sys import stdout\ndef f():\n    stdout.write(x)\n",
+        "import sys as s\ndef f():\n    s.stdout.buffer.write(x)\n",
+        "import sys\ndef f():\n    print(x, file=sys.stdout)\n",
+        "import typer\ndef f():\n    typer.echo(x, err=False)\n",
+    )
+    for src in forms:
+        assert [f for f, _, _ in _stdout_writes(src)][:1] == ["f"], src
+    # Writes to stderr are not stdout writes.
+    for src in (
+        "import sys\ndef f():\n    print(x, file=sys.stderr)\n",
+        "from sys import stderr\ndef f():\n    print(x, file=stderr)\n",
+        "from typer import echo\ndef f():\n    echo(x, err=True)\n",
+        "import os\ndef f():\n    os.write(2, b'x')\n",
+    ):
+        assert _stdout_writes(src) == [], src
+
+
+def test_every_rich_console_is_hardened():
+    """console.print / console.out reach the terminal raw on a console that
+    is not harden()-ed; every Console the package builds is."""
+    import ast
+    from pathlib import Path
+
+    import book_memex
+
+    def unhardened(source):
+        tree = ast.parse(source)
+        aliases = _import_aliases(tree)
+        hardened = {
+            id(call.args[0]) for call in ast.walk(tree)
+            if isinstance(call, ast.Call) and call.args
+            and (_qualified(call.func, aliases) or "").split(".")[-1] == "harden"
+        }
+        return [
+            node.lineno for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and _qualified(node.func, aliases) in {"rich.console.Console", "rich.get_console"}
+            and id(node) not in hardened
+        ]
+
+    root = Path(book_memex.__file__).parent
+    stray = [
+        f"{module.relative_to(root).as_posix()}:{line}"
+        for module in sorted(root.rglob("*.py"))
+        for line in unhardened(module.read_text(encoding="utf-8"))
+    ]
+    assert not stray, stray
+    assert unhardened("from rich.console import Console\nc = Console()\n") == [2]
+    assert unhardened("from rich.console import Console\nc = harden(Console())\n") == []
