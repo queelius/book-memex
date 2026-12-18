@@ -76,7 +76,7 @@ def test_repair_reindexes_a_legacy_library_and_resumes(lib, tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         lib2 = Library.open(path)
     try:
-        assert "book_memex.services.content_repair" in caplog.text
+        assert "book-memex lib repair-content" in caplog.text
         assert search_content(lib2.session, '"bravo"') == []
         assert len(pending_files(lib2.session)) == 2
 
@@ -305,15 +305,19 @@ def test_books_fts_follows_title_edits_and_deletes(lib):
 
 
 def test_the_open_warning_names_a_command_that_exists():
-    # The warning used to recommend `book-memex lib repair-content`, which
-    # no CLI defines. It now names the module entry point (REPAIR_COMMAND).
-    import importlib
+    # The warning once recommended `book-memex lib repair-content` before any
+    # CLI defined it (review F3). REPAIR_COMMAND names it now that it exists,
+    # and the module entry point stays as the same command.
+    from typer.main import get_command
 
-    from book_memex.services.content_repair import REPAIR_COMMAND
+    from book_memex.cli import app
+    from book_memex.services.content_repair import REPAIR_COMMAND, main
 
-    module = REPAIR_COMMAND.split()[2]
-    assert REPAIR_COMMAND.startswith("python -m ")
-    assert callable(importlib.import_module(module).main)
+    words = REPAIR_COMMAND.split()
+    assert words[:3] == ["book-memex", "lib", "repair-content"]
+    lib_group = get_command(app).commands["lib"]
+    assert "repair-content" in lib_group.commands
+    assert callable(main)
 
 
 def test_entry_point_status_repair_and_finalize(lib, tmp_path, capsys):

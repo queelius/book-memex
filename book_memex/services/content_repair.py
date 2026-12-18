@@ -24,13 +24,13 @@ snapshot, and needs every other connection closed (stop ``mcp``/``serve``).
 
 Run it from a shell (:data:`REPAIR_COMMAND`)::
 
-    python -m book_memex.services.content_repair LIBRARY [--limit N] [--force]
-    python -m book_memex.services.content_repair LIBRARY --status
-    python -m book_memex.services.content_repair LIBRARY --finalize
+    book-memex lib repair-content LIBRARY [--limit N] [--force]
+    book-memex lib repair-content LIBRARY --status
+    book-memex lib repair-content LIBRARY --finalize
 
-Use the interpreter of the environment book-memex is installed in. A
-``book-memex lib repair-content`` CLI command is meant to wrap the same
-functions; until it exists this module is the command, and every message
+``python -m book_memex.services.content_repair LIBRARY ...`` takes the same
+options and runs the same body (:func:`run_repair_command`), with the
+interpreter of the environment book-memex is installed in. Every message
 that recommends the repair names it through :data:`REPAIR_COMMAND`.
 """
 from __future__ import annotations
@@ -55,8 +55,8 @@ logger = logging.getLogger(__name__)
 LEGACY_TABLE = "text_chunks"
 
 #: The shell command that runs the repair (see the module doc). Messages
-#: name it through this constant, so wiring a CLI command changes one line.
-REPAIR_COMMAND = "python -m book_memex.services.content_repair <library>"
+#: name it through this constant.
+REPAIR_COMMAND = "book-memex lib repair-content <library>"
 
 #: Outcomes worth listing in the report (the file has no searchable text).
 PROBLEM_STATUSES = frozenset({"extractor_error", "missing_file", "no_text_layer"})
@@ -322,6 +322,52 @@ def warn_if_repair_needed(session: Session) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+def run_repair_command(
+    library_path: Path,
+    *,
+    status: bool = False,
+    finalize: bool = False,
+    force: bool = False,
+    limit: Optional[int] = None,
+    include_archived: bool = False,
+    open_library: Optional[Callable[[Path], Any]] = None,
+    progress: Optional[Callable[[int, int, File, Optional[IndexResult]], None]] = None,
+) -> Dict[str, Any]:
+    """Body of ``book-memex lib repair-content`` and of :func:`main`.
+
+    ``status`` reports coverage and pending files and changes nothing;
+    ``finalize`` drops ``text_chunks`` and VACUUMs (raises
+    :class:`RepairIncompleteError` while files are pending and
+    ``InsufficientSpaceError`` when space is short). Otherwise runs
+    :func:`repair_content` and adds ``pending`` to its report.
+    ``open_library(path)`` opens the library (default ``Library.open``; the
+    CLI passes its guarded opener). Returns the JSON-ready report.
+    """
+    if status and finalize:
+        raise ValueError("--status and --finalize cannot be combined")
+    library_path = Path(library_path)
+    if finalize:
+        return finalize_content_repair(library_path)
+
+    if open_library is None:
+        from book_memex.library_db import Library
+
+        open_library = Library.open
+    lib = open_library(library_path)
+    try:
+        if status:
+            return coverage(lib.session, include_archived=include_archived)
+        report = repair_content(
+            lib.session, library_path, force=force,
+            include_archived=include_archived, limit=limit, progress=progress,
+        )
+        out = report.as_dict()
+        out["pending"] = len(pending_files(lib.session, include_archived=include_archived))
+        return out
+    finally:
+        lib.close()
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Run the repair, report coverage or finalize; print a JSON report.
 
@@ -332,18 +378,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     import json
     import sys
 
+    from book_memex.db.heavy_migrations import InsufficientSpaceError
+
     parser = argparse.ArgumentParser(
         prog="python -m book_memex.services.content_repair",
         description="Rebuild the per-segment content index (book_content) of a "
                     "book-memex library, resumably; then drop the legacy text_chunks "
-                    "table with --finalize.",
+                    "table with --finalize. Same as `book-memex lib repair-content`.",
     )
     parser.add_argument("library", type=Path, help="library directory (holds library.db)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true",
                       help="report index coverage and pending files; change nothing")
     mode.add_argument("--finalize", action="store_true",
-                      help="drop text_chunks and VACUUM (stop serve and mcp-serve first; "
+                      help="drop text_chunks and VACUUM (stop serve and mcp first; "
                            "refuses while files are pending)")
     parser.add_argument("--force", action="store_true",
                         help="re-extract files that are already current")
@@ -358,39 +406,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: no library.db in {library_path}", file=sys.stderr)
         return 1
 
-    if args.finalize:
-        from book_memex.db.heavy_migrations import InsufficientSpaceError
+    def progress(done: int, total: int, _file: File, result) -> None:
+        if result is not None or done == total or done % 100 == 0:
+            print(f"\r{done}/{total} files", end="", file=sys.stderr, flush=True)
 
-        try:
-            out = finalize_content_repair(library_path)
-        except (RepairIncompleteError, InsufficientSpaceError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-        print(json.dumps(out, indent=2))
-        return 0
-
-    from book_memex.library_db import Library
-
-    lib = Library.open(library_path)
     try:
-        if args.status:
-            out = coverage(lib.session, include_archived=args.include_archived)
-        else:
-            def progress(done: int, total: int, _file: File, result) -> None:
-                if result is not None or done == total or done % 100 == 0:
-                    print(f"\r{done}/{total} files", end="", file=sys.stderr, flush=True)
-
-            report = repair_content(
-                lib.session, library_path, force=args.force,
-                include_archived=args.include_archived, limit=args.limit,
-                progress=progress,
-            )
-            print(file=sys.stderr)
-            out = report.as_dict()
-            out["pending"] = len(pending_files(lib.session,
-                                               include_archived=args.include_archived))
-    finally:
-        lib.close()
+        out = run_repair_command(
+            library_path, status=args.status, finalize=args.finalize,
+            force=args.force, limit=args.limit,
+            include_archived=args.include_archived, progress=progress,
+        )
+    except (RepairIncompleteError, InsufficientSpaceError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if not (args.status or args.finalize):
+        print(file=sys.stderr)
     print(json.dumps(out, indent=2))
     return 0
 

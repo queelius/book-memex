@@ -237,3 +237,39 @@ def test_reimporting_its_own_bundle_keeps_authored_data(lib, tmp_path):
         assert lib.session.query(Marginalia).one().content == "authored, then edited"
         book = lib.session.query(Book).one()
         assert (book.personal.rating, book.personal.reading_status) == (4, "read")
+
+
+# --- the exporter's side of the round trip (merge of tracks A and B) -------
+
+
+def test_exported_bundle_keeps_both_isbns_and_session_edit_times(lib, tmp_path):
+    from book_memex.exports.arkiv import export_arkiv
+
+    book = Book(unique_id="two-isbns", title="Two ISBNs")
+    book.identifiers = [Identifier(scheme="isbn", value="222"),
+                        Identifier(scheme="isbn", value="111")]
+    lib.session.add(book)
+    lib.session.flush()
+    lib.session.add(ReadingSession(book_id=book.id, start_time=datetime(2024, 1, 1, 10),
+                                   end_time=datetime(2024, 1, 1, 11), pages_read=3))
+    lib.session.commit()
+
+    out = tmp_path / "bundle"
+    export_arkiv(lib, out)
+    records = [json.loads(line) for line in (out / "records.jsonl").read_text().splitlines()]
+    book_rec = next(r for r in records if r.get("kind") == "book")
+    meta = book_rec.get("metadata", book_rec)
+    assert meta["identifiers"] == [{"scheme": "isbn", "value": "111"},
+                                   {"scheme": "isbn", "value": "222"}]
+    reading = next(r for r in records if r.get("kind") == "reading"
+                   or r.get("metadata", {}).get("kind") == "reading")
+    assert (reading.get("metadata", reading))["updated_at"]
+
+    other = Library.open(tmp_path / "other")
+    try:
+        import_arkiv(other, out)
+        values = sorted(i.value for i in other.session.query(Identifier).all())
+        assert values == ["111", "222"]
+        assert other.session.query(ReadingSession).count() == 1
+    finally:
+        other.close()

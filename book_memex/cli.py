@@ -330,7 +330,14 @@ def migrate(
                 snapshot = snapshot_before_migrate(library_path)
                 console.print(f"[cyan]Snapshot of library.db saved to {snapshot}[/cyan]")
             console.print(f"[cyan]Running migrations on {library_path}...[/cyan]")
-            results = run_all_migrations(library_path)
+            # The heavy steps (FTS rebuilds, backfills; db.heavy_migrations)
+            # take their own snapshot unless --no-backup, or unless the one
+            # above was just written.
+            results = run_all_migrations(
+                library_path,
+                snapshot=not no_backup and not pending,
+                on_snapshot=lambda p: console.print(f"[cyan]Snapshot of library.db saved to {p}[/cyan]"),
+            )
 
             applied = [name for name, was_applied in results.items() if was_applied]
 
@@ -348,6 +355,86 @@ def migrate(
         console.print(f"[red]Error during migration: {e}[/red]")
         logger.exception("Migration failed")
         raise typer.Exit(code=1)
+
+
+@lib_app.command("repair-content")
+def repair_content_cmd(
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
+    force: bool = typer.Option(False, "--force", help="Re-extract files that are already current"),
+    limit: Optional[int] = typer.Option(None, "--limit", min=1, help="Stop after this many extractions (run again to continue)"),
+    include_archived: bool = typer.Option(False, "--include-archived", help="Also index files of archived books"),
+    finalize: bool = typer.Option(False, "--finalize", help="Drop the legacy text_chunks table and VACUUM (after every file is indexed; stop mcp/serve first)"),
+    status_only: bool = typer.Option(False, "--status", help="Report coverage and pending files; change nothing"),
+):
+    """
+    Rebuild the per-segment content index, resumably (audit book-A-B2).
+
+    Re-extracts every live file whose index is missing or from an older
+    extractor, every format of every book, committing per file: stop it at
+    any time and run it again to continue. Files already current are
+    skipped (use --force to redo them). With --finalize, once nothing is
+    pending, the legacy text_chunks table is dropped and the database
+    VACUUMed, after a free-space check and a backup-API snapshot. Prints a
+    JSON report. `python -m book_memex.services.content_repair` is the
+    same command.
+    """
+    import json as _json
+    from .db.heavy_migrations import InsufficientSpaceError
+    from .services.content_repair import RepairIncompleteError, run_repair_command
+
+    if finalize and status_only:
+        err_console.print("[red]Error: --status and --finalize cannot be combined[/red]")
+        raise typer.Exit(code=1)
+    library_path = resolve_library_path(library_path)
+
+    def progress(done, total, file_row, result):
+        if result is not None:
+            err_console.print(f"[dim]{done}/{total} file {file_row.id} ({file_row.format}): {result.status}[/dim]")
+
+    opener = None
+    if finalize:
+        from .open_guard import NotALibraryError, ensure_library
+
+        try:
+            ensure_library(library_path)
+        except NotALibraryError as exc:
+            err_console.print(f"[red]Error: {exc}[/red]")
+            raise typer.Exit(code=1)
+    else:
+        opener = open_library
+    try:
+        out = run_repair_command(
+            library_path, status=status_only, finalize=finalize, force=force,
+            limit=limit, include_archived=include_archived,
+            open_library=opener, progress=progress,
+        )
+    except (RepairIncompleteError, InsufficientSpaceError) as exc:
+        err_console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    typer.echo(_json.dumps(out, indent=2))
+
+
+@lib_app.command("journal-mode")
+def journal_mode_cmd(
+    mode: str = typer.Argument(..., help="wal or delete"),
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
+):
+    """
+    Switch library.db between WAL and the rollback journal (opt-in).
+
+    WAL lets readers and one writer work at once and, with synchronous=NORMAL,
+    saves an fsync per commit; it leaves -wal/-shm files next to the database
+    while it is open. Run with no other process using the library.
+    """
+    from .db.heavy_migrations import set_journal_mode
+
+    library_path = resolve_library_path(library_path)
+    try:
+        got = set_journal_mode(library_path, mode)
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"journal_mode={got}")
 
 
 @lib_app.command()
@@ -4158,19 +4245,19 @@ def import_arkiv(
         False,
         "--merge",
         help=(
-            "Accepted for ecosystem parity; default insert path is "
-            "already duplicate-safe. Reserved for a future stricter "
-            "insert mode."
+            "Apply newer records over existing ones (last writer wins by "
+            "updated_at; empty fields never clear local values, links are "
+            "unioned, a local archive is never undone)."
         ),
     ),
 ):
     """Import an arkiv bundle into the library.
 
-    Books are inserted or skipped by ``unique_id``; existing rows are
-    left untouched (local tags, personal metadata, etc. survive).
-    Marginalia and reading sessions are inserted or skipped by UUID.
+    Books are inserted by ``unique_id``; existing rows keep their local
+    values (tags, personal metadata, etc. survive) unless --merge finds a
+    newer record. Marginalia and reading sessions are matched by UUID.
     Reading sessions whose parent book is not present locally are
-    reported as orphaned and skipped.
+    reported as orphaned and skipped. The import is one transaction.
     """
     from .services.arkiv_import import detect as detect_arkiv
 
@@ -4196,12 +4283,14 @@ def import_arkiv(
 
     console.print(
         f"[green]Books: {stats['books_added']} added, "
-        f"{stats['books_skipped_existing']} skipped (already present)[/green]"
+        f"{stats['books_skipped_existing']} already present"
+        f" ({stats.get('books_updated', 0)} updated)[/green]"
     )
     if stats["marginalia_seen"]:
         console.print(
             f"[green]Marginalia: {stats['marginalia_added']} added, "
-            f"{stats['marginalia_skipped_existing']} skipped[/green]"
+            f"{stats['marginalia_skipped_existing']} already present"
+            f" ({stats.get('marginalia_updated', 0)} updated)[/green]"
         )
     if stats["reading_seen"]:
         orphaned = stats["reading_orphaned"]
@@ -6488,12 +6577,12 @@ def reindex_content_cmd(
         books_processed = 0
         segments_written = 0
         for book in books_iter:
-            pf = book.primary_file
-            if pf is None:
+            # Every live file, every format (book-A-B18), in a stable order.
+            results = indexer.index_book(book)
+            if not results:
                 continue
-            result = indexer.index_file(pf)
             books_processed += 1
-            segments_written += result.segments_written
+            segments_written += sum(r.segments_written for r in results)
 
         typer.echo(
             f"books_processed={books_processed} segments_written={segments_written}"

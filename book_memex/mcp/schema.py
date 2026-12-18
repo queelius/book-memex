@@ -96,8 +96,8 @@ COLUMN_NOTES: Dict[tuple, Dict[str, Any]] = {
                                                 "empty | no_text_layer | extractor_error | "
                                                 "missing_file | unsupported_format; NULL "
                                                 "until indexed or until the content repair "
-                                                "(python -m book_memex.services."
-                                                "content_repair) reaches the file"},
+                                                "(book-memex lib repair-content) "
+                                                "reaches the file"},
     ("files", "content_index_version"): {"note": "extractor version of the last indexing"},
     ("book_aliases", "alias_unique_id"): {"note": "a merged-away book id; "
                                                  "book-memex://book/<alias_unique_id> resolves "

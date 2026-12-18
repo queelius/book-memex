@@ -69,7 +69,7 @@ SCHEMA: Dict[str, Any] = {
                 "subjects": "List of subject names.",
                 "series": "Series name, if any.",
                 "series_index": "Position in series (float).",
-                "identifiers": "Map of scheme -> value (e.g. isbn).",
+                "identifiers": "List of {scheme, value} (e.g. two ISBNs stay two entries). Importers also accept the older {scheme: value} map.",
                 "tags": "List of hierarchical tag paths.",
                 "created_at": "ISO 8601 timestamp.",
                 "updated_at": "ISO 8601 timestamp.",
@@ -116,6 +116,7 @@ SCHEMA: Dict[str, Any] = {
                 ),
                 "end_anchor": "Opaque position anchor at session end.",
                 "pages_read": "Integer pages read during session.",
+                "updated_at": "ISO 8601 timestamp of the last change (merge cursor).",
             },
         },
     },
@@ -309,9 +310,13 @@ class ArkivExporter:
                 "subjects": [s.name for s in book.subjects],
                 "series": book.series,
                 "series_index": book.series_index,
-                "identifiers": {
-                    i.scheme: i.value for i in book.identifiers
-                },
+                # A list, not a {scheme: value} map: a map kept one ISBN of
+                # two (audit 2026-12-17, book-A-B10). Sorted for a
+                # byte-reproducible bundle.
+                "identifiers": [
+                    {"scheme": i.scheme, "value": i.value}
+                    for i in sorted(book.identifiers, key=lambda i: (i.scheme, i.value, i.id))
+                ],
                 "tags": [t.full_path for t in book.tags] if book.tags else [],
                 "created_at": _iso(book.created_at),
                 "updated_at": _iso(book.updated_at),
@@ -364,6 +369,8 @@ class ArkivExporter:
                 "start_anchor": rs.start_anchor,
                 "end_anchor": rs.end_anchor,
                 "pages_read": rs.pages_read,
+                # Change cursor for `import arkiv --merge` (last writer wins).
+                "updated_at": _iso(rs.updated_at or rs.end_time or rs.start_time),
             }
 
 

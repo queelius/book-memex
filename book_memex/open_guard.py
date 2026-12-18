@@ -40,6 +40,7 @@ __all__ = [
     "InsufficientSpaceError",
     "MigrationPendingError",
     "BACKUP_DIR_NAME",
+    "SPACE_MARGIN_BYTES",
     "pending_migrations",
     "snapshot_before_migrate",
     "ensure_library",
@@ -51,8 +52,8 @@ __all__ = [
 #: Directory inside a library that holds pre-migration snapshots.
 BACKUP_DIR_NAME = "backups"
 
-# Head room on top of the database size before a snapshot is attempted.
-_SPACE_MARGIN_BYTES = 64 * 1024 * 1024
+#: Head room on top of the database size before a snapshot is attempted.
+SPACE_MARGIN_BYTES = 64 * 1024 * 1024
 
 
 class NotALibraryError(Exception):
@@ -149,7 +150,7 @@ def snapshot_before_migrate(library_path: Path, *, reason: str = "pre-migrate") 
     backup_dir.mkdir(exist_ok=True)
 
     _remove_stale_partials(backup_dir)
-    need = db_path.stat().st_size + _SPACE_MARGIN_BYTES
+    need = db_path.stat().st_size + SPACE_MARGIN_BYTES
     free = shutil.disk_usage(backup_dir).free
     if free < need:
         raise InsufficientSpaceError(

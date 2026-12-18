@@ -28,7 +28,6 @@ triggered by them.
 from __future__ import annotations
 
 import logging
-import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -36,22 +35,21 @@ from typing import Callable, Dict, List, Optional
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
+from ..open_guard import (  # noqa: F401 (re-exported)
+    BACKUP_DIR_NAME,
+    SPACE_MARGIN_BYTES,
+    InsufficientSpaceError,
+    snapshot_before_migrate,
+)
 from .change_cursor import CURSOR_STEP
 
 logger = logging.getLogger(__name__)
 
 TABLE = "heavy_migrations"
 
-#: Head room on top of the database size before a snapshot is attempted.
-SPACE_MARGIN_BYTES = 64 * 1024 * 1024
-
-#: Directory inside a library that holds pre-migration snapshots (the same
-#: directory the CLI's pre-migration snapshots use).
-BACKUP_DIR_NAME = "backups"
-
-
-class InsufficientSpaceError(Exception):
-    """Not enough free disk space for the pre-migration snapshot."""
+# SPACE_MARGIN_BYTES (head room on top of the database size), BACKUP_DIR_NAME
+# and InsufficientSpaceError are the open guard's, so the CLI's
+# pre-migration snapshot and this one are one implementation and one error.
 
 
 @dataclass(frozen=True)
@@ -290,30 +288,13 @@ def apply_on_fresh_library(engine: Engine) -> None:
 def snapshot_before_heavy(library_path: Path, *, reason: str = "pre-migrate") -> Path:
     """Backup-API snapshot of ``library.db`` into ``<library>/backups/``.
 
-    Checks free space first (database size plus a 64 MiB margin) and raises
-    :class:`InsufficientSpaceError` without writing when it is short.
+    The open guard's :func:`~book_memex.open_guard.snapshot_before_migrate`:
+    a free-space check first (database size plus a 64 MiB margin;
+    :class:`InsufficientSpaceError` without writing when it is short),
+    stale ``.partial`` copies removed, and the copy renamed into place only
+    when complete.
     """
-    from datetime import datetime, timezone
-    from ..exports.sqlite_snapshot import snapshot_sqlite
-
-    library_path = Path(library_path)
-    db_path = library_path / "library.db"
-    backup_dir = library_path / BACKUP_DIR_NAME
-    backup_dir.mkdir(exist_ok=True)
-    need = db_path.stat().st_size + SPACE_MARGIN_BYTES
-    free = shutil.disk_usage(backup_dir).free
-    if free < need:
-        raise InsufficientSpaceError(
-            f"a {reason} snapshot of library.db needs about {need // (1024 * 1024)} MiB "
-            f"free in {backup_dir}, but only {free // (1024 * 1024)} MiB is free"
-        )
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    dest = backup_dir / f"library.{reason}-{stamp}.db"
-    n = 2
-    while dest.exists():
-        dest = backup_dir / f"library.{reason}-{stamp}-{n}.db"
-        n += 1
-    return snapshot_sqlite(db_path, dest)
+    return snapshot_before_migrate(library_path, reason=reason)
 
 
 def run_heavy_migrations(

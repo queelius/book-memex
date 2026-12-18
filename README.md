@@ -210,18 +210,17 @@ mistaken for a backup.
   `<target>.bak-<timestamp>`, not deleted.
 - `lib migrate` applies pending schema steps. The heavy ones (rebuilding an
   FTS index, backfilling a column) never run when a library is opened; this
-  command runs them after a free-space check and a backup-API snapshot in
-  `<library>/backups/`. Until then everything keeps working on the older
-  schema.
+  command runs them after a free-space check and one backup-API snapshot in
+  `<library>/backups/` (`--no-backup` skips it). Until then everything keeps
+  working on the older schema.
 - A library that still keeps its passage index in the legacy `text_chunks`
-  table (opening it logs a warning) needs the content repair, run with the
-  Python of the environment book-memex is installed in:
-  `python -m book_memex.services.content_repair <library>`. It re-extracts
-  every file, can be stopped and rerun (`--limit N` for a bounded batch), and
-  skips files that are already current; `--status` reports what is pending.
+  table (opening it logs a warning) needs the content repair:
+  `book-memex lib repair-content <library>`. It re-extracts every file, can
+  be stopped and rerun (`--limit N` for a bounded batch), and skips files
+  that are already current; `--status` reports what is pending.
   `--finalize` then drops the legacy table and compacts the database (stop
-  `serve` and `mcp-serve` first). There is no `book-memex` subcommand for it
-  yet.
+  `serve` and `mcp` first). `python -m book_memex.services.content_repair`
+  is the same command.
 - `lib check --verify-hashes` re-reads every file and compares it with the
   hash stored at import. `lib check --identity` reports books whose id no
   longer matches the generator, and books that older imports may have
