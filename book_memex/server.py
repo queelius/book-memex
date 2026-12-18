@@ -6,7 +6,6 @@ Provides a REST API and web interface for managing ebook libraries.
 
 from pathlib import Path
 from typing import Optional, List
-import tempfile
 import shutil
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form, Query
