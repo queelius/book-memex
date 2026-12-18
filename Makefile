@@ -4,8 +4,8 @@
 help:
 	@echo "Available targets:"
 	@echo "  setup         - Create virtual environment and install all dependencies"
-	@echo "  install       - Install ebk package in current environment"
-	@echo "  install-dev   - Install ebk with development dependencies"
+	@echo "  install       - Install book-memex in the project venv"
+	@echo "  install-dev   - Install book-memex with development dependencies"
 	@echo "  test          - Run all tests"
 	@echo "  test-coverage - Run tests with coverage report"
 	@echo "  lint          - Run linting checks"
@@ -55,21 +55,20 @@ test-file: $(VENV)/bin/activate
 		$(VENV_PYTHON) -m pytest $(FILE) -v; \
 	fi
 
-# Run linting
+# Run linting (ruff and mypy are in the dev extra)
 lint: $(VENV)/bin/activate
-	$(VENV_PYTHON) -m flake8 book_memex/ tests/ --max-line-length=100 --exclude=$(VENV)
+	$(VENV_PYTHON) -m ruff check book_memex/ tests/
 	$(VENV_PYTHON) -m mypy book_memex/ --ignore-missing-imports
-	$(VENV_PYTHON) -m pylint book_memex/ --disable=C0114,C0115,C0116,R0903,R0913
 
 # Format code
 format: $(VENV)/bin/activate
 	$(VENV_PYTHON) -m black book_memex/ tests/
-	$(VENV_PYTHON) -m isort book_memex/ tests/
+	$(VENV_PYTHON) -m ruff check --select I --fix book_memex/ tests/
 
 # Check formatting without applying
 format-check: $(VENV)/bin/activate
 	$(VENV_PYTHON) -m black --check book_memex/ tests/
-	$(VENV_PYTHON) -m isort --check-only book_memex/ tests/
+	$(VENV_PYTHON) -m ruff check --select I book_memex/ tests/
 
 # Clean build artifacts
 clean:
@@ -106,13 +105,13 @@ upload-test: build
 
 # Run the CLI
 run: $(VENV)/bin/activate
-	$(VENV_PYTHON) -m book_memex $(ARGS)
+	$(VENV)/bin/book-memex $(ARGS)
 
 # Run specific CLI command
 book-memex: $(VENV)/bin/activate
-	@$(VENV_PYTHON) -m book_memex $(filter-out $@,$(MAKECMDGOALS))
+	@$(VENV)/bin/book-memex $(filter-out $@,$(MAKECMDGOALS))
 
-# Catch-all target to allow passing arguments to ebk
+# Catch-all target to allow passing arguments to book-memex
 %:
 	@:
 

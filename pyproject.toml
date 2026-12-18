@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "book-memex"
 version = "0.5.1"
 description = "book-memex - a lightweight, extensible tool for managing eBook metadata (renamed from ebk)"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Alex Towell", email = "lex@metafunctor.com"}
 ]
@@ -18,7 +19,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: End Users/Desktop",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
@@ -30,33 +30,33 @@ classifiers = [
 keywords = ["ebook", "metadata", "library", "books", "management", "calibre"]
 requires-python = ">=3.10"
 
-# Core dependencies: everything imported by `import book_memex` (the library
-# path). SQLAlchemy and BeautifulSoup are pulled in transitively by
-# library_db + content extraction, so they belong here, not in an extra.
+# Core dependencies: everything the library path (`book_memex.library_db`)
+# and the CLI import. pyproject.toml is the only packaging file; setup.py,
+# requirements-core.txt and environment.yml were removed in December 2026.
 dependencies = [
-    # Bundle I/O (write_bundle / iter_jsonl) for the arkiv exporter and importer.
-    "arkiv>=0.4",
+    # Bundle I/O (write_bundle / iter_jsonl) and arkiv.kit (bounded read-only
+    # SQL for `query sql` and the views {sql: ...} selector; test sentinels).
+    "arkiv>=0.4.2",
     "typer>=0.9.0",
     "rich>=13.0.0",
-    "lxml>=4.9.0",
-    "python-slugify>=8.0.0",
+    "lxml>=4.9.0",  # BeautifulSoup's "xml" parser (EPUB annotation extraction)
     "pyyaml>=6.0",
     "pypdf>=3.0.0",  # Modern PDF library
     "PyMuPDF>=1.23.0",  # For advanced PDF processing
     "ebooklib>=0.18",
     "Pillow>=10.0.0",
-    "jinja2>=3.0.0",
     "xmltodict>=0.13.0",
+    "httpx>=0.24.0",  # URL / OPDS / ISBN imports (CLI `import url|opds|isbn` and REST)
     "sqlalchemy>=2.0.0",  # core ORM (models, session, library_db)
     "beautifulsoup4>=4.12.0",  # HTML/EPUB content extraction
 ]
 
 [project.urls]
 Homepage = "https://github.com/queelius/book-memex"
-Documentation = "https://github.com/queelius/book-memex/wiki"
+Documentation = "https://queelius.github.io/book-memex/"
 Repository = "https://github.com/queelius/book-memex.git"
 Issues = "https://github.com/queelius/book-memex/issues"
-Changelog = "https://github.com/queelius/book-memex/blob/main/CHANGELOG.md"
+Changelog = "https://queelius.github.io/book-memex/about/changelog/"
 
 [project.scripts]
 book-memex = "book_memex.cli:app"
@@ -75,7 +75,7 @@ server = [
     "fastapi>=0.100.0",
     "python-multipart>=0.0.6",  # required for FastAPI form endpoints
     "uvicorn>=0.23.0",  # `book-memex serve` runs the app under uvicorn
-    "httpx>=0.24.0",  # URL / OPDS / ISBN imports (REST and CLI)
+    "jinja2>=3.0.0",  # starlette Jinja2Templates (reader and SPA templates)
 ]
 
 # Book-similarity utilities
@@ -89,7 +89,6 @@ dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-cov>=4.0.0",
-    "httpx>=0.24.0",  # starlette TestClient transport
     "black>=23.0.0",
     "ruff>=0.1.0",
     "mypy>=1.0.0",
@@ -120,8 +119,6 @@ exclude = ["tests*", "docs*", "examples*", "archive*"]
 
 [tool.setuptools.package-data]
 book_memex = [
-    "templates/**/*",
-    "static/**/*",
     "server/static/**/*",
     "server/templates/**/*",
     "exports/templates/**/*",

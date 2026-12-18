@@ -26,13 +26,14 @@ This installs two console scripts:
 
 ## Optional extras
 
-The core install covers the CLI, the Python API, import, and every exporter.
+The core install covers the CLI, the Python API, every import (including
+`import url`, `import opds` and `import isbn`, which use httpx), and every exporter.
 Some features need extra dependencies:
 
 | Extra | Installs | Needed for |
 |-------|----------|------------|
-| `server` | FastAPI, python-multipart | `book-memex serve` (REST API, OPDS catalog, browser reader) |
-| `mcp` | `mcp`, pydantic | `book-memex mcp-serve` |
+| `server` | FastAPI, python-multipart, uvicorn, Jinja2 | `book-memex serve` (REST API, OPDS catalog, browser reader) |
+| `mcp` | `mcp`, pydantic | `book-memex mcp` (alias `mcp-serve`) |
 | `similarity` | numpy, scikit-learn | `book-memex book similar` and `Library.find_similar()` |
 | `all` | `server` + `mcp` + `similarity` | everything above |
 | `dev` | pytest, coverage, black, ruff, mypy, pre-commit, plus `all` | running the test suite |
@@ -45,8 +46,9 @@ pip install -e ".[server,mcp,similarity]"
 pip install -e ".[dev]"
 ```
 
-`serve` itself also needs an ASGI server; if `uvicorn` is not already present in
-your environment, install it with `pip install uvicorn`.
+`pyproject.toml` is the only packaging file. The old `setup.py`,
+`requirements-core.txt` and conda `environment.yml` were removed in
+December 2026.
 
 ## Using the Makefile
 

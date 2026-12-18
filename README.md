@@ -79,7 +79,7 @@ pip install .
 
 ```bash
 pip install book-memex[mcp]    # MCP server (FastMCP)
-pip install book-memex[server] # `serve` web UI + reader; also needed by import url|opds|isbn
+pip install book-memex[server] # `serve` web UI, REST API, OPDS catalog and reader
 pip install book-memex[docs]   # documentation tooling
 pip install book-memex[dev]    # development + test dependencies
 pip install book-memex[all]    # everything
