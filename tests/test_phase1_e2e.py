@@ -61,13 +61,13 @@ def test_marginalia_roundtrip_rest_and_mcp(e2e_env):
     assert r.status_code == 204
 
     # Hidden from default MCP list
-    rows = list_marginalia_impl(lib.session, book_id=book.id)
+    rows = list_marginalia_impl(lib.session, book_id=book.id)["marginalia"]
     assert uuid not in {m["uuid"] for m in rows}
 
     # Visible with include_archived
     rows = list_marginalia_impl(
         lib.session, book_id=book.id, include_archived=True
-    )
+    )["marginalia"]
     assert uuid in {m["uuid"] for m in rows}
 
     # Restore via REST
@@ -75,7 +75,7 @@ def test_marginalia_roundtrip_rest_and_mcp(e2e_env):
     assert r.status_code == 200
 
     # Visible again
-    rows = list_marginalia_impl(lib.session, book_id=book.id)
+    rows = list_marginalia_impl(lib.session, book_id=book.id)["marginalia"]
     assert uuid in {m["uuid"] for m in rows}
 
     # Hard-delete via REST
@@ -108,7 +108,7 @@ def test_reading_session_and_progress_roundtrip(e2e_env):
     assert r.status_code == 200
 
     # Fetchable via MCP
-    sessions = list_reading_sessions_impl(lib.session, book_id=book.id)
+    sessions = list_reading_sessions_impl(lib.session, book_id=book.id)["reading_sessions"]
     assert rs_uuid in {s["uuid"] for s in sessions}
 
     prog = get_reading_progress_impl(lib.session, book_id=book.id)
@@ -123,7 +123,7 @@ def test_reading_session_and_progress_roundtrip(e2e_env):
     assert r.json()["end_time"] is not None
 
     # Session is now complete in MCP
-    s = next(s for s in list_reading_sessions_impl(lib.session, book_id=book.id)
+    s = next(s for s in list_reading_sessions_impl(lib.session, book_id=book.id)["reading_sessions"]
              if s["uuid"] == rs_uuid)
     assert s["end_time"] is not None
     assert s["end_anchor"] == {"cfi": "epubcfi(/6/4!/8)"}

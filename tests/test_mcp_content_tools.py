@@ -53,12 +53,15 @@ def test_get_segment_by_index(lib_indexed):
 
 def test_get_segments_paginated(lib_indexed):
     lib, book = lib_indexed
-    segs = get_segments_impl(lib.session, book_id=book.id, limit=2, offset=0)
+    page = get_segments_impl(lib.session, book_id=book.id, limit=2, offset=0)
+    segs = page["segments"]
     assert len(segs) == 2
     assert [s["segment_index"] for s in segs] == [0, 1]
+    assert page["has_more"] is True and page["next_offset"] == 2
     more = get_segments_impl(lib.session, book_id=book.id, limit=2, offset=2)
-    assert len(more) == 1
-    assert more[0]["segment_index"] == 2
+    assert len(more["segments"]) == 1
+    assert more["segments"][0]["segment_index"] == 2
+    assert more["has_more"] is False
 
 
 def test_search_rejects_empty_query(lib_indexed):

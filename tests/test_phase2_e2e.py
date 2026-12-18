@@ -35,7 +35,7 @@ def test_import_indexes_content_and_search(e2e_env):
     client, book, lib = e2e_env
 
     # 1. Content was indexed on import.
-    segs = get_segments_impl(lib.session, book_id=book.id)
+    segs = get_segments_impl(lib.session, book_id=book.id)["segments"]
     assert len(segs) == 3
     assert segs[0]["segment_type"] == "chapter"
 

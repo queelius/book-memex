@@ -41,18 +41,19 @@ def test_list_reading_sessions(lib_and_book):
     lib, book = lib_and_book
     start_reading_session_impl(lib.session, book_id=book.id)
     start_reading_session_impl(lib.session, book_id=book.id)
-    rows = list_reading_sessions_impl(lib.session, book_id=book.id)
-    assert len(rows) == 2
+    page = list_reading_sessions_impl(lib.session, book_id=book.id)
+    assert len(page["reading_sessions"]) == 2
+    assert page["has_more"] is False
 
 
 def test_soft_delete_and_restore_session(lib_and_book):
     lib, book = lib_and_book
     s = start_reading_session_impl(lib.session, book_id=book.id)
     delete_reading_session_impl(lib.session, uuid=s["uuid"])
-    rows = list_reading_sessions_impl(lib.session, book_id=book.id)
+    rows = list_reading_sessions_impl(lib.session, book_id=book.id)["reading_sessions"]
     assert s["uuid"] not in {r["uuid"] for r in rows}
     restore_reading_session_impl(lib.session, uuid=s["uuid"])
-    rows = list_reading_sessions_impl(lib.session, book_id=book.id)
+    rows = list_reading_sessions_impl(lib.session, book_id=book.id)["reading_sessions"]
     assert s["uuid"] in {r["uuid"] for r in rows}
 
 

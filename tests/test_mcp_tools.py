@@ -37,12 +37,12 @@ class TestGetSchema:
         )
         assert has_fk
 
-    def test_includes_relationships(self, lib):
+    def test_files_reference_books(self, lib):
+        """Contract C14 describes tables, not ORM relationships: joins show
+        up as foreign keys."""
         result = get_schema_impl(lib.session)
-        books = result["tables"]["books"]
-        assert "relationships" in books
-        rel_names = [r["name"] for r in books["relationships"]]
-        assert "authors" in rel_names or "files" in rel_names
+        fks = result["tables"]["files"]["foreign_keys"]
+        assert any(fk["table"] == "books" for fk in fks)
 
     def test_serializable(self, lib):
         result = get_schema_impl(lib.session)
@@ -360,13 +360,19 @@ class TestGetRecord:
         assert rec["uuid"] == rs["uuid"]
         assert rec["book_id"] == book.id
 
+    def test_get_record_missing_record_is_not_found(self, populated_library):
+        from book_memex.mcp.tools import get_record_impl
+
+        uri = "book-memex://book/does-not-exist"
+        assert get_record_impl(populated_library.session, uri=uri) == {
+            "status": "not_found", "uri": uri,
+        }
+
     def test_get_record_unknown_kind_raises(self, populated_library):
         from book_memex.mcp.tools import get_record_impl
 
-        with pytest.raises(LookupError):
-            get_record_impl(
-                populated_library.session, uri="book-memex://book/does-not-exist"
-            )
+        with pytest.raises(ValueError):
+            get_record_impl(populated_library.session, uri="book-memex://shelf/1")
 
     def test_list_marginalia_unattached(self, populated_library):
         from book_memex.mcp.tools import add_marginalia_impl, list_marginalia_impl
@@ -375,5 +381,5 @@ class TestGetRecord:
         add_marginalia_impl(
             populated_library.session, book_uris=[], content="collection-level note"
         )
-        rows = list_marginalia_impl(populated_library.session, book_id=None)
-        assert any(r["content"] == "collection-level note" for r in rows)
+        rows = list_marginalia_impl(populated_library.session, book_id=None)["marginalia"]
+        assert any(r["body"] == "collection-level note" for r in rows)

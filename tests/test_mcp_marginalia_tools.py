@@ -41,8 +41,9 @@ def test_list_marginalia(lib_and_book):
     lib, book = lib_and_book
     add_marginalia_impl(lib.session, book_uris=[book.uri], content="a")
     add_marginalia_impl(lib.session, book_uris=[book.uri], content="b")
-    rows = list_marginalia_impl(lib.session, book_id=book.id)
-    assert len(rows) == 2
+    page = list_marginalia_impl(lib.session, book_id=book.id)
+    assert len(page["marginalia"]) == 2
+    assert page["has_more"] is False
 
 
 def test_get_marginalia_by_uuid(lib_and_book):
@@ -67,11 +68,11 @@ def test_soft_delete_and_restore(lib_and_book):
     uuid = created["uuid"]
 
     delete_marginalia_impl(lib.session, uuid=uuid)
-    rows = list_marginalia_impl(lib.session, book_id=book.id)
+    rows = list_marginalia_impl(lib.session, book_id=book.id)["marginalia"]
     assert uuid not in {r["uuid"] for r in rows}
 
     restore_marginalia_impl(lib.session, uuid=uuid)
-    rows = list_marginalia_impl(lib.session, book_id=book.id)
+    rows = list_marginalia_impl(lib.session, book_id=book.id)["marginalia"]
     assert uuid in {r["uuid"] for r in rows}
 
 
