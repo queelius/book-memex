@@ -8,7 +8,9 @@ Two rules, both about values that come from the archive or its sources
   single-line field, bidi override, and no rich markup read out of it.
 * A machine format (JSON, BibTeX, YAML, markdown export) reaches stdout
   byte-exact: not through rich, which read ``[...]`` as markup and wrapped
-  long lines at 80 columns (a wrapped JSON string is invalid JSON).
+  long lines at 80 columns (a wrapped JSON string is invalid JSON). It
+  goes through ``cli._emit``, which shows it cleaned when stdout is a
+  terminal (D15b); ``-o`` files and pipes keep every byte.
 
 All fixtures are synthetic.
 """
@@ -190,6 +192,7 @@ MACHINE_COMMANDS = [
     ["book", "export", "{id}", "{path}", "-f", "opds"],
     ["book", "info", "{id}", "{path}", "--format", "json"],
     ["note", "export", "{id}", "{path}"],
+    ["note", "export", "{id}", "{path}", "-f", "json"],
     ["book", "review", "list", "{id}", "{path}", "--format", "markdown"],
     ["book", "review", "list", "{id}", "{path}", "--format", "json"],
     ["query", "sql", "SELECT title, publisher FROM books", "{path}", "--format", "json"],
@@ -784,3 +787,179 @@ def test_config_warnings_and_paths_are_inert(tmp_path, monkeypatch, capsys):
     assert out.count("x\ufffd[2J\ufffd\ufffd") == 3, out
     assert not RAW_CONTROL.search(out) and not BIDI.search(out)
     assert json.loads(path.read_text()) == config_module.EBKConfig().to_dict()
+
+
+# --- every stdout write goes through one function (D15b) -----------------------
+
+# The ASCII-only outputs (json.dumps with ensure_ascii): _emit leaves them
+# alone on a terminal and in a pipe alike, and json.loads gives the value
+# back. Checked by patching _on_terminal True and leaving it False (the
+# CliRunner's stdout is no terminal).
+
+
+def _piped_and_on_a_terminal(monkeypatch, argv, *, exit_code=0):
+    from book_memex import cli
+
+    piped = runner.invoke(app, argv)
+    assert piped.exit_code == exit_code, piped.output
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_on_terminal", lambda stream: True)
+        tty = runner.invoke(app, argv)
+    assert tty.exit_code == exit_code, tty.output
+    return piped.stdout, tty.stdout
+
+
+def _assert_ascii_and_unchanged(piped: str, tty: str) -> None:
+    assert piped.isascii(), piped
+    assert not RAW_CONTROL.search(piped) and not BIDI.search(piped)
+    assert tty == piped
+
+
+def test_book_similar_json_is_ascii_on_a_terminal_and_in_a_pipe(hostile_lib, monkeypatch):
+    from book_memex.library_db import Library as _Library
+
+    path, book_id = hostile_lib
+    # The TF-IDF scorer needs a larger corpus than two books; the output
+    # path is what is under test.
+    monkeypatch.setattr(
+        _Library, "find_similar",
+        lambda self, bid, **kw: [(b, 0.5) for b in self.get_all_books() if b.id != bid],
+    )
+    piped, tty = _piped_and_on_a_terminal(
+        monkeypatch, ["book", "similar", str(book_id), str(path), "--format", "json"])
+    _assert_ascii_and_unchanged(piped, tty)
+    [entry] = json.loads(piped)
+    assert entry["title"] == "Second " + HOSTILE
+
+
+@pytest.mark.parametrize("command", [["restore"], ["archive"], ["archive", "--hard", "-y"]])
+def test_record_json_echoes_a_hostile_uri_inert(hostile_lib, monkeypatch, command):
+    """The not-found report echoes the URI as given on the command line."""
+    path, _ = hostile_lib
+    uri = "book-memex://book/x" + HOSTILE.replace("\n", "")
+    piped, tty = _piped_and_on_a_terminal(
+        monkeypatch, [*command, uri, str(path), "--json"], exit_code=1)
+    _assert_ascii_and_unchanged(piped, tty)
+    assert json.loads(piped) == {"status": "not_found", "uri": uri}
+
+
+@pytest.mark.parametrize("command", [["archive"], ["restore"]])
+def test_record_json_result_is_ascii(hostile_lib, monkeypatch, command):
+    path, book_id = hostile_lib
+    lib = Library.open(path)
+    try:
+        uri = lib.get_book(book_id).uri
+    finally:
+        lib.close()
+    from book_memex import cli
+
+    with monkeypatch.context() as m:
+        m.setattr(cli, "_on_terminal", lambda stream: True)
+        tty = runner.invoke(app, [*command, uri, str(path), "--json"])
+    assert tty.exit_code == 0, tty.output
+    assert tty.stdout.isascii() and json.loads(tty.stdout)["uri"] == uri
+
+
+HOSTILE_REPORT = {
+    "files_total": 1,
+    "problems": [{"file_id": 1, "book_id": 1, "format": HOSTILE, "status": "missing_file"}],
+    "snapshot": "/backups/" + HOSTILE,
+}
+
+
+def test_lib_repair_content_report_is_ascii(hostile_lib, monkeypatch):
+    from book_memex.services import content_repair
+
+    path, _ = hostile_lib
+    monkeypatch.setattr(content_repair, "run_repair_command", lambda *a, **kw: HOSTILE_REPORT)
+    piped, tty = _piped_and_on_a_terminal(monkeypatch, ["lib", "repair-content", str(path)])
+    _assert_ascii_and_unchanged(piped, tty)
+    assert json.loads(piped) == HOSTILE_REPORT
+
+
+def test_content_repair_module_report_is_ascii(tmp_path, monkeypatch):
+    """`python -m book_memex.services.content_repair` prints its own report."""
+    import sys
+
+    from book_memex.services import content_repair
+
+    (tmp_path / "library.db").touch()
+    monkeypatch.setattr(content_repair, "run_repair_command", lambda *a, **kw: HOSTILE_REPORT)
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    outputs = []
+    for stream in (io.StringIO(), Tty()):
+        monkeypatch.setattr(sys, "stdout", stream)
+        assert content_repair.main([str(tmp_path), "--status"]) == 0
+        outputs.append(stream.getvalue())
+    piped, tty = outputs
+    _assert_ascii_and_unchanged(piped, tty)
+    assert json.loads(piped) == HOSTILE_REPORT
+
+
+def test_key_value_reports_pass_through_emit(hostile_lib, monkeypatch):
+    path, _ = hostile_lib
+    piped, tty = _piped_and_on_a_terminal(
+        monkeypatch, ["reindex-metadata", "--all", "--library-path", str(path)])
+    assert piped == tty == "books_reindexed=2\n"
+
+
+# Calls that write to stdout, by the name they are made through.
+_STDOUT_CALLS = {"print", "typer.echo", "click.echo", "typer.secho", "click.secho"}
+
+# Stdout writes outside cli._emit, each with why it is inert.
+_ALLOWED_STDOUT = {
+    # One-line notices; the path goes through clean() (D15).
+    ("config.py", "save_config"),
+    ("config.py", "ensure_config_exists"),
+    # json.dumps with ensure_ascii: test_content_repair_module_report_is_ascii.
+    ("services/content_repair.py", "main"),
+}
+
+
+def _stdout_writes(source: str):
+    """``(function, line, call)`` for each stdout write in ``source``: a
+    print or echo not sent to stderr, and every use of ``sys.stdout``."""
+    import ast
+
+    found = []
+
+    def visit(node, func):
+        for child in ast.iter_child_nodes(node):
+            name = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else func
+            if isinstance(child, ast.Call) and ast.unparse(child.func) in _STDOUT_CALLS:
+                target = {k.arg: ast.unparse(k.value) for k in child.keywords}
+                if target.get("err") != "True" and target.get("file") != "sys.stderr":
+                    found.append((func, child.lineno, ast.unparse(child.func)))
+            elif isinstance(child, ast.Attribute) and ast.unparse(child) == "sys.stdout":
+                found.append((func, child.lineno, "sys.stdout"))
+            visit(child, name)
+
+    visit(ast.parse(source), "<module>")
+    return found
+
+
+def test_every_stdout_write_goes_through_emit():
+    """D15b: a machine format reaches stdout only through cli._emit, which
+    cleans it on a terminal; the few other writes are listed with why they
+    are inert. A new print or echo to stdout fails here."""
+    from pathlib import Path
+
+    import book_memex
+
+    root = Path(book_memex.__file__).parent
+    stray = []
+    for module in sorted(root.rglob("*.py")):
+        rel = module.relative_to(root).as_posix()
+        for func, line, call in _stdout_writes(module.read_text(encoding="utf-8")):
+            if (rel, func) in _ALLOWED_STDOUT or (rel == "cli.py" and func == "_emit"):
+                continue
+            stray.append(f"{rel}:{line} {func}: {call}")
+    assert not stray, stray
+    # The guard sees what it is meant to see.
+    assert _stdout_writes("def f():\n    print(1)\n    typer.echo(2, err=True)\n") == [
+        ("f", 2, "print")]
+    assert _stdout_writes("def g():\n    out = sys.stdout\n") == [("g", 2, "sys.stdout")]

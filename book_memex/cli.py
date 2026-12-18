@@ -82,6 +82,12 @@ def _emit(text: str, *, end: str = "\n") -> None:
     escape nothing. There :func:`clean_block` shows each control as U+FFFD,
     keeping newlines and tabs; ``> file`` or ``-o`` gives the exact bytes
     (D15 review F3).
+
+    Every command output written to stdout goes through here, the
+    ASCII-only ones too (``json.dumps`` with ``ensure_ascii``, ``key=value``
+    counts), which it passes unchanged: one place to audit, and a later
+    ``ensure_ascii=False`` stays covered (D15b). Human-facing text goes
+    through the hardened ``console`` instead.
     """
     out = sys.stdout
     if _on_terminal(out):
@@ -486,7 +492,7 @@ def repair_content_cmd(
     except (RepairIncompleteError, InsufficientSpaceError) as exc:
         _print_unwrapped(exc, prefix="")
         raise typer.Exit(code=1)
-    typer.echo(_json.dumps(out, indent=2))
+    _emit(_json.dumps(out, indent=2))
 
 
 @lib_app.command("journal-mode")
@@ -6664,7 +6670,7 @@ def extract_cmd(
         from book_memex.services.content_indexer import ContentIndexer
         indexer = ContentIndexer(lib.session, library_path=lib.library_path)
         result = indexer.index_file(pf)
-        typer.echo(
+        _emit(
             f"status={result.status} "
             f"segments_written={result.segments_written} "
             f"extractor_version={result.extractor_version}"
@@ -6712,7 +6718,7 @@ def reindex_content_cmd(
             books_processed += 1
             segments_written += sum(r.segments_written for r in results)
 
-        typer.echo(
+        _emit(
             f"books_processed={books_processed} segments_written={segments_written}"
         )
     finally:
@@ -6750,7 +6756,7 @@ def reindex_metadata_cmd(
         for bid in ids:
             reindex_book_metadata(lib.session, bid)
         lib.session.commit()
-        typer.echo(f"books_reindexed={len(ids)}")
+        _emit(f"books_reindexed={len(ids)}")
     finally:
         lib.close()
 
@@ -6778,7 +6784,7 @@ def _open_record(lib, uri: str, json_out: bool):
     obj = T._lookup(lib.session, parsed.kind, parsed.id)
     if obj is None:
         if json_out:
-            typer.echo(json.dumps({"status": "not_found", "uri": uri}))
+            _emit(json.dumps({"status": "not_found", "uri": uri}))
         else:
             _print_unwrapped(f"no record with URI {uri!r}", out=err_console)
         raise typer.Exit(code=1)
@@ -6829,7 +6835,7 @@ def archive_record_cmd(
                 raise typer.Exit(code=1)
         result = T.archive_record_impl(lib.session, uri=uri, hard=hard, allow_hard=True)
         if json_out:
-            typer.echo(json.dumps(result))
+            _emit(json.dumps(result))
         elif hard:
             _print_unwrapped(f"Deleted {result['uri']}", style="green", prefix="")
         else:
@@ -6860,7 +6866,7 @@ def restore_record_cmd(
         _open_record(lib, uri, json_out)
         result = T.restore_record_impl(lib.session, uri=uri)
         if json_out:
-            typer.echo(json.dumps(result))
+            _emit(json.dumps(result))
         else:
             _print_unwrapped(f"Restored {result['uri']}", style="green", prefix="")
     finally:

@@ -435,6 +435,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             root.removeHandler(handler)
     if not (args.status or args.finalize):
         print(file=sys.stderr)
+    # ensure_ascii (the default) writes every control and non-ASCII
+    # character as \uXXXX: a file's format or a snapshot path is inert on a
+    # terminal, and a pipe gets the same bytes (D15b).
     print(json.dumps(out, indent=2))
     return 0
 
