@@ -33,7 +33,7 @@ from typing import Any, Dict, Iterable, Iterator
 
 import yaml
 from arkiv import bundle_format, records_to_jsonl, write_bundle
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from ..db.models import Book, Marginalia, ReadingSession
 from .projection import active_books_of, scope_for, session_is_active
@@ -290,9 +290,12 @@ class ArkivExporter:
         yield from self._iter_reading_sessions()
 
     def _iter_books(self) -> Iterable[Dict[str, Any]]:
+        # identifiers is a plain lazy load; batch it (audit book-A-P8: one
+        # query per book). authors, subjects and tags are selectin already.
         q = (
             self.session.query(Book)
             .filter(Book.archived_at.is_(None))
+            .options(selectinload(Book.identifiers))
             .order_by(Book.id.asc())
         )
         for book in q:
@@ -354,6 +357,7 @@ class ArkivExporter:
         q = (
             self.session.query(ReadingSession)
             .filter(ReadingSession.archived_at.is_(None))
+            .options(selectinload(ReadingSession.book))  # one query, not one per session
             .order_by(ReadingSession.id.asc())
         )
         for rs in q:
