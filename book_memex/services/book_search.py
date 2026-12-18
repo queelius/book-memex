@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from arkiv.kit.fts import fts_terms, quote_term
 
@@ -166,5 +166,14 @@ def search_books(
         raise
     if not ids:
         return []
-    books = {b.id: b for b in session.query(Book).filter(Book.id.in_(ids)).all()}
+    # Files and personal metadata feed every result summary (formats,
+    # status, rating): load them in one query each, not one per book
+    # (audit P8). Authors, subjects and tags are selectin on the model.
+    books = {
+        b.id: b
+        for b in session.query(Book)
+        .options(selectinload(Book.files), selectinload(Book.personal))
+        .filter(Book.id.in_(ids))
+        .all()
+    }
     return [books[i] for i in ids if i in books]

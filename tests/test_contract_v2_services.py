@@ -177,3 +177,40 @@ def test_scope_sql_matches_the_python_property(lib):
     assert by_sql == {n.uuid: n.scope for n in notes}
     only = list_marginalia_impl(library.session, scope="collection_note")["marginalia"]
     assert [m["id"] for m in only] == [notes[0].uuid]
+
+
+def test_search_books_loads_a_constant_number_of_queries(tmp_path):
+    """Result summaries read files and personal metadata; they load in one
+    query each, not one per book (audit P8, review plan item)."""
+    from sqlalchemy import event
+
+    from book_memex.db.models import Book, File, PersonalMetadata
+    from book_memex.mcp.tools import search_books_impl
+
+    def statements(n):
+        lib = Library.open(tmp_path / f"lib{n}")
+        try:
+            for i in range(n):
+                book = Book(unique_id=f"b{n}-{i}", title=f"Shared title {i}")
+                lib.session.add(book)
+                lib.session.flush()
+                lib.session.add(File(book_id=book.id, path=f"f{i}.txt", format="txt",
+                                     file_hash=f"h{n}-{i}", size_bytes=1))
+                lib.session.add(PersonalMetadata(book_id=book.id, rating=3))
+            lib.session.commit()
+            lib.session.expire_all()
+            seen = []
+            engine = lib.session.get_bind()
+            listener = lambda *a, **k: seen.append(a[2])  # noqa: E731
+            event.listen(engine, "before_cursor_execute", listener)
+            try:
+                out = search_books_impl(lib.session, query="Shared", limit=50)
+            finally:
+                event.remove(engine, "before_cursor_execute", listener)
+            assert len(out["books"]) == n
+            assert all(b["formats"] == ["txt"] and b["rating"] == 3 for b in out["books"])
+            return len(seen)
+        finally:
+            lib.close()
+
+    assert statements(3) == statements(12)
