@@ -65,20 +65,27 @@ def register(fmt: str, extractor: Extractor) -> None:
 
 def get_extractor(book_format: str) -> Extractor:
     """Return the registered extractor for a format. Raises ValueError if unknown."""
+    _install_default_extractors()
     ex = _REGISTRY.get(book_format.lower())
     if ex is None:
         raise ValueError(f"no extractor registered for format {book_format!r}")
     return ex
 
 
-# Lazy registration: extractors self-register on import.
+_defaults_installed = False
+
+
+# Lazy registration: the default extractors (and ebooklib, BeautifulSoup and
+# pypdf with them) load on the first get_extractor call, not on import
+# (audit book-A-P2). A format registered before that keeps its extractor.
 def _install_default_extractors() -> None:
+    global _defaults_installed
+    if _defaults_installed:
+        return
     from book_memex.services.content_extraction.epub import EpubExtractor
     from book_memex.services.content_extraction.pdf import PdfExtractor
     from book_memex.services.content_extraction.txt import TxtExtractor
-    register("epub", EpubExtractor())
-    register("pdf", PdfExtractor())
-    register("txt", TxtExtractor())
-
-
-_install_default_extractors()
+    for fmt, ex in (("epub", EpubExtractor()), ("pdf", PdfExtractor()), ("txt", TxtExtractor())):
+        if fmt not in _REGISTRY:
+            _REGISTRY[fmt] = ex
+    _defaults_installed = True

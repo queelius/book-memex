@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 import logging
 
-import pypdf
-import fitz  # PyMuPDF
-from ebooklib import epub
-from bs4 import BeautifulSoup
+# PyMuPDF, pypdf, ebooklib and BeautifulSoup are imported inside the
+# functions that use them: this module is also imported for
+# reindex_book_metadata by processes that never read a book file (audit
+# book-A-P2).
 
 from ..db.models import File, ExtractedText, BookContent
 from sqlalchemy.orm import Session
@@ -178,6 +178,8 @@ class TextExtractionService:
         Extract text from PDF using PyMuPDF (primary) with pypdf fallback.
         """
         try:
+            import fitz  # PyMuPDF
+
             # Try PyMuPDF first (better quality)
             doc = fitz.open(str(file_path))
             text = ""
@@ -192,6 +194,8 @@ class TextExtractionService:
             logger.warning(f"PyMuPDF extraction failed: {e}, trying pypdf")
 
         try:
+            import pypdf
+
             # Fallback to pypdf
             with open(file_path, 'rb') as f:
                 reader = pypdf.PdfReader(f)
@@ -208,6 +212,9 @@ class TextExtractionService:
     def _extract_epub_text(self, file_path: Path) -> str:
         """Extract text from EPUB file."""
         try:
+            from bs4 import BeautifulSoup
+            from ebooklib import epub
+
             book = epub.read_epub(str(file_path))
             text_parts = []
 
@@ -323,6 +330,8 @@ class TextExtractionService:
         """
         try:
             if file_path.suffix.lower() == '.pdf':
+                import fitz  # PyMuPDF
+
                 doc = fitz.open(str(file_path))
                 if 0 <= page_number < len(doc):
                     page_text = doc[page_number].get_text()

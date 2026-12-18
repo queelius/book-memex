@@ -15,7 +15,6 @@ import logging
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
-from PIL import Image
 
 from ..db.models import Book, Author, Subject, Identifier, File, Cover, PersonalMetadata
 from ..db.session import get_or_create
@@ -339,6 +338,8 @@ class ImportService:
                 thumb_path = self._create_thumbnail(cover_path, file.file_hash)
 
                 # Save cover record
+                from PIL import Image
+
                 img = Image.open(cover_path)
                 cover = Cover(
                     book_id=book.id,
@@ -428,6 +429,8 @@ class ImportService:
         thumb_path = self.library_root / 'covers' / 'thumbnails' / f"{file_hash}_thumb.jpg"
 
         try:
+            from PIL import Image
+
             img = Image.open(cover_path)
             img.thumbnail((200, 300))
             img.save(thumb_path, 'JPEG', quality=85)
