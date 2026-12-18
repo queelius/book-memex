@@ -150,6 +150,36 @@ def test_mcp_missing_store_is_one_stderr_line(tmp_path, monkeypatch, command, ma
     assert sorted(p.relative_to(root) for p in root.rglob("*")) == before
 
 
+@pytest.mark.parametrize("command", ["mcp", "mcp-serve"])
+@pytest.mark.parametrize("make", ["foreign", "garbage"])
+def test_mcp_refuses_a_library_db_that_is_not_a_library(tmp_path, monkeypatch, command, make):
+    """A library.db without a books table (somebody else's SQLite file) or
+    one that is not SQLite at all: one stderr line, exit 1, no JSON-RPC, and
+    the file is left byte for byte (closure review, D12 triage)."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    target = tmp_path / "lib"
+    target.mkdir()
+    db = target / "library.db"
+    if make == "foreign":
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+        conn.commit()
+        conn.close()
+    else:
+        db.write_bytes(b"not a database\n" * 64)
+    before = db.read_bytes()
+
+    r = runner.invoke(app, [command, str(target)])
+
+    assert r.exit_code == 1
+    assert r.stdout == ""
+    lines = [line for line in r.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1, r.stderr
+    assert "not a book-memex library" in lines[0] and str(db) in lines[0]
+    assert db.read_bytes() == before
+    assert sorted(p.name for p in target.iterdir()) == ["library.db"]
+
+
 def test_mcp_without_path_or_default_is_one_line(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -188,6 +218,9 @@ def test_mcp_hostile_path_stays_on_one_line_and_out_of_the_command(tmp_path, mon
     assert not list(tmp_path.glob("x*"))
 
 
+HOSTILE_ONE_LINE = HOSTILE.replace("\n", " ")
+
+
 def test_hostile_library_path_in_the_migrate_hint_is_shell_quoted(tmp_path, monkeypatch):
     """The one place a path must appear in a command: shlex-quoted, so it
     pastes back as exactly that path."""
@@ -195,7 +228,7 @@ def test_hostile_library_path_in_the_migrate_hint_is_shell_quoted(tmp_path, monk
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setattr(mcp_server, "run_server", lambda path: None)
-    lib = _new_library(tmp_path / HOSTILE)
+    lib = _new_library(tmp_path / HOSTILE_ONE_LINE)
     _drop_migration_record(lib)
 
     with pytest.raises(open_guard.MigrationPendingError) as exc:
@@ -206,6 +239,42 @@ def test_hostile_library_path_in_the_migrate_hint_is_shell_quoted(tmp_path, monk
     r = runner.invoke(app, ["mcp", str(lib)])
     assert r.exit_code == 1 and r.stdout == ""
     assert "book-memex lib migrate " + shlex.quote(str(lib)) in r.stderr
+    assert len([line for line in r.stderr.splitlines() if line.strip()]) == 1, r.stderr
+    assert not list(tmp_path.glob("pwned*"))
+
+
+def test_control_character_path_in_the_migrate_hint_uses_a_placeholder(tmp_path, monkeypatch):
+    """shlex.quote keeps a newline inside the quotes, which split the hint
+    over two stderr lines (closure review F3). Such a path is shown once with
+    repr and the command takes the `<library>` placeholder."""
+    import book_memex.mcp.server as mcp_server
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setattr(mcp_server, "run_server", lambda path: None)
+    lib = _new_library(tmp_path / HOSTILE)
+    _drop_migration_record(lib)
+
+    with pytest.raises(open_guard.MigrationPendingError) as exc:
+        open_guard.refuse_if_pending(lib)
+    assert _commands(str(exc.value)) == [open_guard.MIGRATE_COMMAND]
+    assert "\n" not in str(exc.value)
+
+    for command in ("mcp", "mcp-serve"):
+        r = runner.invoke(app, [command, str(lib)])
+        assert r.exit_code == 1 and r.stdout == ""
+        lines = [line for line in r.stderr.splitlines() if line.strip()]
+        assert len(lines) == 1, r.stderr
+        assert repr(str(lib)) in lines[0]
+        assert "`book-memex lib migrate <library>`" in lines[0]
+        _assert_no_value_in_commands(r.stderr, HOSTILE)
+    assert open_guard.pending_migrations(lib) == ["add_uri_columns"]
+    assert not list(tmp_path.glob("pwned*"))
+
+
+def test_snapshot_notice_keeps_a_control_character_path_on_one_line(tmp_path):
+    snap = tmp_path / "a\nb" / "backups" / "library.pre-migrate.db"
+    notice = open_guard.describe_snapshot(snap, ["add_uri_columns"])
+    assert "\n" not in notice and repr(str(snap)) in notice
 
 
 # ---------------------------------------------------------------------------

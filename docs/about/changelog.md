@@ -109,7 +109,8 @@ many of those commands have since been renamed or removed (see the
   before any JSON-RPC.
 - Messages never paste a path, id or URI into a suggested command: they use
   `<path>`, `<id>` and `<uri>` placeholders, and the one hint that must name a
-  path (`lib migrate`) shell-quotes it. `import calibre` and `import folder`
+  path (`lib migrate`) shell-quotes it, or uses `<library>` when the path
+  holds a control character, so the message stays on one line. `import calibre` and `import folder`
   named a command that does not exist (`book-memex init`).
 - `lib migrate` drops the unused `concepts`, `book_concepts` and
   `concept_relations` tables, only when all three are empty and after its

@@ -53,6 +53,8 @@ __all__ = [
     "describe_snapshot",
     "show_path",
     "CREATE_COMMAND",
+    "MIGRATE_COMMAND",
+    "migrate_command",
 ]
 
 #: Directory inside a library that holds pre-migration snapshots.
@@ -221,11 +223,27 @@ def ensure_library(library_path: Path) -> Path:
     return library_path
 
 
+#: The migrate command for a path that cannot be shown on one line.
+MIGRATE_COMMAND = "book-memex lib migrate <library>"
+
+
+def migrate_command(library_path: Path) -> str:
+    """``book-memex lib migrate <path>`` with the path shell-quoted, so it
+    pastes back as exactly that path; :data:`MIGRATE_COMMAND` (a literal
+    placeholder) when the path holds a control character, since a quoted
+    newline would still split the message across lines (closure review F3).
+    """
+    text = str(library_path)
+    if show_path(library_path) != text:
+        return MIGRATE_COMMAND
+    return f"book-memex lib migrate {shlex.quote(text)}"
+
+
 def refuse_if_pending(library_path: Path) -> None:
     """Raise :class:`MigrationPendingError` when a migration is pending.
 
-    The message names the command that applies it (with its snapshot), with
-    the path shell-quoted so the command can be pasted as it is.
+    The message is one line naming the command that applies it (with its
+    snapshot): see :func:`migrate_command`.
     """
     library_path = Path(library_path).expanduser()
     pending = pending_migrations(library_path)
@@ -233,7 +251,7 @@ def refuse_if_pending(library_path: Path) -> None:
         names = ", ".join(pending[:4]) + (" ..." if len(pending) > 4 else "")
         raise MigrationPendingError(
             f"schema migration pending in {show_path(library_path)} ({names}). Run "
-            f"`book-memex lib migrate {shlex.quote(str(library_path))}` first; it snapshots library.db "
+            f"`{migrate_command(library_path)}` first; it snapshots library.db "
             "to backups/ and then applies the migration."
         )
 
@@ -278,4 +296,4 @@ def open_existing(
 def describe_snapshot(snapshot: Path, pending: List[str]) -> str:
     """One-line notice for a pre-migration snapshot."""
     names = ", ".join(pending[:4]) + (" ..." if len(pending) > 4 else "")
-    return f"Schema migration pending ({names}); snapshot saved to {snapshot}"
+    return f"Schema migration pending ({names}); snapshot saved to {show_path(snapshot)}"
