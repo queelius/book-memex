@@ -74,8 +74,7 @@ def test_extractor_error_keeps_the_import(lib, tmp_path, monkeypatch):
     lib.session.expire_all()
     assert lib.session.query(Book).filter_by(title="Notes").count() == 1
     assert lib.session.query(File).count() == 1
-    # The half-written segment was rolled back with the savepoint (only the
-    # legacy full-text chunks written before indexing remain).
+    # The half-written segment was rolled back with the savepoint.
     assert lib.session.query(BookContent).filter_by(extractor_version="boom-v1").count() == 0
     assert lib.session.query(BookContent).filter_by(content="partial").count() == 0
 
@@ -84,7 +83,7 @@ def test_failed_import_adds_nothing_and_removes_the_copy(lib, tmp_path, monkeypa
     def fail(*args, **kwargs):
         raise RuntimeError("text extraction blew up")
 
-    monkeypatch.setattr(lib.import_service.text_service, "extract_and_chunk_all", fail)
+    monkeypatch.setattr(lib.import_service.text_service, "extract_full_text", fail)
     src = tmp_path / "notes.txt"
     src.write_text("some text " * 50)
 
@@ -101,7 +100,7 @@ def test_rollback_inside_import_is_reported_as_failure(lib, tmp_path, monkeypatc
     def rollback(file, session):
         session.rollback()
 
-    monkeypatch.setattr(lib.import_service.text_service, "extract_and_chunk_all", rollback)
+    monkeypatch.setattr(lib.import_service.text_service, "extract_full_text", rollback)
     src = tmp_path / "notes.txt"
     src.write_text("some text " * 50)
 

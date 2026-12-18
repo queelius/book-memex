@@ -10,9 +10,14 @@ live segment. Before 2026-12 only the segment's ``archived_at`` was checked,
 so text from soft-deleted books still surfaced in library-wide search (audit
 2026-12-17, book-A-B9 / book-B-B6).
 
-Snippets are built in Python because ``book_content_fts`` declares column
-names (``text``) that ``book_content`` does not have, so FTS5's ``snippet()``
-cannot read them (book-A-B5; the FTS rebuild is planned work).
+Snippets come from FTS5's ``snippet()`` once ``lib migrate`` has rebuilt
+``book_content_fts`` as ``(content, title)`` (heavy step
+``book_content_fts_columns``; audit book-A-B5, P4), so a hit no longer loads
+its whole segment. On a library still on the migration-12 table (columns
+``text, title, book_id, content_id``, which ``book_content`` does not have,
+so FTS5 cannot read a row back) they are built in Python from the segment
+text, as before. Both mark matches with ``<mark>`` and leave the text
+unescaped.
 """
 from __future__ import annotations
 
@@ -25,6 +30,9 @@ from sqlalchemy.orm import Session
 
 from ..core.uri import build_book_uri
 
+#: Words of context ``snippet()`` returns around a match (FTS5 caps it at 64).
+SNIPPET_TOKENS = 32
+
 _SELECT = """
     SELECT
         bc.id,
@@ -34,7 +42,7 @@ _SELECT = """
         bc.segment_index,
         bc.title,
         bc.anchor,
-        bc.content AS text_content,
+        {text_column},
         bm25(book_content_fts) AS rank
     FROM book_content_fts
     JOIN book_content bc ON bc.id = book_content_fts.rowid
@@ -50,17 +58,39 @@ ACTIVE_CONTENT_SQL = (
 )
 
 
-def content_search_sql(*, by_book: bool, include_archived: bool = False) -> str:
+_NATIVE_SNIPPET = (
+    "snippet(book_content_fts, 0, '<mark>', '</mark>', '...', "
+    f"{SNIPPET_TOKENS}) AS native_snippet"
+)
+_PYTHON_SNIPPET = "bc.content AS text_content"
+
+_FTS_CONTENT_COLUMN = re.compile(r"fts5\s*\(\s*content\s*,", re.IGNORECASE)
+
+
+def fts_has_content_column(session: Session) -> bool:
+    """True when ``book_content_fts`` is the rebuilt ``(content, title)``
+    table whose rows FTS5 can read back (``snippet()``, ``'rebuild'``)."""
+    row = session.execute(text(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='book_content_fts'"
+    )).fetchone()
+    return bool(row and row[0] and _FTS_CONTENT_COLUMN.search(row[0]))
+
+
+def content_search_sql(
+    *, by_book: bool, include_archived: bool = False, native_snippet: bool = False,
+) -> str:
     """The content-search SQL. Parameters: ``:q``, ``:limit``, ``:offset``,
     and ``:book_id`` when ``by_book``. Ties in rank break on the segment id,
-    so pages do not overlap."""
+    so pages do not overlap. ``native_snippet`` selects FTS5's ``snippet()``
+    instead of the segment text (only valid on the rebuilt table)."""
     clauses = []
     if not include_archived:
         clauses.append(ACTIVE_CONTENT_SQL)
     if by_book:
         clauses.append("f.book_id = :book_id")
     where = "".join(f"\n      AND {c}" for c in clauses)
-    return f"{_SELECT}{where}\n    ORDER BY rank, bc.id\n    LIMIT :limit OFFSET :offset\n"
+    select = _SELECT.format(text_column=_NATIVE_SNIPPET if native_snippet else _PYTHON_SNIPPET)
+    return f"{select}{where}\n    ORDER BY rank, bc.id\n    LIMIT :limit OFFSET :offset\n"
 
 
 def content_fragment(anchor: Any, segment_type: str) -> str:
@@ -156,7 +186,10 @@ def search_content(
     title, anchor, fragment, snippet, rank``. Archived books, files and
     segments are excluded unless ``include_archived``.
     """
-    sql = content_search_sql(by_book=book_id is not None, include_archived=include_archived)
+    native = fts_has_content_column(session)
+    sql = content_search_sql(
+        by_book=book_id is not None, include_archived=include_archived, native_snippet=native,
+    )
     params: Dict[str, Any] = {"q": fts_query, "limit": limit, "offset": offset}
     if book_id is not None:
         params["book_id"] = book_id
@@ -182,7 +215,8 @@ def search_content(
             "title": r.title,
             "anchor": anchor,
             "fragment": fragment,
-            "snippet": make_snippet(r.text_content or "", fts_query),
+            "snippet": (r.native_snippet or "") if native
+            else make_snippet(r.text_content or "", fts_query),
             "rank": float(r.rank),
         })
     return hits

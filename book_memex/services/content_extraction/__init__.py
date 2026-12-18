@@ -85,7 +85,10 @@ def _install_default_extractors() -> None:
     from book_memex.services.content_extraction.epub import EpubExtractor
     from book_memex.services.content_extraction.pdf import PdfExtractor
     from book_memex.services.content_extraction.txt import TxtExtractor
-    for fmt, ex in (("epub", EpubExtractor()), ("pdf", PdfExtractor()), ("txt", TxtExtractor())):
+    # TxtExtractor.supports() always accepted "md"; it was never registered
+    # for it, so Markdown files were left unindexed.
+    txt = TxtExtractor()
+    for fmt, ex in (("epub", EpubExtractor()), ("pdf", PdfExtractor()), ("txt", txt), ("md", txt)):
         if fmt not in _REGISTRY:
             _REGISTRY[fmt] = ex
     _defaults_installed = True

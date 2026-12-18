@@ -6,7 +6,7 @@ Handles extraction from PDF, EPUB, TXT, MD and stores in database with FTS index
 
 import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Optional
 import logging
 
 # PyMuPDF, pypdf, ebooklib and BeautifulSoup are imported inside the
@@ -14,7 +14,7 @@ import logging
 # reindex_book_metadata by processes that never read a book file (audit
 # book-A-P2).
 
-from ..db.models import File, ExtractedText, BookContent
+from ..db.models import File, ExtractedText
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 
@@ -66,7 +66,15 @@ def reindex_book_metadata(session: Session, book_id: int) -> None:
 
 
 class TextExtractionService:
-    """Service for extracting and chunking text from ebook files."""
+    """Full-text extraction (``extracted_texts`` and the ``books_fts``
+    extracted-text column).
+
+    Per-segment content (``book_content``) is written by
+    ``services.content_indexer`` for every file. The 500-word overlapping
+    ``chunk-legacy`` chunker that used to live here was removed in 2026-12
+    (audit book-A-B18, P3): its rows were deleted again for the primary file
+    and left behind for every other format.
+    """
 
     def __init__(self, library_root: Path):
         self.library_root = Path(library_root)
@@ -125,45 +133,6 @@ class TextExtractionService:
         except Exception as e:
             logger.error(f"Error extracting text from {file.path}: {e}")
             return None
-
-    def create_chunks(self, extracted: ExtractedText, file: File,
-                     session: Session, chunk_size: int = 500,
-                     overlap: int = 100) -> List[BookContent]:
-        """
-        Split extracted text into overlapping chunks for semantic search.
-
-        Args:
-            extracted: ExtractedText instance
-            file: File instance
-            session: Database session
-            chunk_size: Number of words per chunk
-            overlap: Number of overlapping words between chunks
-
-        Returns:
-            List of BookContent instances
-        """
-        text = extracted.content
-        words = text.split()
-
-        chunks = []
-        for i in range(0, len(words), chunk_size - overlap):
-            chunk_words = words[i:i + chunk_size]
-            chunk_text = ' '.join(chunk_words)
-
-            if len(chunk_text.strip()) < 50:  # Skip tiny chunks
-                continue
-
-            chunk = BookContent(
-                file_id=file.id,
-                segment_index=len(chunks),
-                content=chunk_text,
-                segment_type='chunk-legacy',
-            )
-            chunks.append(chunk)
-
-        session.add_all(chunks)
-        logger.info(f"Created {len(chunks)} chunks from {file.path}")
-        return chunks
 
     def _extract_plaintext(self, file_path: Path) -> str:
         """Extract text from plain text files."""
@@ -346,25 +315,3 @@ class TextExtractionService:
     def get_word_count(self, text: str) -> int:
         """Get word count from text."""
         return len(text.split())
-
-    def extract_and_chunk_all(self, file: File, session: Session,
-                              chunk_size: int = 500) -> Tuple[Optional[ExtractedText], List[BookContent]]:
-        """
-        Extract full text and create chunks in one operation.
-
-        Args:
-            file: File instance
-            session: Database session
-            chunk_size: Words per chunk
-
-        Returns:
-            Tuple of (ExtractedText, List[BookContent])
-        """
-        extracted = self.extract_full_text(file, session)
-
-        if not extracted:
-            return None, []
-
-        chunks = self.create_chunks(extracted, file, session, chunk_size)
-
-        return extracted, chunks

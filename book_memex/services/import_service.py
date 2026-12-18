@@ -191,17 +191,18 @@ class ImportService:
 
             # Extract text if needed
             if extract_text:
-                self.text_service.extract_and_chunk_all(file, self.session)
+                self.text_service.extract_full_text(file, self.session)
 
-                # Run the segment-level content indexer for the newly imported
-                # file. It works inside a SAVEPOINT and never commits or rolls
-                # back this transaction; a failure leaves the file unindexed.
+                # Index the segments of the file just added, whatever its
+                # format: every format of a book is indexed (book-A-B18;
+                # before 2026-12 only the primary file was, and a second
+                # format kept legacy 500-word chunks). The indexer works
+                # inside a SAVEPOINT and never commits or rolls back this
+                # transaction; a failure leaves the file unindexed.
                 try:
                     from book_memex.services.content_indexer import ContentIndexer
                     indexer = ContentIndexer(self.session, library_path=self.library_root)
-                    primary = book.primary_file
-                    if primary is not None:
-                        indexer.index_file(primary, commit=False)
+                    indexer.index_file(file, commit=False)
                 except Exception:
                     logger.exception(
                         "content indexing failed for book_id=%s; continuing import",

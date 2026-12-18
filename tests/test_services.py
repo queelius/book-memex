@@ -15,7 +15,7 @@ import ebooklib
 from book_memex.library_db import Library
 from book_memex.services.import_service import ImportService
 from book_memex.services.text_extraction import TextExtractionService
-from book_memex.db.models import Book, File, ExtractedText
+from book_memex.db.models import Book, File
 
 
 @pytest.fixture
@@ -295,68 +295,12 @@ class TestTextExtractionService:
         count = service.get_word_count(text)
         assert count == 7
 
-    def test_create_chunks(self, temp_library):
-        """Test creating text chunks."""
+    def test_legacy_chunker_is_gone(self, temp_library):
+        """The 500-word chunker wrote 'chunk-legacy' rows into book_content
+        next to the real segments on every import (audit book-A-B18, P3)."""
         service = temp_library.text_service
-
-        # Create long text
-        words = ["word"] * 1000
-        long_text = " ".join(words)
-
-        # Create a file and extracted text
-        test_file = temp_library.library_path / "test.txt"
-        test_file.write_text("Test")
-
-        book = temp_library.add_book(
-            test_file,
-            metadata={"title": "Test", "creators": ["Author"]},
-            extract_text=False
-        )
-
-        file = book.files[0]
-        extracted = ExtractedText(
-            file_id=file.id,
-            content=long_text,
-            content_hash=service._hash_text(long_text)
-        )
-        temp_library.session.add(extracted)
-        temp_library.session.flush()
-
-        chunks = service.create_chunks(extracted, file, temp_library.session, chunk_size=500, overlap=100)
-
-        assert len(chunks) > 1
-        assert all(chunk.file_id == file.id for chunk in chunks)
-        # has_embedding dropped in migration 11 per workspace convention
-        assert all(chunk.file_id == file.id for chunk in chunks)
-
-    def test_create_chunks_small_text(self, temp_library):
-        """Test chunking with small text."""
-        service = temp_library.text_service
-
-        short_text = "Short text"
-
-        test_file = temp_library.library_path / "test.txt"
-        test_file.write_text("Test")
-
-        book = temp_library.add_book(
-            test_file,
-            metadata={"title": "Test", "creators": ["Author"]},
-            extract_text=False
-        )
-
-        file = book.files[0]
-        extracted = ExtractedText(
-            file_id=file.id,
-            content=short_text,
-            content_hash=service._hash_text(short_text)
-        )
-        temp_library.session.add(extracted)
-        temp_library.session.flush()
-
-        chunks = service.create_chunks(extracted, file, temp_library.session)
-
-        # Short text should produce 0 chunks (below 50 char threshold)
-        assert len(chunks) == 0
+        assert not hasattr(service, "create_chunks")
+        assert not hasattr(service, "extract_and_chunk_all")
 
     def test_extract_full_text_unsupported_format(self, temp_library):
         """Test extraction with unsupported format."""
@@ -418,45 +362,37 @@ class TestTextExtractionService:
         result = service.extract_full_text(file, temp_library.session)
         assert result is None
 
-    def test_extract_and_chunk_all(self, temp_library):
-        """Test combined extraction and chunking."""
-        # Create a text file with enough content
-        test_file = temp_library.library_path / "test.txt"
-        test_file.write_text("This is a test book. " * 100)  # Make it long enough
+    def test_import_stores_full_text_and_segments_only(self, temp_library):
+        """Import extracts the full text once and indexes segments; no
+        legacy chunks are written."""
+        from book_memex.db.models import BookContent, ExtractedText as ET
 
+        test_file = temp_library.library_path / "test.txt"
+        test_file.write_text("This is a test book. " * 100)
         book = temp_library.add_book(
             test_file,
             metadata={"title": "Test Book", "creators": ["Test Author"]},
-            extract_text=False
+            extract_text=True,
         )
-
         file = book.files[0]
-        service = temp_library.text_service
-
-        extracted, chunks = service.extract_and_chunk_all(file, temp_library.session)
-
-        assert extracted is not None
+        extracted = temp_library.session.query(ET).filter_by(file_id=file.id).one()
         assert len(extracted.content) > 100
-        assert len(chunks) >= 1
+        segments = temp_library.session.query(BookContent).filter_by(file_id=file.id).all()
+        assert [s.segment_type for s in segments] == ["text"]
 
-    def test_extract_and_chunk_all_failure(self, temp_library):
-        """Test extract_and_chunk_all when extraction fails."""
+    def test_extract_full_text_too_short_stores_nothing(self, temp_library):
+        from book_memex.db.models import ExtractedText as ET
+
         test_file = temp_library.library_path / "test.txt"
-        test_file.write_text("x")  # Too short
-
+        test_file.write_text("x")
         book = temp_library.add_book(
             test_file,
             metadata={"title": "Test", "creators": ["Author"]},
             extract_text=False
         )
-
         file = book.files[0]
-        service = temp_library.text_service
-
-        extracted, chunks = service.extract_and_chunk_all(file, temp_library.session)
-
-        assert extracted is None
-        assert chunks == []
+        assert temp_library.text_service.extract_full_text(file, temp_library.session) is None
+        assert temp_library.session.query(ET).filter_by(file_id=file.id).count() == 0
 
 
 class TestCoverExtraction:

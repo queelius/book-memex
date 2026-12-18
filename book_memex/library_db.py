@@ -116,6 +116,14 @@ class Library:
         # tear each other's uncommitted writes.
         session = database.registry
 
+        # A library whose segments are still in the legacy text_chunks table
+        # needs `lib repair-content` (book-A-B2); opening never runs it.
+        from .services.content_repair import warn_if_repair_needed
+        warning = warn_if_repair_needed(session)
+        if warning:
+            logger.warning("%s: %s", library_path, warning)
+        session.rollback()  # end the read transaction the check opened
+
         logger.debug(f"Opened library at {library_path}")
         return cls(library_path, session, database)
 
