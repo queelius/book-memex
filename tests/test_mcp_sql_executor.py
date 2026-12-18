@@ -40,9 +40,16 @@ class TestReadOnlySQLExecutor:
         result = executor.execute("ATTACH DATABASE ':memory:' AS hack")
         assert "error" in result
 
-    def test_rejects_pragma(self, executor):
+    def test_rejects_pragma_writes_and_host_paths(self, executor):
+        for sql in ("PRAGMA user_version = 5", "PRAGMA journal_mode = DELETE",
+                    "PRAGMA writable_schema = 1", "PRAGMA database_list"):
+            assert "error" in executor.execute(sql), sql
+
+    def test_read_pragmas_are_admitted(self, executor):
+        """The arkiv kit admits schema-reading pragmas (contract C12)."""
         result = executor.execute("PRAGMA table_info(books)")
-        assert "error" in result
+        assert "error" not in result
+        assert "title" in [row[1] for row in result["rows"]]
 
     def test_fts_tables_are_queryable(self, executor):
         """FTS5 reads PRAGMA data_version when it opens a table; the
@@ -52,15 +59,16 @@ class TestReadOnlySQLExecutor:
             assert "error" not in result, (table, result)
             assert result["row_count"] == 0
 
-    def test_only_data_version_pragma_is_admitted(self):
+    def test_authorizer_admits_read_pragmas_only(self):
         import sqlite3
         from book_memex.mcp.sql_executor import _sqlite_authorizer
 
         ok, deny = sqlite3.SQLITE_OK, sqlite3.SQLITE_DENY
         assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, "data_version", None, "main", None) == ok
+        assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, "table_info", "books", "main", None) == ok
         assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, "data_version", "1", "main", None) == deny
-        for name in ("table_info", "journal_mode", "writable_schema", None):
-            assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, name, None, "main", None) == deny
+        for name in ("journal_mode", "writable_schema", None):
+            assert _sqlite_authorizer(sqlite3.SQLITE_PRAGMA, name, "1", "main", None) == deny
 
     def test_parameterized_query(self, executor):
         result = executor.execute(
