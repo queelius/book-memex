@@ -248,7 +248,8 @@ def create_mcp_server(
             "stays resolvable and restore_record undoes it. Returns {uri, "
             "archived_at}. hard=true deletes the rows permanently (a book's "
             "files stay on disk) and is refused unless the server was started "
-            "with BOOK_MEMEX_MCP_HARD_DELETE=1."
+            "with BOOK_MEMEX_MCP_HARD_DELETE=1, or when the URI names a book "
+            "merged into another (pass the survivor's own URI)."
         ),
         annotations=OVERWRITE,
     )

@@ -6760,6 +6760,11 @@ def archive_record_cmd(
     lib = open_library(resolve_library_path(library_path, out=err_console))
     try:
         parsed, obj = _open_record(lib, uri, json_out)
+        survivor = T.merged_into(parsed, obj) if hard else None
+        if survivor is not None:
+            # Before the prompt: with -y nothing else would show the redirect.
+            _print_unwrapped(T.alias_hard_delete_refusal(survivor), out=err_console)
+            raise typer.Exit(code=1)
         if hard and not yes:
             if not Confirm.ask(
                 f"Permanently delete this {parsed.kind} ({escape_markup(obj.uri)})? "

@@ -678,6 +678,28 @@ def hard_delete_refusal(kind: str) -> str:
     )
 
 
+def merged_into(parsed, obj) -> Optional[str]:
+    """The surviving book's URI when *parsed* names a merged-away book id
+    that :func:`_lookup` followed through ``book_aliases``, else None."""
+    if parsed.kind == "book" and obj.unique_id != parsed.id:
+        return obj.uri
+    return None
+
+
+def alias_hard_delete_refusal(canonical: str) -> str:
+    """The error text for a hard delete through a merged-away book URI.
+
+    Alias following is for reads (uri-scheme.md "Merged records"). The
+    survivor holds both books' files, notes and sessions, so a hard delete
+    must name it by its own URI. The canonical URI is shown with ``repr``
+    and is not part of a suggested command (closure D13)."""
+    return (
+        f"this URI names a book that was merged into {canonical!r}; a hard delete "
+        "only takes a book's own URI. Deleting the surviving book also deletes "
+        "everything merged into it. Nothing was deleted."
+    )
+
+
 def archive_record_impl(
     session: Session, *, uri: str, hard: bool = False, allow_hard: bool = False,
 ) -> Dict[str, Any]:
@@ -687,6 +709,9 @@ def archive_record_impl(
     *allow_hard*), ``{"uri", "deleted": true}`` after writing a tombstone.
     Archiving is idempotent: an archived record keeps its first
     ``archived_at``. A missing record returns the C13 not-found payload.
+    Archiving through a merged-away book URI archives the surviving book
+    (reversible; the result names it); a hard delete through one raises
+    ValueError and deletes nothing (closure review F1).
     """
     parsed = parse_uri(uri)
     obj = _lookup(session, parsed.kind, parsed.id)
@@ -696,6 +721,9 @@ def archive_record_impl(
     if hard:
         if not allow_hard:
             raise PermissionError(hard_delete_refusal(parsed.kind))
+        survivor = merged_into(parsed, obj)
+        if survivor is not None:
+            raise ValueError(alias_hard_delete_refusal(survivor))
         if parsed.kind == "book":
             from book_memex.services.book_lifecycle import hard_delete_book
 

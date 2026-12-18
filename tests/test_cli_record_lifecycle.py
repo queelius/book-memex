@@ -128,3 +128,85 @@ def test_hostile_uris_are_refused_without_echoing_them_into_a_command(seeded, ur
     # one line per message: the value is shown with repr, newline escaped
     assert len([line for line in r.stderr.splitlines() if line.strip()]) == 1, r.stderr
     assert not list(path.parent.glob("pwned*"))
+
+
+# ---------------------------------------------------------------------------
+# Merged-away book URIs (closure review F1)
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def merged(tmp_path):
+    """Book 'merged-away' merged into a survivor whose id holds a newline
+    (so the refusal must stay on one line)."""
+    path = tmp_path / "lib"
+    lib = Library.open(path)
+    survivor = Book(unique_id="survivor\nx", title="Kept")
+    away = Book(unique_id="merged-away", title="Merged")
+    lib.session.add_all([survivor, away])
+    lib.session.commit()
+    kept, _ = lib.merge_books(survivor.id, [away.id])
+    assert kept is not None
+    uris = {"survivor": survivor.uri, "alias": "book-memex://book/merged-away"}
+    lib.close()
+    return path, uris
+
+
+def _books(path):
+    lib = Library.open(path)
+    try:
+        return [b.unique_id for b in lib.session.query(Book).all()]
+    finally:
+        lib.close()
+
+
+@pytest.mark.parametrize("args, stdin", [(["-y"], None), ([], "y\n")])
+def test_hard_delete_through_a_merged_away_uri_is_refused(merged, args, stdin):
+    """The alias resolves to the survivor, which holds both books' files,
+    notes and sessions: deleting through it removed the survivor."""
+    path, uris = merged
+    r = runner.invoke(
+        app, ["archive", "--hard", *args, uris["alias"], str(path), "--json"], input=stdin,
+    )
+    assert r.exit_code == 1
+    assert r.stdout == ""
+    lines = [line for line in r.stderr.splitlines() if line.strip()]
+    assert len(lines) == 1, r.stderr
+    assert "merged into" in lines[0] and "Nothing was deleted" in lines[0]
+    assert repr(uris["survivor"]) in lines[0]
+    assert "Permanently delete" not in r.output  # refused before the prompt
+    assert _books(path) == ["survivor\nx"]
+    assert _tombstones(path) == []
+
+
+def test_mcp_hard_delete_through_a_merged_away_uri_is_refused(merged):
+    from book_memex.mcp.tools import archive_record_impl
+
+    path, uris = merged
+    lib = Library.open(path)
+    try:
+        with pytest.raises(PermissionError):  # the MCP gate still comes first
+            archive_record_impl(lib.session, uri=uris["alias"], hard=True, allow_hard=False)
+        with pytest.raises(ValueError, match="merged into"):
+            archive_record_impl(lib.session, uri=uris["alias"], hard=True, allow_hard=True)
+    finally:
+        lib.close()
+    assert _books(path) == ["survivor\nx"]
+
+
+def test_soft_archive_through_a_merged_away_uri_names_the_survivor(merged):
+    """Archiving is reversible, so it still follows the alias; the result
+    names the book it archived."""
+    path, uris = merged
+    r = runner.invoke(app, ["archive", uris["alias"], str(path), "--json"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout)["uri"] == uris["survivor"]
+    r = runner.invoke(app, ["restore", uris["alias"], str(path), "--json"])
+    assert json.loads(r.stdout) == {"uri": uris["survivor"], "archived_at": None}
+
+
+def test_hard_delete_through_the_survivors_own_uri_still_works(merged):
+    path, uris = merged
+    r = runner.invoke(app, ["archive", "--hard", "-y", uris["survivor"], str(path), "--json"])
+    assert r.exit_code == 0, r.output
+    assert json.loads(r.stdout) == {"uri": uris["survivor"], "deleted": True}
+    assert _books(path) == []

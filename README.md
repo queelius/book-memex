@@ -239,7 +239,10 @@ mistaken for a backup.
   a book, a note (`book-memex://marginalia/<uuid>`) or a reading session
   (`book-memex://reading/<uuid>`). `archive --hard <uri>` deletes it for good
   after a confirmation (`-y` skips it) and writes a tombstone. It is the
-  CLI's hard delete for notes and reading sessions.
+  CLI's hard delete for notes and reading sessions. The URI of a book merged
+  into another archives or restores the survivor (the output names it), but
+  `--hard` refuses it: the survivor holds both books' files and notes, so a
+  hard delete takes the survivor's own URI.
 - `book purge` needs at least one filter (`--no-files`, `--language`,
   `--unread`, `--max-rating`, ...). It is a dry run by default; `--execute`
   archives the matches, `--execute --hard` deletes them.
