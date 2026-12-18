@@ -33,24 +33,37 @@ Record kinds handled:
 
 Round-trip fidelity:
 
-- Books: identified by ``unique_id``. Duplicates are skipped; existing
-  rows are left untouched (local tags, personal metadata, etc. survive).
-  When a book record carries new authors / subjects / tags / identifiers
-  that are not on the existing row, they are merged in.
-- Marginalia: identified by uuid. UUID-stable round-trip.
+- Books: identified by ``unique_id`` (a merged-away id resolves to the
+  surviving book). Existing rows keep their local values (tags, personal
+  metadata, ...); new authors / subjects / tags / identifiers on the
+  record are added. Identifiers are read as a list of ``{scheme, value}``
+  (several ISBNs survive) or as the older ``{scheme: value}`` map, and
+  checked on ``(book, scheme, value)``: a book with two identifiers of one
+  scheme used to make the import crash (audit book-A-B10). Added and
+  changed books are written to ``books_fts`` (book-A-B11), and notes that
+  remembered a hard-deleted book's URI are re-linked to it (book-A-B15).
+- Marginalia: identified by uuid. A ``book_uris`` entry that names no
+  local book is kept in ``orphan_book_uris`` instead of being dropped.
 - Reading sessions: identified by uuid. Orphaned sessions (parent book
   missing locally) are skipped with a counter entry so the caller knows.
 
-``--merge`` vs default: duplicate-skipping is the baseline behaviour.
-``--merge`` is accepted for CLI parity with the rest of the ``*-memex``
-ecosystem and reserves the semantic for a future stricter-add mode.
+Default vs ``merge`` (memex contract C7, C21; audit book-A-B12). By
+default an existing record is left as it is. With ``merge`` the newer
+side wins, record by record: when the bundle's ``updated_at`` is later
+than the local one, the bundle's non-empty fields replace the local ones
+and its time becomes the record's ``updated_at``. Nothing is ever erased:
+an empty field in the bundle never clears a local value, book links are
+unioned, and a local ``archived_at`` is never cleared (a bundle can
+archive a note, not bring one back).
+
+The whole import is one transaction: an error rolls everything back.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from arkiv import iter_jsonl, peek_jsonl
 
@@ -162,72 +175,108 @@ def import_arkiv(
         Bundle path: directory, ``.zip``, ``.tar.gz``/``.tgz``, bare
         ``.jsonl``, or ``.jsonl.gz``.
     merge:
-        Reserved for CLI parity with the rest of the ``*-memex``
-        ecosystem. Currently a no-op because the insert path is already
-        duplicate-safe.
+        Apply newer bundle records over existing ones (see the module
+        doc). Without it existing records are left untouched.
 
     Returns
     -------
     dict
         ``{"books_seen": N, "books_added": N, "books_skipped_existing": N,
+           "books_updated": N,
            "marginalia_seen": N, "marginalia_added": N, "marginalia_skipped_existing": N,
+           "marginalia_updated": N, "marginalia_orphan_targets": N,
            "reading_seen": N, "reading_added": N, "reading_skipped_existing": N,
-           "reading_orphaned": N}``
+           "reading_updated": N, "reading_orphaned": N}``
 
-        ``reading_orphaned`` counts reading-session records whose parent
-        book is not present in the local archive (we don't synthesise
-        placeholder books for those).
+        ``*_skipped_existing`` counts records already present (updated
+        or not). ``reading_orphaned`` counts reading-session records whose
+        parent book is not present in the local archive (we don't
+        synthesise placeholder books for those).
     """
-    from sqlalchemy import select
-
-    from ..db.models import (
-        Author,
-        Book,
-        Identifier,
-        Marginalia,
-        ReadingSession,
-        Subject,
-        Tag,
-    )
-
     stats = {
         "books_seen": 0,
         "books_added": 0,
         "books_skipped_existing": 0,
+        "books_updated": 0,
         "marginalia_seen": 0,
         "marginalia_added": 0,
         "marginalia_skipped_existing": 0,
+        "marginalia_updated": 0,
+        "marginalia_orphan_targets": 0,
         "reading_seen": 0,
         "reading_added": 0,
         "reading_skipped_existing": 0,
+        "reading_updated": 0,
         "reading_orphaned": 0,
     }
 
     records = list(iter_jsonl(path, MEMBER))
     session = library.session
+    try:
+        _import_records(session, records, stats, merge=merge)
+        session.commit()
+    except BaseException:
+        session.rollback()
+        raise
+    return stats
 
-    # Pass 1: books. We buffer unique_id -> Book so subsequent marginalia
-    # and reading records can link to them without a second DB round-trip.
+
+_BOOK_FIELDS = ("title", "subtitle", "language", "publisher", "publication_date",
+                "description", "series", "series_index")
+_NOTE_FIELDS = ("content", "highlighted_text", "page_number", "position",
+                "category", "color", "pinned")
+_READING_FIELDS = ("start_anchor", "end_anchor", "pages_read")
+
+
+def _newer(incoming: Optional[datetime], local: Optional[datetime]) -> bool:
+    return incoming is not None and (local is None or incoming > local)
+
+
+def _import_records(session, records, stats: Dict[str, int], *, merge: bool) -> None:
+    from sqlalchemy import select
+
+    from ..db.models import Book, Marginalia, ReadingSession
+    from .book_lifecycle import relink_orphans
+    from .book_merge import resolve_alias
+    from .text_extraction import reindex_book_metadata
+
     uid_to_book: Dict[str, Book] = {}
+    touched_books: Dict[int, Book] = {}
 
+    def find_book(uid: Optional[str]) -> Optional[Book]:
+        if not uid:
+            return None
+        if uid not in uid_to_book:
+            book = session.execute(
+                select(Book).where(Book.unique_id == uid)
+            ).scalar_one_or_none() or resolve_alias(session, uid)
+            if book is None:
+                return None
+            uid_to_book[uid] = book
+        return uid_to_book[uid]
+
+    # Pass 1: books.
     for rec in records:
         if rec.get("kind") != "book":
             continue
         stats["books_seen"] += 1
-
         unique_id = rec.get("unique_id")
         if not unique_id:
             continue
 
-        existing = session.execute(
-            select(Book).where(Book.unique_id == unique_id)
-        ).scalar_one_or_none()
-
+        existing = find_book(unique_id)
         if existing is not None:
-            uid_to_book[unique_id] = existing
-            # Merge any new authors/subjects/tags/identifiers.
-            _merge_book_metadata(session, existing, rec)
             stats["books_skipped_existing"] += 1
+            incoming = _parse_timestamp(rec.get("updated_at"))
+            if merge and _newer(incoming, existing.updated_at):
+                for field in _BOOK_FIELDS:
+                    value = rec.get(field)
+                    if value not in (None, "") and getattr(existing, field) != value:
+                        setattr(existing, field, value)
+                existing.updated_at = incoming
+                stats["books_updated"] += 1
+            _merge_book_metadata(session, existing, rec)
+            touched_books[existing.id] = existing
             continue
 
         # Create a bare Book row from metadata only. The arkiv bundle
@@ -248,45 +297,57 @@ def import_arkiv(
         session.add(book)
         session.flush()  # populate book.id
         _merge_book_metadata(session, book, rec)
+        relink_orphans(session, book)
         uid_to_book[unique_id] = book
+        touched_books[book.id] = book
         stats["books_added"] += 1
 
     session.flush()
+    for book_id in touched_books:
+        reindex_book_metadata(session, book_id)
 
     # Pass 2: marginalia.
     for rec in records:
         if rec.get("kind") != "marginalia":
             continue
         stats["marginalia_seen"] += 1
-
         uuid = rec.get("uuid")
         if not uuid:
             continue
+
+        linked_books, orphan_uris = [], []
+        for uri in rec.get("book_uris") or rec.get("target_uris") or []:
+            uid = _unique_id_from_book_uri(uri)
+            if not uid:
+                continue
+            book = find_book(uid)
+            if book is None:
+                orphan_uris.append(f"book-memex://book/{uid}")
+            elif book not in linked_books:
+                linked_books.append(book)
+
+        created = _parse_timestamp(rec.get("created_at"))
+        updated = _parse_timestamp(rec.get("updated_at"))
+        archived = _parse_timestamp(rec.get("archived_at"))
 
         existing_m = session.execute(
             select(Marginalia).where(Marginalia.uuid == uuid)
         ).scalar_one_or_none()
         if existing_m is not None:
             stats["marginalia_skipped_existing"] += 1
+            if merge and _newer(updated or created, existing_m.updated_at or existing_m.created_at):
+                for field in _NOTE_FIELDS:
+                    if field in rec and rec[field] is not None and rec[field] != "":
+                        value = bool(rec[field]) if field == "pinned" else rec[field]
+                        setattr(existing_m, field, value)
+                for book in linked_books:
+                    if book not in existing_m.books:
+                        existing_m.books.append(book)
+                if archived is not None and existing_m.archived_at is None:
+                    existing_m.archived_at = archived
+                existing_m.updated_at = updated or created
+                stats["marginalia_updated"] += 1
             continue
-
-        # Link to any books we can resolve locally.
-        book_uris = rec.get("book_uris") or []
-        linked_books = []
-        for uri in book_uris:
-            uid = _unique_id_from_book_uri(uri)
-            if not uid:
-                continue
-            b = uid_to_book.get(uid)
-            if b is None:
-                # Maybe a book we didn't import this round — look up directly.
-                b = session.execute(
-                    select(Book).where(Book.unique_id == uid)
-                ).scalar_one_or_none()
-                if b is not None:
-                    uid_to_book[uid] = b
-            if b is not None:
-                linked_books.append(b)
 
         m = Marginalia(
             uuid=uuid,
@@ -297,18 +358,19 @@ def import_arkiv(
             category=rec.get("category"),
             color=rec.get("color"),
             pinned=bool(rec.get("pinned", False)),
+            orphan_book_uris=orphan_uris or None,
+            archived_at=archived,
         )
-        c = _parse_timestamp(rec.get("created_at"))
-        u = _parse_timestamp(rec.get("updated_at"))
-        if c is not None:
-            m.created_at = c
-        if u is not None:
-            m.updated_at = u
+        if created is not None:
+            m.created_at = created
+        if updated is not None:
+            m.updated_at = updated
         session.add(m)
         session.flush()
         for b in linked_books:
             m.books.append(b)
         stats["marginalia_added"] += 1
+        stats["marginalia_orphan_targets"] += len(orphan_uris)
 
     session.flush()
 
@@ -317,27 +379,30 @@ def import_arkiv(
         if rec.get("kind") != "reading":
             continue
         stats["reading_seen"] += 1
-
         uuid = rec.get("uuid")
         if not uuid:
             continue
 
+        start = _parse_timestamp(rec.get("start_time"))
+        end = _parse_timestamp(rec.get("end_time"))
+        updated = _parse_timestamp(rec.get("updated_at")) or end or start
         existing_rs = session.execute(
             select(ReadingSession).where(ReadingSession.uuid == uuid)
         ).scalar_one_or_none()
         if existing_rs is not None:
             stats["reading_skipped_existing"] += 1
+            local = existing_rs.updated_at or existing_rs.end_time or existing_rs.start_time
+            if merge and _newer(updated, local):
+                if end is not None:
+                    existing_rs.end_time = end
+                for field in _READING_FIELDS:
+                    if rec.get(field) is not None:
+                        setattr(existing_rs, field, rec[field])
+                existing_rs.updated_at = updated
+                stats["reading_updated"] += 1
             continue
 
-        book_uri = rec.get("book_uri")
-        uid = _unique_id_from_book_uri(book_uri)
-        book = uid_to_book.get(uid) if uid else None
-        if book is None and uid:
-            book = session.execute(
-                select(Book).where(Book.unique_id == uid)
-            ).scalar_one_or_none()
-            if book is not None:
-                uid_to_book[uid] = book
+        book = find_book(_unique_id_from_book_uri(rec.get("book_uri")))
         if book is None:
             # Reading session with no resolvable parent book: skip.
             stats["reading_orphaned"] += 1
@@ -346,17 +411,16 @@ def import_arkiv(
         rs = ReadingSession(
             uuid=uuid,
             book_id=book.id,
-            start_time=_parse_timestamp(rec.get("start_time")),
-            end_time=_parse_timestamp(rec.get("end_time")),
+            start_time=start,
+            end_time=end,
             start_anchor=rec.get("start_anchor"),
             end_anchor=rec.get("end_anchor"),
             pages_read=rec.get("pages_read"),
+            updated_at=updated,
         )
         session.add(rs)
         stats["reading_added"] += 1
-
-    session.commit()
-    return stats
+    session.flush()
 
 
 def _merge_book_metadata(session, book, rec: Dict[str, Any]) -> None:
@@ -419,16 +483,29 @@ def _merge_book_metadata(session, book, rec: Dict[str, Any]) -> None:
         if tag not in book.tags:
             book.tags.append(tag)
 
-    # Identifiers. Stored as {scheme: value}, not a Python object list.
-    # We upsert by (book_id, scheme).
-    for scheme, value in (rec.get("identifiers") or {}).items():
-        if not scheme or not value:
-            continue
-        existing = session.execute(
-            select(Identifier).where(
+    # Identifiers: a list of {scheme, value} (several per scheme survive)
+    # or the older {scheme: value} map. Added when (book, scheme, value) is
+    # new; existing ones are never changed (book-A-B10).
+    for scheme, value in _identifier_pairs(rec.get("identifiers")):
+        exists = session.execute(
+            select(Identifier.id).where(
                 Identifier.book_id == book.id,
                 Identifier.scheme == scheme,
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            session.add(Identifier(book_id=book.id, scheme=scheme, value=str(value)))
+                Identifier.value == value,
+            ).limit(1)
+        ).first()
+        if exists is None:
+            session.add(Identifier(book_id=book.id, scheme=scheme, value=value))
+            session.flush()
+
+
+def _identifier_pairs(raw: Any) -> List[Tuple[str, str]]:
+    """``(scheme, value)`` pairs from a list of ``{scheme, value}`` objects or
+    a ``{scheme: value}`` map; empty entries are dropped."""
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, list):
+        items = [(i.get("scheme"), i.get("value")) for i in raw if isinstance(i, dict)]
+    else:
+        return []
+    return [(str(s), str(v)) for s, v in items if s and v not in (None, "")]
