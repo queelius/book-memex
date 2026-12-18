@@ -12,6 +12,7 @@ from rich.progress import Progress
 from rich.prompt import Confirm
 from rich.traceback import install
 from rich.table import Table
+from rich.markup import escape as escape_markup
 
 # Initialize Rich Traceback for better error messages
 install(show_locals=True)
@@ -94,6 +95,13 @@ def resolve_library_path(library_path: Optional[Path]) -> Path:
         raise typer.Exit(code=1)
 
     return library_path
+
+
+def preload_books(session, books):
+    """Batch-load the relationships serializers touch (book-B-P1)."""
+    from .eager import preload_books as _preload
+
+    return _preload(session, books)
 
 
 def open_library(library_path: Path, *, create: bool = False, echo: bool = False):
@@ -1813,7 +1821,7 @@ def list_books(
             total = query.count()
 
             query = query.order_by('title').limit(limit).offset(offset)
-            books = query.all()
+            books = preload_books(lib.session, query.all())
 
         if not books:
             console.print("[yellow]No archived books[/yellow]" if archived else "[yellow]No books found[/yellow]")
@@ -2638,13 +2646,15 @@ def book_bulk_edit(
 
         elif view_name:
             # Get books from view
+            # ViewService takes only a session and has no evaluate_view
+            # (the old call raised TypeError, so --view never worked).
             from .views.service import ViewService
-            view_service = ViewService(lib.session, lib.library_path)
-            book_ids = view_service.evaluate_view(view_name)
-            for book_id in book_ids:
-                book = lib.get_book(book_id)
-                if book:
-                    selected_books.append(book)
+            try:
+                selected_books = ViewService(lib.session).books(view_name)
+            except ValueError as e:
+                console.print(f"[red]Error: {escape_markup(str(e))}[/red]")
+                lib.close()
+                raise typer.Exit(code=1)
 
         if not selected_books:
             console.print("[yellow]No books selected[/yellow]")
@@ -3435,7 +3445,7 @@ def export_json(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
 
         export_data = {
             "exported_at": datetime.now().isoformat(),
@@ -3532,7 +3542,7 @@ def export_csv(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
 
         # Write CSV file
         with open(output_file, 'w', newline='', encoding='utf-8') as f:
@@ -3662,7 +3672,7 @@ def export_html(
             if min_rating:
                 query = query.filter_by_rating(min_rating)
 
-            books = query.all()
+            books = preload_books(lib.session, query.all())
 
         # Filter out books without files if requested
         if has_files:
@@ -3726,13 +3736,15 @@ def export_html(
         views_svc = ViewService(lib.session)
         all_views = views_svc.list(include_builtin=True)
 
-        # Build book_ids for each view based on current books
+        # Build book_ids for each view based on current books. Each view is
+        # one ordered id query in SQL; no books are loaded (book-B-P5).
         book_ids_set = {b.id for b in books}
         views_data = []
         for v in all_views:
             try:
-                view_books = views_svc.evaluate(v['name'])
-                view_book_ids = [tb.book.id for tb in view_books if tb.book.id in book_ids_set]
+                view_book_ids = [
+                    bid for bid in views_svc.evaluate_ids(v['name']) if bid in book_ids_set
+                ]
                 if view_book_ids:  # Only include views with matching books
                     views_data.append({
                         'name': v['name'],
@@ -3838,7 +3850,7 @@ def export_opds(
             if min_rating:
                 query = query.filter_by_rating(min_rating)
 
-            books = query.all()
+            books = preload_books(lib.session, query.all())
 
         # Filter out books without files if requested
         if has_files:
@@ -3923,7 +3935,7 @@ def export_goodreads(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' to Goodreads format ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to Goodreads format...[/blue]")
 
         export_svc = ExportService(lib.session, library_path)
@@ -3985,7 +3997,7 @@ def export_calibre(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' to Calibre format ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to Calibre format...[/blue]")
 
         export_svc = ExportService(lib.session, library_path)
@@ -4212,7 +4224,7 @@ def export_echo(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' to ECHO format ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to ECHO format...[/blue]")
 
         # Convert books to entry dicts for the exporter

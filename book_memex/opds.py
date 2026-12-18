@@ -149,6 +149,14 @@ def build_entry(book: Book, base_url: str) -> str:
   </entry>"""
 
 
+def build_entries(lib: "Library", books, base_url: str) -> str:
+    """Entries for a page of books, with their files and covers batch-loaded
+    (one query per relationship instead of two per book, book-B-P1)."""
+    from .eager import preload_books
+
+    return "".join(build_entry(book, base_url) for book in preload_books(lib.session, books))
+
+
 def build_feed(
     id: str,
     title: str,
@@ -313,7 +321,7 @@ async def opds_all_books(
     total = lib.query().count()
     books = lib.query().order_by('title').limit(limit).offset(offset).all()
 
-    entries = "".join(build_entry(book, base_url) for book in books)
+    entries = build_entries(lib, books, base_url)
 
     # Pagination links
     links = ""
@@ -346,7 +354,7 @@ async def opds_recent(
     lib = get_library()
 
     books = lib.query().order_by('created_at', desc=True).limit(limit).all()
-    entries = "".join(build_entry(book, base_url) for book in books)
+    entries = build_entries(lib, books, base_url)
 
     feed = build_feed(
         id="urn:ebk:recent",
@@ -373,7 +381,7 @@ async def opds_search(
     offset = (page - 1) * limit
     books = lib.search(q, limit=limit, offset=offset)
 
-    entries = "".join(build_entry(book, base_url) for book in books)
+    entries = build_entries(lib, books, base_url)
 
     # Pagination links
     links = ""
@@ -475,7 +483,7 @@ async def opds_author_books(
     total = q.count()
     books = q.order_by(Book.title, Book.id).offset(offset).limit(limit).all()
 
-    entries = "".join(build_entry(book, base_url) for book in books)
+    entries = build_entries(lib, books, base_url)
 
     # Pagination links
     links = ""
@@ -576,7 +584,7 @@ async def opds_subject_books(
     total = q.count()
     books = q.order_by(Book.title, Book.id).offset(offset).limit(limit).all()
 
-    entries = "".join(build_entry(book, base_url) for book in books)
+    entries = build_entries(lib, books, base_url)
 
     # Pagination links
     links = ""
@@ -653,7 +661,7 @@ async def opds_language_books(
     total = lib.query().filter_by_language(lang).count()
     books = lib.query().filter_by_language(lang).order_by('title').limit(limit).offset(offset).all()
 
-    entries = "".join(build_entry(book, base_url) for book in books)
+    entries = build_entries(lib, books, base_url)
 
     # Pagination links
     links = ""

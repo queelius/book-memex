@@ -224,6 +224,29 @@ class ViewService:
         # User-defined view
         return self.evaluator.evaluate_view(name)
 
+    def evaluate_page(
+        self, name: str, *, limit: Optional[int] = None, offset: int = 0,
+    ) -> Tuple[List[TransformedBook], int]:
+        """One page of a view, ``(books, total)``, with LIMIT/OFFSET in SQL.
+
+        Handles built-in and user-defined views; a user view's cached count
+        is refreshed from the total.
+        """
+        if is_builtin_view(name):
+            return self.evaluator.evaluate_page(
+                get_builtin_view(name), limit=limit, offset=offset, view_name=name,
+            )
+        return self.evaluator.evaluate_view_page(name, limit=limit, offset=offset)
+
+    def evaluate_ids(self, name: str) -> List[int]:
+        """Ordered book ids of a view, without loading books."""
+        if is_builtin_view(name):
+            return self.evaluator.evaluate_ids(get_builtin_view(name), name)
+        view = self.get(name)
+        if not view:
+            raise ValueError(f"View '{name}' not found")
+        return self.evaluator.evaluate_ids(view.definition, name)
+
     def count(self, name: str) -> int:
         """Get the book count for a view."""
         if is_builtin_view(name):

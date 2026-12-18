@@ -27,6 +27,7 @@ from .services.reading_session_service import ReadingSessionService
 from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
 from .exports.html_safety import json_for_script
+from .eager import preload_books
 from . import remote_import
 from .web_security import GuardConfig, LocalRequestGuard, LOOPBACK_NAMES, is_loopback_host
 from . import opds
@@ -569,7 +570,7 @@ async def list_books(
 
     # Apply pagination AFTER all filters and sorting
     query = query.limit(limit).offset(offset)
-    books = query.all()
+    books = preload_books(lib.session, query.all())
 
     # Convert to paginated response format
     return PaginatedBooksResponse(
@@ -1401,18 +1402,16 @@ async def get_view_books(
     limit: int = Query(50, ge=1, le=1000),
     offset: int = Query(0, ge=0)
 ):
-    """Get books in a view with pagination."""
+    """Get books in a view with pagination (LIMIT/OFFSET run in SQL, book-B-P2)."""
     from .views import ViewService
     lib = get_library()
     svc = ViewService(lib.session)
 
     try:
-        transformed = svc.evaluate(view_name)
+        page, total = svc.evaluate_page(view_name, limit=limit, offset=offset)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    total = len(transformed)
-    page = transformed[offset:offset + limit]
     books = [tb.book for tb in page]
 
     return PaginatedBooksResponse(
