@@ -60,7 +60,7 @@ Issues = "https://github.com/queelius/book-memex/issues"
 Changelog = "https://queelius.github.io/book-memex/about/changelog/"
 
 [project.scripts]
-book-memex = "book_memex.cli:app"
+book-memex = "book_memex.cli:run"
 ebk = "book_memex._ebk_alias:main"
 
 [project.optional-dependencies]

@@ -6,7 +6,7 @@ This alias is scheduled for removal in the release after v1.
 import sys
 import warnings
 
-from book_memex.cli import app
+from book_memex.cli import run
 
 
 def main():
@@ -21,4 +21,4 @@ def main():
         "[DEPRECATED] `ebk` is now `book-memex`. Use `book-memex` going forward.",
         file=sys.stderr,
     )
-    app()
+    run()

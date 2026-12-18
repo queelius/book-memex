@@ -17,10 +17,14 @@ rich strips just BEL, BS, VT, FF and CR.
 * :func:`safe` is :func:`clean` plus rich markup escaping: use it for
   every value placed in a string that rich parses (``console.print``,
   table cells and titles, progress descriptions, ``Confirm.ask``).
+* :func:`clean_block` is for several lines that are not a body (a
+  traceback, a log record, a machine format shown on a terminal): every
+  control and bidi control is replaced, newlines and tabs are kept.
 * :func:`harden` is a backstop for the CLI's consoles: whatever reaches
   them (a missed site, an exception message in a traceback, a log line)
   has its C0, DEL and C1 controls replaced. It cannot tell a single-line
-  field from a body, so newlines and bidi are the call sites' job.
+  field from a body, so newlines and bidi are the call sites' job, except
+  on a console hardened with ``bidi=True`` (the traceback console).
 
 Display only: stored data and machine formats (JSON, CSV, YAML, BibTeX,
 XML) never pass through these functions; they are written byte-exact.
@@ -52,6 +56,7 @@ BIDI_CONTROLS = (
 )
 
 _MULTILINE = str.maketrans({ch: REPLACEMENT for ch in _CONTROLS})
+_BLOCK = str.maketrans({ch: REPLACEMENT for ch in [*_CONTROLS, *BIDI_CONTROLS]})
 _SINGLE_LINE = str.maketrans(
     {ch: REPLACEMENT for ch in [*_CONTROLS, "\n", *BIDI_CONTROLS]}
 )
@@ -70,6 +75,18 @@ def clean(value: object, *, multiline: bool = False) -> str:
     return text.translate(_SINGLE_LINE)
 
 
+def clean_block(value: object) -> str:
+    """``str(value)`` on several lines, with no control or bidi control.
+
+    For multi-line text that is not a body view: a traceback, a log
+    record, a machine format shown on a terminal. Newlines and tabs are
+    kept (CRLF folded to LF); every other C0 control, DEL, C1 control and
+    bidi control becomes U+FFFD.
+    """
+    text = value if isinstance(value, str) else str(value)
+    return text.replace("\r\n", "\n").translate(_BLOCK)
+
+
 def safe(value: object, *, multiline: bool = False) -> str:
     """:func:`clean`, then escaped so rich prints it as written, not as markup."""
     return _escape_markup(clean(value, multiline=multiline))
@@ -78,8 +95,9 @@ def safe(value: object, *, multiline: bool = False) -> str:
 class _Inert:
     """A renderable whose text segments carry no C0, DEL or C1 control."""
 
-    def __init__(self, renderable) -> None:
+    def __init__(self, renderable, table=_MULTILINE) -> None:
         self.renderable = renderable
+        self.table = table
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         for segment in console.render(self.renderable, options):
@@ -88,18 +106,25 @@ class _Inert:
             if segment.control:
                 yield segment
             else:
-                text = segment.text.translate(_MULTILINE)
+                text = segment.text.translate(self.table)
                 yield segment if text == segment.text else Segment(text, segment.style)
 
 
 class _InertHook(RenderHook):
+    def __init__(self, table) -> None:
+        self.table = table
+
     def process_renderables(self, renderables: List) -> List:
-        return [_Inert(renderable) for renderable in renderables]
+        return [_Inert(renderable, self.table) for renderable in renderables]
 
 
-def harden(console: Console) -> Console:
-    """Make ``console`` replace C0, DEL and C1 controls in all it prints."""
-    console.push_render_hook(_InertHook())
+def harden(console: Console, *, bidi: bool = False) -> Console:
+    """Make ``console`` replace C0, DEL and C1 controls in all it prints.
+
+    With ``bidi`` it replaces bidi controls too: for a console that never
+    shows a body view, such as the one that prints tracebacks.
+    """
+    console.push_render_hook(_InertHook(_BLOCK if bidi else _MULTILINE))
     return console
 
 
@@ -118,5 +143,5 @@ class TerminalSafeRichHandler(RichHandler):
 
 __all__ = (
     "BIDI_CONTROLS", "REPLACEMENT", "TerminalSafeRichHandler", "clean",
-    "harden", "safe",
+    "clean_block", "harden", "safe",
 )

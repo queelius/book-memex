@@ -6,11 +6,11 @@ from pathlib import Path
 import logging
 from typing import List, Optional
 from datetime import datetime
+import click
 import typer
 from rich.console import Console
 from rich.progress import Progress
 from rich.prompt import Confirm
-from rich.traceback import install
 from rich.table import Table
 
 from ._display import TerminalSafeRichHandler, harden, safe
@@ -19,8 +19,9 @@ from ._display import TerminalSafeRichHandler, harden, safe
 # backstop for the call sites, which pass archive values through safe()
 # (closure D15). Machine formats bypass the consoles through _emit.
 
-# Initialize Rich Traceback for better error messages
-install(show_locals=True, console=harden(Console(stderr=True)))
+# Uncaught exceptions are printed here by run(), with bidi controls replaced
+# too: a traceback is never a body view (D15).
+_traceback_console = harden(Console(stderr=True), bidi=True)
 
 # Initialize Rich Console
 console = harden(Console())
@@ -6889,5 +6890,22 @@ def mcp_serve(
     _run_mcp(library_path)
 
 
+def run() -> None:
+    """The console-script entry point (``book-memex``; ``ebk`` through its shim).
+
+    Typer replaces ``sys.excepthook`` on every call, and its hook prints an
+    uncaught exception, message included, through a console of its own:
+    raw, so an exception text holding archive values could drive the
+    terminal (closure D15, review F1). The exception is caught here instead
+    and printed through the hardened traceback console, short and without
+    locals, as Typer's defaults had it; the exit status stays 1.
+    """
+    try:
+        app()
+    except Exception:
+        _traceback_console.print_exception(suppress=[click, typer], word_wrap=True)
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
-    app()
+    run()

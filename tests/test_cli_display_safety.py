@@ -194,6 +194,22 @@ class TestDisplayHelper:
         console.print(HOSTILE.replace("[", "("))
         console.print(table)
         assert not RAW_CONTROL.search(buf.getvalue())
+        # A plain hardened console leaves bidi to the call sites (a body
+        # view keeps it); the traceback console replaces it too.
+        assert BIDI.search(buf.getvalue())
+        buf = io.StringIO()
+        harden(Console(file=buf, width=200), bidi=True).print(HOSTILE.replace("[", "("))
+        out = buf.getvalue()
+        assert not RAW_CONTROL.search(out) and not BIDI.search(out)
+        assert "31m\ufffdTxt\nForged" in out
+
+    def test_clean_block_keeps_lines_and_tabs_only(self):
+        from book_memex._display import clean_block
+
+        assert clean_block("a\r\nb\x1b\u202e\u2069\tc\x85\x7f\rd\n") == (
+            "a\nb\ufffd\ufffd\ufffd\tc\ufffd\ufffd\ufffdd\n"
+        )
+        assert clean_block(3) == "3"
 
     def test_log_handler_cleans_messages_and_tracebacks(self):
         from book_memex._display import TerminalSafeRichHandler, harden
@@ -351,3 +367,62 @@ def test_show_path_reprs_every_non_printable_character():
         assert shown == repr(hostile) and shown.isprintable()
         # Such a path is never pasted into the suggested command (D13).
         assert migrate_command(Path(hostile)) == "book-memex lib migrate <library>"
+
+
+# --- uncaught exceptions under the console script (review F1) ----------------
+
+# A command added to the real app raises an exception whose message is
+# hostile; the entry point is then called as the console script calls it.
+_BOOM = '''
+import sys
+import book_memex.cli as cli
+
+@cli.app.command("boom")
+def boom():
+    raise ValueError("bad title " + {hostile!r})
+
+sys.argv = ["book-memex", "boom"]
+{entry}
+'''
+
+
+@pytest.mark.parametrize("entry", [
+    "cli.run()",
+    "import book_memex._ebk_alias as alias; alias.main()",
+], ids=["book-memex", "ebk"])
+def test_uncaught_exception_reaches_stderr_inert(tmp_path, entry):
+    """Typer's own excepthook printed the message raw; run() prints it
+    through the hardened traceback console instead."""
+    import os
+    import subprocess
+    import sys
+
+    env = {**os.environ, "COLUMNS": "200", "HOME": str(tmp_path),
+           "XDG_CONFIG_HOME": str(tmp_path / ".config")}
+    env.pop("TYPER_STANDARD_TRACEBACK", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", _BOOM.format(hostile=HOSTILE, entry=entry)],
+        capture_output=True, env=env, cwd=tmp_path, timeout=120,
+    )
+    err = proc.stderr.decode("utf-8")
+    assert proc.returncode == 1, err
+    assert "ValueError" in err and "bad title Evil" in err, err
+    assert not RAW_CONTROL.search(err), sorted(set(RAW_CONTROL.findall(err)))
+    assert not BIDI.search(err), sorted(set(BIDI.findall(err)))
+    assert "31m\ufffdTxt" in err
+    assert proc.stdout == b""
+
+
+def test_console_script_is_the_guarded_entry_point():
+    import sys
+    from pathlib import Path
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:  # pragma: no cover
+        tomllib = pytest.importorskip("tomli")
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    scripts = tomllib.loads(pyproject.read_text())["project"]["scripts"]
+    assert scripts["book-memex"] == "book_memex.cli:run"
+    assert scripts["ebk"] == "book_memex._ebk_alias:main"
