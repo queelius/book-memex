@@ -285,6 +285,15 @@ only point at archived books are left out of `html-app`, `html`, `json`,
 views and OPDS. `export arkiv` is the interchange format: it keeps every
 live note, with links to archived books removed.
 
+### Terminal output
+
+Book metadata comes from files and feeds the library does not control. When
+the CLI shows a title, name, path, tag or note, control characters (escape
+sequences, C1 controls) appear as `�`, and in one-line fields so do newlines
+and bidi overrides; text in square brackets is shown as written. Commands
+that print JSON, BibTeX, YAML or an export to stdout print it unchanged, so
+`book export 42 > book.json` matches `book export 42 -o book.json`.
+
 ---
 
 ## Browser Reader
@@ -433,7 +442,7 @@ migration, `backups/`.
 ```bash
 make setup          # create venv and install all deps
 make install-dev    # dev deps only
-pytest              # run the test suite (1700 passed, 5 skipped on 2026-12-18)
+pytest              # run the test suite (1742 passed, 5 skipped on 2026-12-18)
 make lint           # flake8, mypy, pylint
 make format         # black, isort
 ```
