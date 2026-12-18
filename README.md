@@ -55,8 +55,10 @@ consumes.
   reading-progress tracking, over both REST and MCP.
 - **Exporters**: arkiv JSONL (the ecosystem interchange format), self-contained
   HTML catalog and single-file HTML app, Hugo Markdown, OPDS, CSV/JSON, and more.
-- **MCP server** exposing `execute_sql`, `get_schema`, per-segment content search,
-  URI resolution, and marginalia/reading tools.
+- **MCP server** following the memex archive contract v2: bounded read-only
+  `execute_sql`, `get_schema`, `get_record` (with text at a page, EPUB CFI or
+  byte offset), book and passage search, notes, reading sessions and
+  archive/restore for every record kind.
 
 ---
 
@@ -242,10 +244,34 @@ Configure in `.mcp.json`:
 {"mcpServers": {"book-memex": {"command": "book-memex", "args": ["mcp-serve", "/path/to/library"]}}}
 ```
 
-The MCP surface includes the contract tools (`execute_sql`, `get_schema`) plus
-domain tools for per-segment content search (`search_book_content`,
-`search_library_content`, `get_segment`, `get_segments`), URI resolution, and
-marginalia/reading operations. Per the ecosystem contract, the archive exposes
+The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`):
+
+- `execute_sql`: one read-only statement (`SELECT`, `WITH`, `VALUES`, read
+  `PRAGMA`s), at most 500 rows by default (`limit` up to 5000), 256 KiB and
+  5 s. Results are `{columns, rows: [{column: value}], row_count, truncated,
+  reason}`. `get_schema` describes the tables and columns (time zones, soft
+  delete, enums) and hides FTS5 internals and legacy tables.
+- `get_record(uri)` resolves `book-memex://book/<id>`, `marginalia/<uuid>` and
+  `reading/<uuid>`, archived records included; a missing record returns
+  `{"status": "not_found", "uri": ...}`. A book URI with `#page=<n>`,
+  `#epubcfi(...)` or `#offset=<o>,length=<n>` also returns the text there.
+  `get_record_kinds` lists the kinds.
+- `search_books`, `search_content` (passages, library-wide or within one
+  book), `get_segments` (a book's text, bounded by segments and characters),
+  `recent_activity` and `library_stats`. Search words match literally;
+  `raw_fts=true` opts into FTS5 syntax. Lists take `limit` and `offset` and
+  return `has_more` and `next_offset`.
+- `add_marginalia`, `list_marginalia`, `update_marginalia`, the reading-session
+  and progress tools, `update_books`, and `archive_record` / `restore_record`
+  for books, notes and sessions. Hard delete over MCP (`hard=true`) is refused
+  unless the server runs with `BOOK_MEMEX_MCP_HARD_DELETE=1`; the CLI keeps
+  `book-memex book delete <id> --hard`. Hard deletes leave a row in
+  `tombstones` (`uri`, `kind`, `deleted_at`).
+
+The older tool names (`get_marginalia`, `delete_marginalia`,
+`restore_marginalia`, `delete_reading_session`, `restore_reading_session`,
+`search_book_content`, `search_library_content`, `get_segment`) remain for one
+release as deprecated aliases. Per the ecosystem contract, the archive exposes
 retrieval primitives and does not wrap LLM calls or compute embeddings.
 
 ---
