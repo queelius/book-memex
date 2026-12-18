@@ -1658,20 +1658,25 @@ def stats(
 
 @query_app.command()
 def sql(
-    query: str = typer.Argument(..., help="SQL query to execute (SELECT only)"),
+    query: str = typer.Argument(..., help="SQL query to execute (read-only: SELECT, WITH, VALUES or a read PRAGMA)"),
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     format: str = typer.Option("table", "--format", "-f", help="Output format: table, json, csv"),
     limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Maximum rows to return (default 1000). A LIMIT in the query still applies; a warning goes to stderr when rows are cut off"),
+    timeout: float = typer.Option(30.0, "--timeout", help="Stop the query after this many seconds (rows found so far are printed, with a warning on stderr)"),
 ):
     """
     Execute a read-only SQL query against the library database.
 
-    The query runs on a read-only connection with an SQLite authorizer that
-    only permits reads (the same runner as the MCP execute_sql tool), so
-    column names such as created_at or updated_at are fine. Only statements
-    starting with SELECT are accepted. --limit caps the rows returned
-    (default 1000); when the cap cuts rows off, a warning goes to stderr, so
-    a redirected `--format csv > file` export is never cut short silently.
+    The query runs through the shared bounded runner (arkiv.kit.sql, memex
+    contract C12): a separate read-only connection with query_only and an
+    authorizer that admits only reads, so column names such as created_at or
+    updated_at are fine and no statement can write. SELECT, WITH (common
+    table expressions, including RECURSIVE), VALUES and read-only PRAGMAs
+    such as table_info are accepted. --limit caps the rows returned (default
+    1000) and --timeout the wall-clock time; when either cuts the output
+    short, a warning goes to stderr, so a redirected `--format csv > file`
+    export is never cut short silently. json and csv go to stdout verbatim
+    (no wrapping, no markup).
 
     Available tables: books, authors, subjects, files, covers, tags,
     personal_metadata, marginalia, marginalia_books, books_fts (full-text search)
@@ -1680,10 +1685,13 @@ def sql(
         book-memex query sql "SELECT title, language FROM books WHERE language = 'en'"
         book-memex query sql "SELECT COUNT(*) as count FROM books" --format json
         book-memex query sql "SELECT a.name, COUNT(*) as books FROM authors a JOIN book_authors ba ON a.id = ba.author_id GROUP BY a.name ORDER BY books DESC" --limit 10
+        book-memex query sql "WITH en AS (SELECT id FROM books WHERE language = 'en') SELECT COUNT(*) AS n FROM en"
         book-memex query sql "SELECT * FROM books_fts WHERE books_fts MATCH 'python'" --format csv
     """
     import io
-    from .mcp.tools import execute_sql_impl
+    import math
+    import sys
+    from arkiv.kit.sql import ReadOnlyQueryError, run_readonly
 
     library_path = resolve_library_path(library_path)
     db_path = library_path / 'library.db'
@@ -1696,44 +1704,62 @@ def sql(
     if max_rows < 1:
         console.print("[red]Error: --limit must be at least 1[/red]")
         raise typer.Exit(code=1)
+    if not (math.isfinite(timeout) and timeout > 0):
+        console.print("[red]Error: --timeout must be a positive number of seconds[/red]")
+        raise typer.Exit(code=1)
 
-    # The old keyword denylist rejected valid queries (any column containing
-    # CREATE/UPDATE/DELETE) and ran on a read-write connection (book-B-B12).
-    result = execute_sql_impl(db_path, query, max_rows=max_rows)
-    if "error" in result:
-        console.print(f"[red]SQL Error: {result['error']}[/red]")
+    # A local, trusted caller: no byte cap, the row cap is whatever --limit
+    # says, and the deadline is --timeout (book-B-B12, contract C12).
+    try:
+        result = run_readonly(
+            db_path, query, limit=max_rows, max_limit=max_rows,
+            max_bytes=None, deadline_s=timeout,
+        )
+    except ReadOnlyQueryError as exc:
+        console.print(f"[red]SQL Error: {escape_markup(str(exc))}[/red]")
         raise typer.Exit(code=1)
 
     columns = result["columns"]
-    rows = result["rows"]
+    rows = [[row[c] for c in columns] for row in result["rows"]]
     if not rows:
         console.print("[yellow]No results[/yellow]")
         return
 
     if format == "json":
         payload = [dict(zip(columns, row)) for row in rows]
-        console.print(json.dumps(payload, indent=2, default=str))
+        sys.stdout.write(json.dumps(payload, indent=2, default=str, ensure_ascii=False) + "\n")
     elif format == "csv":
         output = io.StringIO()
         writer = csv.writer(output)
         writer.writerow(columns)
         for row in rows:
-            writer.writerow(row)
-        console.print(output.getvalue())
+            writer.writerow(["" if v is None else _csv_value(v) for v in row])
+        sys.stdout.write(output.getvalue())
     else:  # table format (default)
         table = Table(show_header=True, header_style="bold cyan")
         for col in columns:
-            table.add_column(col)
+            table.add_column(escape_markup(col))
         for row in rows:
-            table.add_row(*[str(v) if v is not None else "" for v in row])
+            table.add_row(*[escape_markup(str(v)) if v is not None else "" for v in row])
         console.print(table)
 
     console.print(f"\n[dim]{len(rows)} row(s) returned[/dim]")
     if result.get("truncated"):
+        if result.get("reason") == "deadline":
+            why = f"the {timeout:g}-second --timeout"
+        else:
+            why = "--limit"
         err_console.print(
-            f"[yellow]Warning: output stopped at {len(rows)} row(s) (--limit); "
-            f"the query has more. Raise --limit to get them.[/yellow]"
+            f"[yellow]Warning: output stopped at {len(rows)} row(s) ({why}); "
+            f"the query has more. Raise {why.split()[-1]} to get them.[/yellow]"
         )
+
+
+def _csv_value(value):
+    """A CSV cell for a kit value: BLOBs arrive as ``{"$blob": n}``."""
+    if isinstance(value, dict):
+        return json.dumps(value)
+    return value
 
 
 @query_app.command(name="list")
