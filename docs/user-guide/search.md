@@ -186,9 +186,11 @@ How a query is compiled:
 - `OR` and parentheses group terms: `(python OR java) tricks`.
 - A negated term (`NOT java`, `-java`, `-title:java`, `-language:fr`) excludes
   books. A query may consist of negations and filters only.
-- A `field:` that is not listed above is an error, not a silent no-match. Put
-  the term in quotes (`"re:invent"`) to search for it as text. Field names start
-  with a letter, so `10:30` is text.
+- A `field:` that is not listed above is searched as text, whole (`re:invent`
+  or a pasted URL finds books containing it), never dropped. Field names start
+  with a letter, so `10:30` is text. From Python, `Library.search(query,
+  strict=True)` reports an unknown field as an error, to catch typos such as
+  `auhtor:`.
 
 !!! note "Keeping `books_fts` current"
     The metadata index (`books_fts`) is written when a book is imported, edited,

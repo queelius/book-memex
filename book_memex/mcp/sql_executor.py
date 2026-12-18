@@ -1,6 +1,6 @@
-"""Read-only SQL for the MCP ``execute_sql`` tool and the ``query sql`` CLI.
+"""Read-only SQL for the MCP ``execute_sql`` tool.
 
-Both run through the shared bounded runner ``arkiv.kit.sql.run_readonly``
+It runs through the shared bounded runner ``arkiv.kit.sql.run_readonly``
 (memex contract C12): a separate ``mode=ro`` connection built from
 ``Path.as_uri()``, ``PRAGMA query_only``, a statement gate (``SELECT``,
 ``WITH``, ``VALUES`` or a read ``PRAGMA``, optionally under ``EXPLAIN``),
@@ -12,10 +12,11 @@ wall-clock time.
   ``{columns, rows: [{col: value}], row_count, truncated, reason}``, and
   raises :class:`arkiv.kit.sql.ReadOnlyQueryError` (a ``ValueError``) on any
   failure, so MCP reports ``isError``.
-- :class:`ReadOnlySQLExecutor` keeps the older shape for the CLI
-  (``rows`` as lists, ``truncated`` only when true, ``{"error": msg}`` on
-  failure). The CLI is the library owner's own trusted caller: it gets the
-  row cap it asks for, but no byte cap or deadline.
+- :class:`ReadOnlySQLExecutor` keeps the older shape (``rows`` as lists,
+  ``truncated`` only when true, ``{"error": msg}`` on failure) for
+  ``mcp.tools.execute_sql_impl``: the row cap it asks for, but no byte cap
+  or deadline. The CLI's ``query sql`` and the views DSL's ``{sql: ...}``
+  selector call ``run_readonly`` themselves.
 
 No write path exists. ``PRAGMA database_list`` is refused here (decision
 D3 of the 2026-12 audit: it returns the host path of the library) until the
@@ -48,7 +49,7 @@ __all__ = [
     "run_sql",
 ]
 
-#: Row cap of the CLI's ``query sql`` when ``--limit`` is not given.
+#: Row cap of :class:`ReadOnlySQLExecutor` when ``max_rows`` is not given.
 DEFAULT_MAX_ROWS = 1000
 
 # Any mention of the pragma, as a statement or as the table-valued
@@ -63,8 +64,7 @@ def readonly_uri(db_path: Path) -> str:
 
     Formatting the raw path into ``file:{path}?mode=ro`` breaks on ``#``
     (starts the URI fragment, dropping ``?mode=ro`` and opening read-write),
-    ``?`` and ``%``. ``Path.as_uri()`` encodes all three. (The views DSL's
-    ``{sql: ...}`` selector opens its own connection with this.)
+    ``?`` and ``%``. ``Path.as_uri()`` encodes all three.
     """
     return Path(db_path).absolute().as_uri() + "?mode=ro"
 
@@ -150,8 +150,8 @@ _sqlite_authorizer = readonly_authorizer
 class ReadOnlySQLExecutor:
     """Execute read-only SQL against a library database (older result shape).
 
-    Used by the CLI's ``query sql``. Same guards as :func:`run_sql`; the
-    result keeps the pre-contract shape and errors come back as
+    Used by ``mcp.tools.execute_sql_impl``. Same guards as :func:`run_sql`;
+    the result keeps the pre-contract shape and errors come back as
     ``{"error": message}``.
     """
 
@@ -182,7 +182,7 @@ class ReadOnlySQLExecutor:
             )
         except ReadOnlyQueryError as exc:
             if exc.code == "not_a_query":
-                # The wording `query sql` users (and its tests) know.
+                # The pre-contract wording (its callers and tests know it).
                 return {"error": "Only SELECT queries are allowed"}
             return {"error": str(exc)}
         columns = envelope["columns"]

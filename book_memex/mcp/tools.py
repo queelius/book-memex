@@ -143,7 +143,7 @@ def execute_sql_impl(
     params: Optional[List[Any]] = None,
     max_rows: int = 1000,
 ) -> Dict[str, Any]:
-    """Read-only SQL in the older result shape, for the CLI's ``query sql``.
+    """Read-only SQL in the older result shape (rows as lists).
 
     ``{columns, rows: [[...]], row_count}`` plus ``truncated: True`` when the
     row cap cut the result, or ``{"error": message}``. The MCP

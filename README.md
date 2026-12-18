@@ -354,8 +354,9 @@ hits = lib.search("title:python rating:>=4")
 Every term is searched as text, punctuation included (`C++`, `self-help`,
 `don't`, `3.14`). A negated term excludes books, so `-java` alone lists the
 books without it and `tag:programming favorite:true NOT java` works. A
-`field:` that is not one of the fields above is an error, not a silent
-no-match; put the term in quotes (`"re:invent"`) to search for it as text.
+`field:` that is not one of the fields above is searched as text, whole
+(`re:invent`, a pasted URL), never dropped; `Library.search(strict=True)`
+reports it as an error instead.
 
 ---
 
