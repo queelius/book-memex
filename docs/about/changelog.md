@@ -37,7 +37,10 @@ many of those commands have since been renamed or removed (see the
 - `book-memex mcp` starts the MCP server; `mcp-serve` stays as an alias.
 - Commands other than `lib init` and the imports refuse a path that is not a
   library instead of creating one. Before any migration, `library.db` is
-  copied to `<library>/backups/` (`lib migrate --no-backup` skips it).
+  copied to `<library>/backups/` (`lib migrate --no-backup` skips it); the
+  copy is atomic. `serve` and `mcp` refuse a library with a pending migration
+  and name `lib migrate`, instead of copying and migrating inside a client's
+  startup. A library left with a hot journal by a crash opens normally.
 - Views compile to one SQL query, and listings and exports load books in
   batches. On 5,000 synthetic books: `/api/books` 55 to 30 ms warm (156 to
   16 statements), the top-rated view 634 to 40 ms (1,783 to 11 statements),

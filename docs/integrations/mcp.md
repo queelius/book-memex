@@ -23,9 +23,11 @@ clean JSON-RPC channel.
 
 The path must be an existing library: the command refuses any other path
 rather than creating an empty library there. If the library needs a schema
-migration, a copy of `library.db` is written to `<library>/backups/` before the
-server migrates it. Running `book-memex lib migrate` after an upgrade, before
-any client starts the server, keeps that step out of the client's startup.
+migration, the server refuses to start and says so on stderr. Run
+`book-memex lib migrate <library>` after an upgrade, before any client starts
+the server: it copies `library.db` to `<library>/backups/` and then migrates.
+Copying a multi-GB library takes minutes, longer than an MCP client waits for
+a server to start.
 
 ## Client configuration
 

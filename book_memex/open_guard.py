@@ -19,6 +19,9 @@ Every command that is not meant to create a library goes through
   ``library.db`` to ``<library>/backups/`` after checking free disk space
   (:class:`InsufficientSpaceError` otherwise). Opening then applies the
   migrations as before, so the previous schema keeps working until it does.
+  ``mcp`` and ``serve`` pass ``migrate=False`` (or call
+  :func:`refuse_if_pending`) and refuse a pending migration instead
+  (:class:`MigrationPendingError`), naming ``book-memex lib migrate``.
 
 Nothing here writes rows to ``library.db``; the only write SQLite may make
 is rolling back a hot journal, which every read-write open does.
@@ -35,10 +38,12 @@ from typing import List
 __all__ = [
     "NotALibraryError",
     "InsufficientSpaceError",
+    "MigrationPendingError",
     "BACKUP_DIR_NAME",
     "pending_migrations",
     "snapshot_before_migrate",
     "ensure_library",
+    "refuse_if_pending",
     "open_existing",
     "describe_snapshot",
 ]
@@ -56,6 +61,16 @@ class NotALibraryError(Exception):
 
 class InsufficientSpaceError(Exception):
     """Not enough free disk space for the pre-migration snapshot."""
+
+
+class MigrationPendingError(Exception):
+    """A schema migration is pending and this caller will not apply it.
+
+    ``mcp`` and ``serve`` raise it instead of snapshotting and migrating:
+    a snapshot of a multi-GB library takes minutes, far past the
+    federation's 30 s startup budget, and every killed spawn used to leave
+    another full-size partial copy behind (book-B review B-R2).
+    """
 
 
 def _probe_connect(db_path: Path) -> sqlite3.Connection:
@@ -104,12 +119,27 @@ def _stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
 
 
+def _remove_stale_partials(backup_dir: Path) -> None:
+    """Delete ``library.*.db.partial`` copies (and their journals) that a
+    killed snapshot left behind. They are never valid backups, and on a
+    nearly full disk each one costs the size of the library."""
+    for pattern in ("library.*.db.partial", "library.*.db.partial-journal"):
+        for stale in backup_dir.glob(pattern):
+            try:
+                stale.unlink()
+            except FileNotFoundError:
+                pass
+
+
 def snapshot_before_migrate(library_path: Path, *, reason: str = "pre-migrate") -> Path:
     """Write a backup-API snapshot of ``library.db`` into ``<library>/backups/``.
 
     Checks free space on the target filesystem first (database size plus a
     64 MiB margin) and raises :class:`InsufficientSpaceError` without writing
-    anything when it is short. Returns the snapshot path.
+    anything when it is short. The copy is written under a ``.partial`` name
+    and renamed when complete (:func:`snapshot_sqlite`), so an interrupted
+    snapshot never looks like a usable backup; partials left by a killed
+    earlier run are removed first. Returns the snapshot path.
     """
     from .exports.sqlite_snapshot import snapshot_sqlite
 
@@ -118,6 +148,7 @@ def snapshot_before_migrate(library_path: Path, *, reason: str = "pre-migrate") 
     backup_dir = library_path / BACKUP_DIR_NAME
     backup_dir.mkdir(exist_ok=True)
 
+    _remove_stale_partials(backup_dir)
     need = db_path.stat().st_size + _SPACE_MARGIN_BYTES
     free = shutil.disk_usage(backup_dir).free
     if free < need:
@@ -161,6 +192,22 @@ def ensure_library(library_path: Path) -> Path:
     return library_path
 
 
+def refuse_if_pending(library_path: Path) -> None:
+    """Raise :class:`MigrationPendingError` when a migration is pending.
+
+    The message names the command that applies it (with its snapshot).
+    """
+    library_path = Path(library_path).expanduser()
+    pending = pending_migrations(library_path)
+    if pending:
+        names = ", ".join(pending[:4]) + (" ..." if len(pending) > 4 else "")
+        raise MigrationPendingError(
+            f"schema migration pending in {library_path} ({names}). Run "
+            f"`book-memex lib migrate {library_path}` first; it snapshots library.db "
+            "to backups/ and then applies the migration."
+        )
+
+
 def open_existing(
     library_path: Path,
     *,
@@ -168,12 +215,16 @@ def open_existing(
     backup: bool = True,
     echo: bool = False,
     on_snapshot=None,
+    migrate: bool = True,
 ):
     """Open a library, refusing to create one unless ``create`` is set.
 
     For an existing library with pending migrations, a snapshot is written
     first (unless ``backup`` is false) and ``on_snapshot(path, pending)`` is
-    called so the caller can tell the user. Returns the open ``Library``.
+    called so the caller can tell the user. With ``migrate=False`` (the
+    long-running servers) a pending migration raises
+    :class:`MigrationPendingError` instead, before anything is written.
+    Returns the open ``Library``.
     """
     from .library_db import Library
 
@@ -181,11 +232,14 @@ def open_existing(
     db_path = library_path / "library.db"
     if db_path.exists() or not create:
         ensure_library(library_path)
-        pending = pending_migrations(library_path)
-        if pending and backup:
-            snap = snapshot_before_migrate(library_path)
-            if on_snapshot is not None:
-                on_snapshot(snap, pending)
+        if not migrate:
+            refuse_if_pending(library_path)
+        else:
+            pending = pending_migrations(library_path)
+            if pending and backup:
+                snap = snapshot_before_migrate(library_path)
+                if on_snapshot is not None:
+                    on_snapshot(snap, pending)
     return Library.open(library_path, echo=echo)
 
 

@@ -310,18 +310,15 @@ def init_library(library_path: Path):
     """Open an existing library for the server.
 
     The server never creates a library: a path without ``library.db`` raises
-    :class:`book_memex.open_guard.NotALibraryError` (book-B-B13). A pending
-    schema migration gets a backup-API snapshot in ``<library>/backups/``
-    before the open applies it.
+    :class:`book_memex.open_guard.NotALibraryError` (book-B-B13). It never
+    migrates one either: a pending schema migration raises
+    :class:`book_memex.open_guard.MigrationPendingError`, naming ``book-memex
+    lib migrate``, which snapshots first (book-B review B-R2).
     """
-    import logging
-    from .open_guard import describe_snapshot, open_existing
-
-    def _notice(snapshot, pending):
-        logging.getLogger(__name__).warning(describe_snapshot(snapshot, pending))
+    from .open_guard import open_existing
 
     global _library, _library_path
-    _library = open_existing(Path(library_path), on_snapshot=_notice)
+    _library = open_existing(Path(library_path), migrate=False)
     _library_path = _library.library_path
 
 

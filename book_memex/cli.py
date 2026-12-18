@@ -270,8 +270,9 @@ def migrate(
     Migrations are tracked in a schema_versions table for reliable versioning.
     Before anything is applied, a SQLite backup-API snapshot of library.db is
     written to <library>/backups/ (after a free-space check) unless
-    --no-backup is given. Every other command takes the same snapshot when it
-    finds a pending migration, before opening applies it.
+    --no-backup is given. Other CLI commands take the same snapshot when they
+    find a pending migration, before opening applies it; `serve` and `mcp`
+    refuse to start until this command has run.
 
     Examples:
         book-memex lib migrate                    # Migrate default library
@@ -4878,12 +4879,17 @@ def serve(
             console.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
             raise typer.Exit(code=1)
 
-    # serve never creates a library (book-B-B13).
-    from .open_guard import NotALibraryError, ensure_library
+    # serve never creates a library (book-B-B13), and never migrates one: a
+    # pending migration is left to `lib migrate`, which snapshots first
+    # (book-B review B-R2).
+    from .open_guard import (
+        MigrationPendingError, NotALibraryError, ensure_library, refuse_if_pending,
+    )
     try:
         library_path = ensure_library(library_path)
-    except NotALibraryError as exc:
-        console.print(f"[red]Error: {exc}[/red]")
+        refuse_if_pending(library_path)
+    except (NotALibraryError, MigrationPendingError) as exc:
+        err_console.print(f"[red]Error: {exc}[/red]")
         raise typer.Exit(code=1)
 
     # Resolve host and port. An empty host means loopback: uvicorn would bind
@@ -6514,22 +6520,20 @@ def _run_mcp(library_path: Optional[Path]) -> None:
     """Shared body of ``mcp`` and its alias ``mcp-serve``.
 
     stdout is the JSON-RPC channel, so every message here goes to stderr. The
-    library must exist (nothing is created), and a pending schema migration
-    gets a snapshot in ``<library>/backups/`` before the server opens it.
+    library must exist (nothing is created). A pending schema migration is
+    refused, not applied: the snapshot that must precede it takes minutes on
+    a large library, far past the federation's startup timeout, so the
+    person runs ``book-memex lib migrate`` once instead (book-B review B-R2).
     """
     from .open_guard import (
-        InsufficientSpaceError, NotALibraryError, describe_snapshot, ensure_library,
-        pending_migrations, snapshot_before_migrate,
+        MigrationPendingError, NotALibraryError, ensure_library, refuse_if_pending,
     )
 
     resolved_path = resolve_library_path(library_path)
     try:
         ensure_library(resolved_path)
-        pending = pending_migrations(resolved_path)
-        if pending:
-            snapshot = snapshot_before_migrate(resolved_path)
-            err_console.print(describe_snapshot(snapshot, pending))
-    except (NotALibraryError, InsufficientSpaceError) as exc:
+        refuse_if_pending(resolved_path)
+    except (NotALibraryError, MigrationPendingError) as exc:
         err_console.print(f"Error: {exc}")
         raise typer.Exit(code=1)
     try:

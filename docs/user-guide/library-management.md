@@ -65,11 +65,14 @@ book-memex lib migrate ~/my-library           # snapshot, then apply
 Before it applies anything, `lib migrate` copies `library.db` with the SQLite
 backup API to `<library>/backups/library.pre-migrate-<UTC time>.db`, after
 checking that the disk has room for it (the database size plus 64 MiB).
-`--no-backup` skips the copy. Any other command that opens a library with a
-pending migration takes the same snapshot first and then migrates, so a
-federation spawn of `book-memex mcp` never migrates a library without a copy
-to go back to. If there is not enough space, the command stops and changes
-nothing.
+`--no-backup` skips the copy. Other CLI commands that open a library with a
+pending migration take the same snapshot first and then migrate. `serve` and
+`mcp` do not: they refuse to start and tell you to run `lib migrate`, because
+the copy can take minutes on a large library and an MCP client gives up on a
+server that is slow to start. If there is not enough space, the command stops
+and changes nothing. The copy is written as `<name>.db.partial` and renamed
+when complete; an interrupted copy is removed, or (after a hard kill) cleared
+by the next snapshot.
 
 Snapshots are never deleted automatically, and `lib backup` does not include
 the `backups/` directory. To go back, stop `serve` and `mcp`, then copy the

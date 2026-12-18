@@ -183,8 +183,12 @@ command (including `serve` and `mcp`) refuses a path without a `library.db`.
 After an upgrade, run `book-memex lib migrate <library>`: it first copies
 `library.db` to `<library>/backups/library.pre-migrate-<UTC time>.db` with the
 SQLite backup API (after a free-space check), then applies pending
-migrations. Any command that finds a pending migration takes the same copy
-before it migrates. `--no-backup` skips the copy for `lib migrate`.
+migrations. Other CLI commands that find a pending migration take the same
+copy before they migrate. `serve` and `mcp` refuse to start until
+`lib migrate` has run, because the copy can take minutes on a large library.
+`--no-backup` skips the copy for `lib migrate`. A copy is written under a
+`.partial` name and renamed when complete, so an interrupted one is never
+mistaken for a backup.
 
 ### Deleting, restoring and backing up
 
