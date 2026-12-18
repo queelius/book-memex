@@ -273,6 +273,17 @@ def test_get_schema_hides_shadow_and_legacy_tables(wire):
     assert schema["tips"]
 
 
+def test_get_schema_tz_values_are_c14_values(wire):
+    # C14 defines tz as utc, utc-naive, local-naive or source; "mixed" was
+    # emitted for columns whose older rows are local time (review F5).
+    tables = wire.ok("get_schema")["tables"]
+    seen = {c["tz"] for t in tables.values() for c in t.get("columns", []) if "tz" in c}
+    assert seen <= {"utc", "utc-naive", "local-naive", "source"}, seen
+    pm = {c["name"]: c for c in tables["personal_metadata"]["columns"]}
+    assert pm["date_started"]["tz"] == "local-naive"
+    assert "UTC since 2026-12" in pm["date_started"]["note"]
+
+
 # ---------------------------------------------------------------------------
 # C13 / C15 get_record and fragments
 # ---------------------------------------------------------------------------

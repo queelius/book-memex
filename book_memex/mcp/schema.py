@@ -31,6 +31,10 @@ _FTS5 = re.compile(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*\bUSING\s+fts5\b", re.IGNOR
 _TIME_TYPES = ("DATETIME", "TIMESTAMP")
 
 UTC_NAIVE = "utc-naive"
+#: C14 allows utc, utc-naive, local-naive and source. A column whose older
+#: rows are local time and newer rows UTC is declared local-naive (the
+#: conservative reading: compare with a day of slack) with a note.
+LOCAL_NAIVE = "local-naive"
 
 _CHANGED_NOTE = ("when this archive last wrote the row (edits, link changes, imports, "
                  "merges, archive, restore), local UTC clock; NULL on rows not written "
@@ -74,18 +78,18 @@ COLUMN_NOTES: Dict[tuple, Dict[str, Any]] = {
     ("personal_metadata", "progress_anchor"): {"note": "JSON reader position (EPUB CFI or PDF page)"},
     ("personal_metadata", "personal_tags"): {"note": "JSON array of strings; also holds "
                                                      "virtual-library membership"},
-    ("personal_metadata", "date_started"): {"tz": "mixed",
+    ("personal_metadata", "date_started"): {"tz": LOCAL_NAIVE,
                                             "note": "UTC since 2026-12; older rows the CLI "
                                                     "wrote are local time"},
-    ("personal_metadata", "date_finished"): {"tz": "mixed",
+    ("personal_metadata", "date_finished"): {"tz": LOCAL_NAIVE,
                                              "note": "UTC since 2026-12; older rows the CLI "
                                                      "wrote are local time"},
     ("files", "path"): {"note": "relative to the library directory"},
     ("files", "format"): {"note": "lower-case extension: pdf, epub, txt, md, ..."},
-    ("files", "created_date"): {"tz": "mixed",
+    ("files", "created_date"): {"tz": LOCAL_NAIVE,
                                 "note": "file-system time at import; UTC since 2026-12, "
                                         "local time on older rows"},
-    ("files", "modified_date"): {"tz": "mixed",
+    ("files", "modified_date"): {"tz": LOCAL_NAIVE,
                                  "note": "file-system time at import; UTC since 2026-12, "
                                          "local time on older rows"},
     ("files", "content_index_status"): {"note": "outcome of the last segment indexing: ok | "
