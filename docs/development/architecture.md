@@ -54,8 +54,9 @@ reading status, `reading_progress`, `progress_anchor`), `reviews`, `marginalia`
 (+ `marginalia_books`), `reading_sessions`, `book_content` (per-segment text with
 `segment_type`, `segment_index`, and a JSON `anchor`), `views` / `view_overrides`,
 `extracted_texts`, and the migration log `schema_versions`. The
-`concepts` / `book_concepts` / `concept_relations` tables are a legacy knowledge-graph
-schema flagged to move to the federation layer.
+`concepts` / `book_concepts` / `concept_relations` tables of an unused knowledge-graph
+prototype have no models; `book-memex lib migrate` drops them when all three are
+empty (graphs belong to the federation layer).
 
 Full-text search:
 

@@ -188,9 +188,9 @@ How a query is compiled:
   books. A query may consist of negations and filters only.
 - A `field:` that is not listed above is searched as text, whole (`re:invent`
   or a pasted URL finds books containing it), never dropped. Field names start
-  with a letter, so `10:30` is text. From Python, `Library.search(query,
-  strict=True)` reports an unknown field as an error, to catch typos such as
-  `auhtor:`.
+  with a letter, so `10:30` is text. `book-memex query search --strict` and,
+  from Python, `Library.search(query, strict=True)` report an unknown field
+  as an error instead, to catch typos such as `auhtor:` (the CLI exits 2).
 
 !!! note "Keeping `books_fts` current"
     The metadata index (`books_fts`) is written when a book is imported, edited,

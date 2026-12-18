@@ -168,6 +168,10 @@ book-memex book review add|list|show|edit|delete        # nested: structured rev
 # Notes / marginalia (also available over MCP)
 book-memex note add|list|extract|export
 
+# Any record by URI (book, note, reading session): soft delete, hard delete, restore
+book-memex archive <uri> [--hard]
+book-memex restore <uri>
+
 # Tags
 book-memex tag list|tree|add|remove|rename|delete|stats
 
@@ -178,7 +182,7 @@ book-memex queue list|add|remove|move|clear|next
 book-memex view create|list|show|edit|add|remove|set|unset|export|import|delete
 
 # Query
-book-memex query search "<query>"
+book-memex query search "<query>" [--strict]   # --strict: an unknown field: is an error (exit 2)
 book-memex query list [--archived]   # --archived: soft-deleted books only
 book-memex query stats
 book-memex query sql "SELECT ..."    # read-only connection, --limit caps rows (default 1000)
@@ -209,7 +213,11 @@ file does not exist; nothing is moved.
 ### Opening a library and upgrading
 
 Only `lib init` and the `import` commands create a library; every other
-command (including `serve` and `mcp`) refuses a path without a `library.db`.
+command (including `serve` and `mcp`) refuses a path without a `library.db`
+and creates nothing there. `mcp` says so on one stderr line (the path and
+`book-memex lib init <path>`) and exits 1 before it speaks MCP. In Python,
+`Library.open(path, create=False, migrate=False)` applies the same policy;
+the defaults still create and migrate.
 After an upgrade, run `book-memex lib migrate <library>`: it first copies
 `library.db` to `<library>/backups/library.pre-migrate-<UTC time>.db` with the
 SQLite backup API (after a free-space check), then applies pending
@@ -227,6 +235,11 @@ mistaken for a backup.
   reading history. `book restore <id>` brings it back; `query list --archived`
   lists archived books. `book delete <id> --hard` removes the row for good
   (`--delete-files` also removes its files).
+- `archive <uri>` and `restore <uri>` do the same for any record by URI:
+  a book, a note (`book-memex://marginalia/<uuid>`) or a reading session
+  (`book-memex://reading/<uuid>`). `archive --hard <uri>` deletes it for good
+  after a confirmation (`-y` skips it) and writes a tombstone. It is the
+  CLI's hard delete for notes and reading sessions.
 - `book purge` needs at least one filter (`--no-files`, `--language`,
   `--unread`, `--max-rating`, ...). It is a dry run by default; `--execute`
   archives the matches, `--execute --hard` deletes them.
@@ -237,10 +250,13 @@ mistaken for a backup.
   existing target needs `--force` and is renamed to
   `<target>.bak-<timestamp>`, not deleted.
 - `lib migrate` applies pending schema steps. The heavy ones (rebuilding an
-  FTS index, backfilling a column) never run when a library is opened; this
-  command runs them after a free-space check and one backup-API snapshot in
-  `<library>/backups/` (`--no-backup` skips it). Until then everything keeps
-  working on the older schema.
+  FTS index, backfilling a column, dropping the unused `concepts`,
+  `book_concepts` and `concept_relations` tables) never run when a library
+  is opened; this command runs them after a free-space check and one
+  backup-API snapshot in `<library>/backups/` (`--no-backup` skips it).
+  Until then everything keeps working on the older schema. The concept
+  tables are dropped only when all three are empty; otherwise the step stops
+  with their row counts and drops nothing.
 - A library that still keeps its passage index in the legacy `text_chunks`
   table (opening it logs a warning) needs the content repair:
   `book-memex lib repair-content <library>`. It re-extracts every file, can
@@ -330,9 +346,12 @@ The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`)
 - `add_marginalia`, `list_marginalia`, `update_marginalia`;
   `start_reading_session`, `end_reading_session`, `list_reading_sessions`,
   `get_reading_progress`, `set_reading_progress`; `update_books`; and
-  `archive_record` / `restore_record` for books, notes and sessions. Hard delete over MCP (`hard=true`) is refused
-  unless the server runs with `BOOK_MEMEX_MCP_HARD_DELETE=1`; the CLI keeps
-  `book-memex book delete <id> --hard`. Hard deletes leave a row in
+  `archive_record` / `restore_record` for books, notes and sessions.
+  `update_books` edits metadata but not `archived_at` or `changed_at`
+  (archive and restore go through `archive_record` / `restore_record`).
+  Hard delete over MCP (`hard=true`) is refused unless the server runs with
+  `BOOK_MEMEX_MCP_HARD_DELETE=1`; the CLI keeps `book-memex archive --hard <uri>`
+  (any kind) and `book-memex book delete <id> --hard`. Hard deletes leave a row in
   `tombstones` (`uri`, `kind`, `deleted_at`). `BOOK_MEMEX_SQL_DEFAULT_LIMIT`,
   `BOOK_MEMEX_SQL_MAX_LIMIT`, `BOOK_MEMEX_SQL_MAX_BYTES` and
   `BOOK_MEMEX_SQL_DEADLINE_S` change the `execute_sql` bounds.
@@ -386,8 +405,8 @@ Every term is searched as text, punctuation included (`C++`, `self-help`,
 `don't`, `3.14`). A negated term excludes books, so `-java` alone lists the
 books without it and `tag:programming favorite:true NOT java` works. A
 `field:` that is not one of the fields above is searched as text, whole
-(`re:invent`, a pasted URL), never dropped; `Library.search(strict=True)`
-reports it as an error instead.
+(`re:invent`, a pasted URL), never dropped; `query search --strict` and
+`Library.search(strict=True)` report it as an error instead (the CLI exits 2).
 
 ---
 
@@ -409,7 +428,7 @@ migration, `backups/`.
 ```bash
 make setup          # create venv and install all deps
 make install-dev    # dev deps only
-pytest              # run the test suite (1632 passed, 5 skipped on 2026-12-18)
+pytest              # run the test suite (1684 passed, 5 skipped on 2026-12-18)
 make lint           # flake8, mypy, pylint
 make format         # black, isort
 ```

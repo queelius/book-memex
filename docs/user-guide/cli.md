@@ -29,7 +29,9 @@ book-memex --install-completion
 | `book-memex about` | Show a summary of features and commands. |
 | `book-memex config [OPTIONS]` | View or edit configuration (see [Configuration](../getting-started/configuration.md)). |
 | `book-memex serve [LIBRARY_PATH]` | Start the web server and browser reader (see [Web Server](server.md)). |
-| `book-memex mcp [LIBRARY_PATH]` | Start the MCP server over stdio (see [MCP Server](../integrations/mcp.md)). `mcp-serve` is the old name and still works. |
+| `book-memex mcp [LIBRARY_PATH]` | Start the MCP server over stdio (see [MCP Server](../integrations/mcp.md)). `mcp-serve` is the old name and still works. It never creates or migrates a library: a missing one is one stderr line naming the path and `book-memex lib init <path>`, exit 1. |
+| `book-memex archive URI [LIB]` | Archive (soft-delete) a book, note or reading session by URI (`book-memex://book/<id>`, `book-memex://marginalia/<uuid>`, `book-memex://reading/<uuid>`). `--hard` deletes it for good and writes a tombstone, after a confirmation (`-y` skips it); a book's files stay on disk (`book delete --delete-files` removes them). `--json` prints the result. The CLI twin of MCP `archive_record`. |
+| `book-memex restore URI [LIB]` | Restore an archived book, note or reading session by URI. `--json`. (Restoring a backup is `lib restore`.) |
 | `book-memex extract BOOK_ID -L LIB` | Run the per-segment content extractor on one book's primary file. |
 | `book-memex reindex-content (--book ID or --all) -L LIB` | Re-extract segment content (`book_content` / `book_content_fts`) for every live file of each book, every format. For a whole library, prefer the resumable `lib repair-content`. |
 | `book-memex reindex-metadata (--book ID or --all) -L LIB` | Rebuild the `books_fts` metadata index (title/description). |
@@ -41,7 +43,7 @@ book-memex --install-completion
 | Command | Purpose |
 |---------|---------|
 | `lib init LIBRARY_PATH` | Create a new library (`library.db`, `files/`, `covers/`). |
-| `lib migrate [LIBRARY_PATH]` | Snapshot `library.db` to `<library>/backups/` once, then apply pending schema migrations: the registered ones and the heavy steps (FTS rebuilds, backfills) that never run on open. `--check` lists pending ones, `--version` shows the schema version, `--no-backup` skips the snapshot. |
+| `lib migrate [LIBRARY_PATH]` | Snapshot `library.db` to `<library>/backups/` once, then apply pending schema migrations: the registered ones and the heavy steps (FTS rebuilds, backfills, dropping the unused concept tables) that never run on open. The concept tables (`concepts`, `book_concepts`, `concept_relations`) are dropped only when all three are empty; otherwise the step stops with their row counts and drops nothing. `--check` lists pending ones, `--version` shows the schema version, `--no-backup` skips the snapshot. |
 | `lib repair-content [LIBRARY_PATH]` | Rebuild the passage index (`book_content`) of a library whose segments are still in the legacy `text_chunks` table, resumably: it commits per file and skips files already current, so it can be stopped and rerun. `--limit N` for a bounded batch, `--force`, `--include-archived`, `--status` reports coverage and pending files. `--finalize` then drops `text_chunks` and VACUUMs after a free-space check and a snapshot (stop `serve` and `mcp` first). Prints JSON. |
 | `lib journal-mode MODE [LIBRARY_PATH]` | Switch `library.db` to `wal` or back to `delete` (opt-in; run with no other process using the library). |
 | `lib backup [LIBRARY_PATH] -o FILE` | Write a `.tar.gz` or `.zip` backup. `--db-only` skips book files, `--no-covers` skips covers. |
@@ -125,8 +127,10 @@ book-memex book review add 42 -c "Great book" -t "Recommended" -r 5
 | `note extract BOOK_ID [LIB]` | Import highlights/notes embedded in the book's PDF/EPUB files. `--format pdf/epub`. |
 | `note export BOOK_ID [LIB]` | Export a book's marginalia. `--format markdown/json`, `-o FILE`. |
 
-Editing, archiving, and restoring marginalia, and cross-book notes, are available
-through the [REST API](server.md) and the [MCP tools](../integrations/mcp.md).
+Archive, restore or hard-delete a note with `book-memex archive <uri>` /
+`book-memex restore <uri>` (see "Top-level commands"). Editing marginalia and
+cross-book notes are available through the [REST API](server.md) and the
+[MCP tools](../integrations/mcp.md).
 
 ## `tag`: hierarchical tags
 
@@ -173,7 +177,7 @@ Views take the library with `--library` / `-L` (or the configured default).
 
 | Command | Purpose |
 |---------|---------|
-| `query search QUERY [LIB]` | Full-text + field search (see [Search](search.md)). `--limit/-n`, `--offset`. |
+| `query search QUERY [LIB]` | Full-text + field search (see [Search](search.md)). `--limit/-n`, `--offset`. An unknown `field:` is searched as text; `--strict` makes it an error on stderr with exit 2 (no results is exit 0, a failure exit 1). |
 | `query list [LIB]` | List books. `--author`, `--subject`, `--language`, `--favorite`, `--status`, `--view`, `--limit`, `--offset`; `--archived` lists only archived books. |
 | `query stats [LIB]` | Book, author, language, format, and reading-progress counts. |
 | `query sql QUERY [LIB]` | Run a read-only query (`SELECT`, `WITH` including `WITH RECURSIVE`, `VALUES`, or a read `PRAGMA` such as `table_info`) on a read-only connection; FTS tables such as `books_fts` included. `--format table/json/csv`; `--limit` caps the rows (default 1000) and `--timeout` the seconds (default 30); either warns on stderr when it cuts the output short. |

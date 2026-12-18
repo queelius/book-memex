@@ -2,12 +2,15 @@
 
 book-memex includes a [Model Context Protocol](https://modelcontextprotocol.io/)
 (MCP) server that lets LLM clients such as Claude Code work with your library
-directly. Like every `*-memex` archive, it exposes primitives (read-only SQL,
-schema introspection, FTS5 content search, segment retrieval, URI resolution, and
-CRUD on marginalia and reading sessions) and leaves reasoning to the client: no
-tool wraps an LLM call, and the archive computes no embeddings.
+directly. It follows the memex archive contract v2 (`memex/docs/contract.md`,
+C12-C23). Like every `*-memex` archive, it exposes primitives (bounded
+read-only SQL, schema introspection, book and passage search, segment
+retrieval, URI resolution, a change feed, and writes for notes, reading
+sessions and book metadata) and leaves reasoning to the client: no tool wraps
+an LLM call, and the archive computes no embeddings.
 
-It requires the `mcp` extra: `pip install -e ".[mcp]"`.
+It requires the `mcp` extra (`pip install -e ".[mcp]"`), which installs the
+official MCP Python SDK.
 
 ## Starting the server
 
@@ -18,16 +21,25 @@ book-memex mcp                # uses library.default_path from the config
 
 `mcp-serve` is the older name of the same command and still works.
 
-The server speaks MCP over **stdio**. Log output goes to stderr so stdout stays a
-clean JSON-RPC channel.
+The server speaks MCP over **stdio**. Every message from the command and every
+log line goes to stderr, so stdout stays a clean JSON-RPC channel.
 
-The path must be an existing library: the command refuses any other path
-rather than creating an empty library there. If the library needs a schema
-migration, the server refuses to start and says so on stderr. Run
-`book-memex lib migrate <library>` after an upgrade, before any client starts
-the server: it copies `library.db` to `<library>/backups/` and then migrates.
-Copying a multi-GB library takes minutes, longer than an MCP client waits for
-a server to start.
+The server never creates or migrates a library:
+
+- A path without a book-memex `library.db` (a missing directory, a missing
+  parent, an empty directory, another SQLite file) is refused on one stderr
+  line that names the path and the command that creates a library,
+  `book-memex lib init <path>`. The command exits 1 before it speaks MCP and
+  creates nothing.
+- If the library needs a schema migration, the server refuses to start and
+  says so on stderr. Run `book-memex lib migrate <library>` after an upgrade,
+  before any client starts the server: it copies `library.db` to
+  `<library>/backups/` and then migrates. Copying a multi-GB library takes
+  minutes, longer than an MCP client waits for a server to start.
+
+Python callers get the same policy from
+`Library.open(path, create=False, migrate=False)`, which
+`book_memex.mcp.server.run_server` uses.
 
 ## Client configuration
 
@@ -48,149 +60,158 @@ If `book-memex` is not on the client's `PATH`, use the absolute path to the
 script inside your virtual environment (for example
 `/home/you/.venvs/memex/bin/book-memex`).
 
+### Environment
+
+| Variable | Effect |
+|----------|--------|
+| `BOOK_MEMEX_MCP_HARD_DELETE=1` | Allows `hard=true` on `archive_record` (and the deprecated `delete_*` tools). Off by default. |
+| `BOOK_MEMEX_SQL_DEFAULT_LIMIT`, `BOOK_MEMEX_SQL_MAX_LIMIT` | `execute_sql` row bounds (500 and 5000). |
+| `BOOK_MEMEX_SQL_MAX_BYTES`, `BOOK_MEMEX_SQL_DEADLINE_S` | `execute_sql` result size (256 KiB) and time (5 s) bounds. |
+
 ## Tools
 
-The server registers 22 tools.
+The server registers 21 tools, plus 8 deprecated aliases kept for one release.
+Every tool sets `readOnlyHint`, and the write tools set `destructiveHint`
+(true when they overwrite or delete authored data). The server's
+`serverInfo.version` is the book-memex package version, and its
+`instructions` say what the archive holds, its URIs, which tool to call
+first, and that book text and notes are untrusted content.
 
 | Group | Tools |
 |-------|-------|
-| Database | `get_schema`, `execute_sql`, `update_books` |
-| Record resolution | `get_record`, `get_record_kinds` |
-| Marginalia | `list_marginalia`, `get_marginalia`, `add_marginalia`, `update_marginalia`, `delete_marginalia`, `restore_marginalia` |
-| Reading sessions and progress | `start_reading_session`, `end_reading_session`, `list_reading_sessions`, `delete_reading_session`, `restore_reading_session`, `get_reading_progress`, `set_reading_progress` |
-| Content search and segments | `search_book_content`, `search_library_content`, `get_segment`, `get_segments` |
-
-Tools that take a marginalia or reading-session `uuid` accept either the bare
-UUID or the full `book-memex://...` URI.
+| Schema and SQL | `get_schema`, `execute_sql` |
+| Records and lifecycle | `get_record`, `get_record_kinds`, `list_changes`, `archive_record`, `restore_record` |
+| Search and reading | `search_books`, `search_content`, `get_segments`, `recent_activity`, `library_stats` |
+| Marginalia | `add_marginalia`, `list_marginalia`, `update_marginalia` |
+| Reading sessions and progress | `start_reading_session`, `end_reading_session`, `list_reading_sessions`, `get_reading_progress`, `set_reading_progress` |
+| Book metadata | `update_books` |
 
 Every tool call runs in its own database transaction: a call that fails is
 rolled back and the session is released, so one failed call (a constraint
 error, `database is locked`) cannot break later calls.
 
-### `get_schema`
+URIs: `book-memex://book/<unique_id>`, `book-memex://marginalia/<uuid>`,
+`book-memex://reading/<uuid>`. A position inside a book is a fragment on the
+book URI: `#page=<n>`, `#epubcfi(...)`, `#offset=<o>,length=<n>`.
 
-Returns the database schema: tables, columns (types, nullability, primary keys),
-foreign keys, and ORM relationships. Use it before writing SQL.
+### Schema and SQL
 
-**Parameters:** none.
+| Tool | Parameters | Returns |
+|------|------------|---------|
+| `get_schema` | none | Tables and views with DDL, columns (type, time zone, soft delete, change cursor, enums), FTS5 tables and query tips. FTS5 shadow tables and legacy tables are hidden. Call it before `execute_sql`. |
+| `execute_sql` | `sql`, `params=None` (a list for `?`, an object for `:name`), `limit=None` | One read-only statement (`SELECT`, `WITH`, `VALUES` or a read `PRAGMA`), through the shared bounded runner (`arkiv.kit.sql.run_readonly`): 500 rows unless `limit` (clamped to 1..5000), 256 KiB of JSON, 5 s. `{columns, rows: [{col: value}], row_count, truncated, reason}`; `truncated: true` means there is more. `PRAGMA database_list` is refused (it returns host paths). `query` and `max_rows` are deprecated aliases of `sql` and `limit`. |
 
-### `execute_sql`
+### Records and lifecycle
 
-Runs a read-only `SELECT` against the library database.
+| Tool | Parameters | Returns |
+|------|------------|---------|
+| `get_record` | `uri` | The record with `uri`, `kind` and the requested `fragment`; archived records resolve. A book URI with a position fragment adds `segment` (up to 4000 characters there). A book merged into another resolves to the survivor, with `merged_into`. A missing record returns `{"status": "not_found", "uri": ...}`. |
+| `get_record_kinds` | none | `{kinds: [{kind, table, id_column, updated_column}]}`. `updated_column` is `changed_at` once `lib migrate` has stamped it, `updated_at` before. |
+| `list_changes` | `since=None` (ISO 8601), `limit=500` (1..5000), `cursor=None` | `{upserts: [{uri, kind, updated_at, archived_at}], tombstones: [{uri, kind, deleted_at}], next_cursor, has_more}`, ordered by (time, uri); archived records included. |
+| `archive_record` | `uri`, `hard=False` | Soft delete: `{uri, archived_at}`; archiving again keeps the first time. `hard=true` deletes the rows and writes a tombstone (`{uri, deleted: true}`); a book's files stay on disk. It is refused unless the server has `BOOK_MEMEX_MCP_HARD_DELETE=1`; the refusal names the CLI command `book-memex archive --hard <uri>`. |
+| `restore_record` | `uri` | `{uri, archived_at: null}`. Restoring a live record changes nothing. |
 
-| Name | Type | Default | Description |
-|------|------|---------|-------------|
-| `sql` | `str` | required | A `SELECT` statement. Use `?` positional placeholders. |
-| `params` | `list` | `None` | Values for the placeholders. |
-| `max_rows` | `int` | `1000` | Maximum rows returned. |
+### Search and reading
 
-**Returns:** `{"columns": [...], "rows": [[...], ...], "row_count": N}`, with
-`"truncated": true` when more rows exist, or `{"error": "..."}`.
+Search words match literally and all are required; `raw_fts=true` reads the
+query as FTS5 syntax. List and search tools take `limit` and `offset` and
+return `has_more` and `next_offset`. Archived records, the reading sessions of
+an archived book and notes whose books are all archived stay out of default
+results; `include_archived=true` shows them.
 
-Read-only access is enforced in three layers: the statement must start with
-`SELECT` (SQLite also rejects multiple statements per call), the connection is
-opened with `?mode=ro`, and a SQLite authorizer allows only `SELECT`, `READ`, and
-`FUNCTION` operations.
+| Tool | Parameters | Returns |
+|------|------------|---------|
+| `search_books` | `query`, `author`, `subject`, `language`, `format`, `reading_status`, `favorite`, `raw_fts=False`, `include_archived=False`, `limit=20` (1..100), `offset=0` | `{books, has_more, next_offset}`. With no query and no filter it lists the library by title. |
+| `search_content` | `query`, `book_uri=None`, `raw_fts=False`, `prefix=False`, `include_archived=False`, `limit=20` (1..100), `offset=0` | `{hits, has_more, next_offset}`. Each hit has a snippet and a `uri` with the passage fragment for `get_record`. |
+| `get_segments` | `book_uri`, `segment_type=None`, `start_index=None`, `limit=10` (1..50), `offset=0`, `max_chars=60000` (1000..200000), `text_offset=0`, `include_archived=False` | A book's text segment by segment (EPUB chapters, PDF pages, a TXT file). A cut segment has `truncated: true`; `next_offset` / `next_text_offset` say where to continue. `book_id` is a deprecated alias of `book_uri`. |
+| `recent_activity` | `since=None`, `kinds=None` (`book`, `marginalia`, `reading`), `include_archived=False`, `limit=50` (1..200), `offset=0` | `{events, has_more, next_offset}`, newest first. |
+| `library_stats` | none | Counts of live and archived books, files by format, languages, reading status, notes by scope and sessions, and text-index coverage. |
 
-### `update_books`
+### Marginalia
 
-Batch metadata updates: `{book_id: {field: value, ...}, ...}`.
+| Tool | Parameters | Notes |
+|------|------------|-------|
+| `add_marginalia` | `target_uris` (0 or more book URIs), `body`, `highlighted_text`, `page_number`, `position`, `category`, `color`, `pinned` | No target: a collection note; one book with `page_number` or `position`: a highlight; one book without: a book note; several: a cross-book note. Returns the note with its `id` and `uri`. `book_uris` and `content` are deprecated aliases. |
+| `list_marginalia` | `target_uri=None`, `since=None`, `scope=None`, `include_archived=False`, `limit=50` (1..200), `offset=0` | One book's notes in reading order, or all notes, most recently changed first (before contract v2 a call without a target listed collection notes only; that is now `scope=collection_note`). `book_id` is a deprecated alias of `target_uri`. |
+| `update_marginalia` | `id_or_uri`, `body`, `highlighted_text`, `category`, `color`, `pinned`, `page_number`, `position`, `target_uris` | Only the fields given change; `target_uris` replaces the linked books. `uuid` and `content` are deprecated aliases. |
 
-- **Scalar fields**: any column of `Book` or `PersonalMetadata` (for example
-  `title`, `language`, `rating`, `reading_status`, `favorite`). Date-time
-  columns (`date_started`, `date_finished`, ...) take ISO 8601 strings; times
-  with an offset are stored as UTC.
+Notes are archived, restored and hard-deleted through `archive_record` and
+`restore_record`.
+
+### Reading sessions and progress
+
+| Tool | Parameters | Notes |
+|------|------------|-------|
+| `start_reading_session` | `book_uri`, `start_anchor=None` | Anchor is a CFI or page dict. |
+| `end_reading_session` | `uuid` (or URI), `end_anchor=None` | Idempotent. |
+| `list_reading_sessions` | `book_uri=None`, `since=None`, `include_archived=False`, `limit=50` (1..200), `offset=0` | Newest first; one book's or all. |
+| `get_reading_progress` | `book_uri` | Anchor and percentage, or nulls. |
+| `set_reading_progress` | `anchor`, `book_uri`, `percentage=None`, `force=False` | Refuses to go backwards unless `force=true`. |
+
+`book_id` is a deprecated alias of `book_uri` on all five.
+
+### Book metadata
+
+`update_books(updates)` takes `{<book id or book URI>: {field: value, ...}}`:
+
+- **Scalar fields**: `Book` and `PersonalMetadata` columns (for example
+  `title`, `language`, `rating` 0-5, `reading_status` one of unread, reading,
+  read, abandoned, `reading_progress` 0-100, `favorite`). Date-time columns
+  take ISO 8601 strings; times with an offset are stored as UTC.
+  `archived_at` and `changed_at` are refused: archive and restore go through
+  `archive_record` / `restore_record` (which keep the first archive time),
+  and `changed_at` is the change cursor the archive sets on every write.
 - **Collection operations**: `add_tags` / `remove_tags`, `add_authors` /
   `remove_authors`, `add_subjects` / `remove_subjects` (lists of strings).
-- **Merge**: `{"merge_into": target_id}` merges the book into the target; it
-  cannot be combined with other fields. Files, identifiers, sessions,
-  marginalia links, reviews and view overrides move to the target.
+- **Merge**: `{"merge_into": <book id or URI>}` merges the book into that one;
+  it cannot be combined with other fields. The merged book's URI then
+  resolves to the survivor (`get_record` adds `merged_into`).
 
 ```json
 {
   "42": {"rating": 5.0, "add_tags": ["favorites", "technical/python"]},
-  "99": {"merge_into": 42}
+  "book-memex://book/abc123": {"merge_into": 42}
 }
 ```
 
-**Returns:** `{"updated": [book_id, ...], "errors": {book_id: "message", ...}}`.
-Each book's changes are applied in their own savepoint: a book is listed under
-`updated` only if its changes were written, and a failing book is rolled back
-without affecting the others.
+Returns `{"updated": [...], "errors": {key: "message"}}`, keyed as the caller
+keyed them. Each book's changes run in their own savepoint: a book is listed
+under `updated` only once its changes were written, and a failing book is
+rolled back without affecting the others.
 
-### `get_record`
+### Deprecated aliases
 
-Resolves a `book-memex://` URI to its record. This is the archive's
-record-resolution contract tool, used by the `memex` federation to follow
-cross-archive trail steps.
+Kept for one release; each logs a deprecation once per process and its
+description names the replacement.
 
-| Name | Type | Description |
-|------|------|-------------|
-| `uri` | `str` | `book-memex://book/<unique_id>`, `book-memex://marginalia/<uuid>`, or `book-memex://reading/<uuid>`. |
-
-Archived (soft-deleted) records still resolve.
-
-### `get_record_kinds`
-
-Declares the URI kinds this archive resolves and the table and id column behind
-each. Part of the `*-memex` archive contract; the federation's conformance checks
-use it. **Parameters:** none.
-
-```json
-{"kinds": [
-  {"kind": "book", "table": "books", "id_column": "unique_id"},
-  {"kind": "marginalia", "table": "marginalia", "id_column": "uuid"},
-  {"kind": "reading", "table": "reading_sessions", "id_column": "uuid"}
-]}
-```
-
-### Marginalia tools
-
-| Tool | Parameters | Notes |
-|------|------------|-------|
-| `list_marginalia` | `book_id=None`, `scope=None`, `include_archived=False`, `limit=50` | With `book_id`, that book's marginalia; without it, collection notes. `scope` is one of `highlight`, `book_note`, `collection_note`, `cross_book_note`. |
-| `get_marginalia` | `uuid` | UUID or URI. |
-| `add_marginalia` | `book_uris`, `content`, `highlighted_text`, `page_number`, `position`, `category`, `color`, `pinned` | Linked to zero or more books by URI. One book plus a location is a highlight; one book without a location a book note; no books a collection note; several books a cross-book note. |
-| `update_marginalia` | `uuid`, `content`, `highlighted_text`, `category`, `color`, `pinned` | Only the fields you pass change. |
-| `delete_marginalia` | `uuid`, `hard=False` | Archives by default; `hard=True` deletes irreversibly. |
-| `restore_marginalia` | `uuid` | Clears `archived_at`. |
-
-### Reading tools
-
-| Tool | Parameters | Notes |
-|------|------------|-------|
-| `start_reading_session` | `book_id`, `start_anchor=None` | Anchor is a CFI or page dict. |
-| `end_reading_session` | `uuid`, `end_anchor=None` | Idempotent. |
-| `list_reading_sessions` | `book_id`, `include_archived=False`, `limit=50` | |
-| `delete_reading_session` | `uuid`, `hard=False` | Archives by default. |
-| `restore_reading_session` | `uuid` | |
-| `get_reading_progress` | `book_id` | Anchor plus percentage. |
-| `set_reading_progress` | `book_id`, `anchor`, `percentage=None`, `force=False` | Rejects backward progress unless `force=True`; an unknown `book_id` is a not-found error. |
-
-### Content search and segment tools
-
-These are the RAG-ready surface: they operate on the per-segment
-`book_content` table (EPUB chapters, PDF pages, plaintext files). Segments of
-soft-deleted books or files are hidden unless `include_archived=True`.
-
-| Tool | Parameters | Notes |
-|------|------------|-------|
-| `search_book_content` | `book_id`, `query`, `limit=20`, `advanced=False`, `include_archived=False` | FTS5 search within one book. Returns ranked snippets, each with its anchor and a pre-built URI fragment. Queries are sanitized against FTS5 operator injection unless `advanced=True`. |
-| `search_library_content` | `query`, `limit=20`, `advanced=False`, `include_archived=False` | Same, across all books; hits include `book_uri`. |
-| `get_segment` | `book_id`, `segment_type`, `segment_index`, `include_archived=False` | One segment's full text, anchor, and extractor version. |
-| `get_segments` | `book_id`, `limit=50`, `offset=0`, `include_archived=False` | Paginated segments with full text, ordered by `segment_index`. |
+| Alias | Use instead |
+|-------|-------------|
+| `get_marginalia` | `get_record` |
+| `delete_marginalia` | `archive_record` |
+| `restore_marginalia` | `restore_record` |
+| `delete_reading_session` | `archive_record` |
+| `restore_reading_session` | `restore_record` |
+| `search_book_content` | `search_content(book_uri=...)` |
+| `search_library_content` | `search_content` |
+| `get_segment` | `get_segments` |
 
 ## Architecture
 
 The server lives in `book_memex/mcp/`:
 
-- `server.py`: creates the FastMCP instance, registers the tools (each wrapped
-  to roll back on error and release the session after the call), runs stdio.
+- `server.py`: creates the server with the official SDK (`mcp.server.FastMCP`),
+  registers the tools (each wrapped to roll back on error and release the
+  session after the call), and runs stdio. `run_server` opens the library with
+  `Library.open(path, create=False, migrate=False)`.
 - `tools.py`: the `*_impl` tool implementations. They sit on the same service
-  layer (`MarginaliaService`, `ReadingSessionService`, ...) as the REST API, so the
-  two surfaces expose matching operations and serialization. Content search uses
-  `services/content_search.py`.
-- `sql_executor.py`: `ReadOnlySQLExecutor`, the three-layer read-only SQL runner.
+  layer (`MarginaliaService`, `ReadingSessionService`, `services/content_search`,
+  `services/book_search`, `services/changes`, ...) as the REST API and the CLI,
+  so the surfaces expose matching operations and serialization. The CLI's
+  `archive` and `restore` commands call `archive_record_impl` and
+  `restore_record_impl`.
+- `schema.py`: builds the `get_schema` result (contract C14).
+- `sql_executor.py`: `run_sql`, the C12 envelope over `arkiv.kit.sql.run_readonly`
+  with `SqlBounds`.
 
 ## See also
 

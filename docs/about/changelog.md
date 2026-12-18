@@ -96,6 +96,38 @@ many of those commands have since been renamed or removed (see the
 - A book merged into another keeps resolving by its old URI, and a note
   about a hard-deleted book keeps that book's URI.
 
+### December 2026 audit (closure pass, 2026-12-18)
+
+- `book-memex archive <uri> [--hard]` and `book-memex restore <uri>` archive,
+  hard-delete and restore any record by URI: a book, a note or a reading
+  session. The CLI had no hard delete for notes or reading sessions; the MCP
+  hard-delete refusal now names `book-memex archive --hard <uri>`.
+- `Library.open(path, create=False, migrate=False)` is the one open policy
+  for the CLI, the REST server and the MCP server. `mcp` never creates or
+  migrates a library: a missing one (a missing parent directory included) is
+  one stderr line naming the path and `book-memex lib init <path>`, exit 1,
+  before any JSON-RPC.
+- Messages never paste a path, id or URI into a suggested command: they use
+  `<path>`, `<id>` and `<uri>` placeholders, and the one hint that must name a
+  path (`lib migrate`) shell-quotes it. `import calibre` and `import folder`
+  named a command that does not exist (`book-memex init`).
+- `lib migrate` drops the unused `concepts`, `book_concepts` and
+  `concept_relations` tables, only when all three are empty and after its
+  snapshot; otherwise it stops with their row counts and drops nothing. The
+  `Concept` models are gone (`git show 1e938cd:book_memex/db/models.py`).
+- `update_books` refuses `archived_at` and `changed_at`: archiving goes through
+  `archive_record`, which keeps the first archive time.
+- `query search --strict` reports an unknown `field:` on stderr and exits 2.
+  A query or title containing rich markup such as `[/]` no longer fails the
+  search.
+- Calibre imports count new books, duplicates and files of archived books,
+  like folder imports, in the CLI and over REST; an entry is counted by its
+  most significant format, not its last. An OPF with no identifier, or with a
+  single one, no longer fails the import.
+- `export arkiv` loads identifiers and reading sessions' books in batches
+  (it ran one query per book and per session).
+- `docs/integrations/mcp.md` describes the contract-v2 tools.
+
 ### Removed
 
 Seven exporter modules and their templates had no caller (no CLI command,
