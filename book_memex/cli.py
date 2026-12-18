@@ -8,20 +8,24 @@ from typing import List, Optional
 from datetime import datetime
 import typer
 from rich.console import Console
-from rich.logging import RichHandler
 from rich.progress import Progress
 from rich.prompt import Confirm
 from rich.traceback import install
 from rich.table import Table
-from rich.markup import escape as escape_markup
+
+from ._display import TerminalSafeRichHandler, harden, safe
+
+# Every console below replaces C0, DEL and C1 controls in what it prints: a
+# backstop for the call sites, which pass archive values through safe()
+# (closure D15). Machine formats bypass the consoles through _emit.
 
 # Initialize Rich Traceback for better error messages
-install(show_locals=True)
+install(show_locals=True, console=harden(Console(stderr=True)))
 
 # Initialize Rich Console
-console = Console()
+console = harden(Console())
 # Warnings that must not end up in redirected command output.
-err_console = Console(stderr=True)
+err_console = harden(Console(stderr=True))
 
 
 def _print_unwrapped(message: object, *, style: str = "red", prefix: str = "Error: ",
@@ -32,9 +36,10 @@ def _print_unwrapped(message: object, *, style: str = "red", prefix: str = "Erro
     terminal), which split the suggested ``book-memex lib migrate <path>``
     inside the command and the path, so it could not be copied in one piece;
     and it reads ``[...]`` in a path as markup. ``soft_wrap`` turns the
-    wrapping off and the escape keeps the text as written.
+    wrapping off, and ``safe`` keeps the text as written, on one line,
+    with no control character to drive the terminal (D15).
     """
-    text = prefix + escape_markup(str(message))
+    text = prefix + safe(message)
     if style:
         text = f"[{style}]{text}[/{style}]"
     (err_console if out is None else out).print(text, soft_wrap=True)
@@ -46,7 +51,9 @@ logging.basicConfig(
     level=logging.INFO,  # Set to INFO by default, DEBUG if verbose
     format="%(message)s",
     datefmt="[%X]",
-    handlers=[RichHandler(console=Console(stderr=True), rich_tracebacks=True)]
+    # Messages name files, titles and exception text: the handler cleans
+    # them, and its console cleans the tracebacks (D15).
+    handlers=[TerminalSafeRichHandler(console=harden(Console(stderr=True)), rich_tracebacks=True)]
 )
 logger = logging.getLogger(__name__)
 
@@ -71,10 +78,9 @@ def _import_headline(outcome, book) -> str:
     imported. Re-adding a file of a soft-deleted book leaves that book
     archived (audit 2026-12-17, book-A-B20).
     """
-    from rich.markup import escape
     from .services.import_service import ImportOutcome
 
-    title = escape(book.title or "")
+    title = safe(book.title or "")
     if outcome == ImportOutcome.ARCHIVED_DUPLICATE:
         return (
             f"[yellow]! Book is archived (soft-deleted): {title}. "
@@ -281,20 +287,20 @@ def init(
     library_path = Path(library_path).expanduser()
 
     if library_path.exists() and any(library_path.iterdir()):
-        console.print(f"[yellow]Warning: Directory {library_path} already exists and is not empty[/yellow]")
+        console.print(f"[yellow]Warning: Directory {safe(library_path)} already exists and is not empty[/yellow]")
         if not Confirm.ask("Continue anyway?"):
             raise typer.Exit(code=0)
 
     try:
         lib = open_library(library_path, echo=echo_sql, create=True)
         lib.close()
-        console.print(f"[green]✓ Library initialized at {library_path}[/green]")
-        console.print(f"  Database: {library_path / 'library.db'}")
+        console.print(f"[green]✓ Library initialized at {safe(library_path)}[/green]")
+        console.print(f"  Database: {safe(library_path / 'library.db')}")
         console.print(f"  Use 'book-memex import' to add books")
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error initializing library: {e}[/red]")
+        console.print(f"[red]Error initializing library: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -352,7 +358,7 @@ def migrate(
             return
 
         if check_only:
-            console.print(f"[cyan]Checking migrations for {library_path}...[/cyan]")
+            console.print(f"[cyan]Checking migrations for {safe(library_path)}...[/cyan]")
             results = check_migrations(library_path)
             current = get_schema_version(engine)
 
@@ -370,15 +376,15 @@ def migrate(
             pending = pending_migrations(library_path)
             if pending and not no_backup:
                 snapshot = snapshot_before_migrate(library_path)
-                console.print(f"[cyan]Snapshot of library.db saved to {snapshot}[/cyan]")
-            console.print(f"[cyan]Running migrations on {library_path}...[/cyan]")
+                console.print(f"[cyan]Snapshot of library.db saved to {safe(snapshot)}[/cyan]")
+            console.print(f"[cyan]Running migrations on {safe(library_path)}...[/cyan]")
             # The heavy steps (FTS rebuilds, backfills; db.heavy_migrations)
             # take their own snapshot unless --no-backup, or unless the one
             # above was just written.
             results = run_all_migrations(
                 library_path,
                 snapshot=not no_backup and not pending,
-                on_snapshot=lambda p: console.print(f"[cyan]Snapshot of library.db saved to {p}[/cyan]"),
+                on_snapshot=lambda p: console.print(f"[cyan]Snapshot of library.db saved to {safe(p)}[/cyan]"),
             )
 
             applied = [name for name, was_applied in results.items() if was_applied]
@@ -438,7 +444,7 @@ def repair_content_cmd(
 
     def progress(done, total, file_row, result):
         if result is not None:
-            err_console.print(f"[dim]{done}/{total} file {file_row.id} ({file_row.format}): {result.status}[/dim]")
+            err_console.print(f"[dim]{done}/{total} file {file_row.id} ({safe(file_row.format)}): {result.status}[/dim]")
 
     opener = None
     if finalize:
@@ -481,7 +487,7 @@ def journal_mode_cmd(
     try:
         got = set_journal_mode(library_path, mode)
     except (ValueError, FileNotFoundError) as exc:
-        console.print(f"[red]{exc}[/red]")
+        console.print(f"[red]{safe(exc)}[/red]")
         raise typer.Exit(code=1)
     console.print(f"journal_mode={got}")
 
@@ -519,7 +525,7 @@ def backup(
     covers_dir = library_path / "covers"
 
     if not db_path.exists():
-        console.print(f"[red]Error: Database not found: {db_path}[/red]")
+        console.print(f"[red]Error: Database not found: {safe(db_path)}[/red]")
         raise typer.Exit(code=1)
 
     # Determine archive type
@@ -535,11 +541,11 @@ def backup(
     out_resolved = output.resolve()
     for managed in (files_dir, covers_dir):
         if out_resolved.is_relative_to(managed.resolve()):
-            console.print(f"[red]Error: Output must not be inside {managed}[/red]")
+            console.print(f"[red]Error: Output must not be inside {safe(managed)}[/red]")
             raise typer.Exit(code=1)
 
     try:
-        console.print(f"[cyan]Creating backup of {library_path}...[/cyan]")
+        console.print(f"[cyan]Creating backup of {safe(library_path)}...[/cyan]")
 
         file_count = 0
         total_size = 0
@@ -577,7 +583,7 @@ def backup(
 
         backup_size = output.stat().st_size
 
-        console.print(f"\n[green]✓ Backup created: {output}[/green]")
+        console.print(f"\n[green]✓ Backup created: {safe(output)}[/green]")
         console.print(f"  Files: {file_count}")
         console.print(f"  Original size: {total_size / 1024 / 1024:.1f} MB")
         console.print(f"  Backup size: {backup_size / 1024 / 1024:.1f} MB")
@@ -585,7 +591,7 @@ def backup(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error creating backup: {e}[/red]")
+        console.print(f"[red]Error creating backup: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -680,27 +686,27 @@ def restore(
     library_path = library_path.expanduser()
 
     if not backup_file.is_file():
-        console.print(f"[red]Error: Backup file not found: {backup_file}[/red]")
+        console.print(f"[red]Error: Backup file not found: {safe(backup_file)}[/red]")
         raise typer.Exit(code=1)
 
     target = library_path.resolve()
     backup_resolved = backup_file.resolve()
     if backup_resolved.is_relative_to(target):
         console.print(
-            f"[red]Error: The backup file is inside the target library ({target}).[/red]"
+            f"[red]Error: The backup file is inside the target library ({safe(target)}).[/red]"
         )
         console.print("[yellow]Move the backup outside the library, then restore.[/yellow]")
         raise typer.Exit(code=1)
 
     if target.exists() and not force:
-        console.print(f"[red]Error: Library path exists: {library_path}[/red]")
+        console.print(f"[red]Error: Library path exists: {safe(library_path)}[/red]")
         console.print("[yellow]Use --force to replace it (the old library is kept as a .bak directory)[/yellow]")
         raise typer.Exit(code=1)
 
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.restore-", dir=target.parent))
 
-    console.print(f"[cyan]Restoring from {backup_file}...[/cyan]")
+    console.print(f"[cyan]Restoring from {safe(backup_file)}...[/cyan]")
     try:
         _extract_backup(backup_file, staging)
         ok, detail = integrity_ok(staging / "library.db")
@@ -708,7 +714,7 @@ def restore(
             raise ValueError(detail)
     except Exception as e:
         shutil.rmtree(staging, ignore_errors=True)
-        console.print(f"[red]Error restoring backup: {e}[/red]")
+        console.print(f"[red]Error restoring backup: {safe(e)}[/red]")
         console.print("[yellow]Nothing was changed.[/yellow]")
         raise typer.Exit(code=1)
 
@@ -722,20 +728,20 @@ def restore(
             # race...). The staging copy can be as large as the library, so
             # never leave it behind.
             shutil.rmtree(staging, ignore_errors=True)
-            console.print(f"[red]Error restoring backup: cannot move the existing library aside: {e}[/red]")
+            console.print(f"[red]Error restoring backup: cannot move the existing library aside: {safe(e)}[/red]")
             console.print("[yellow]Nothing was changed.[/yellow]")
             raise typer.Exit(code=1)
         try:
             os.rename(staging, target)
         except OSError as e:
             shutil.rmtree(staging, ignore_errors=True)
-            console.print(f"[red]Error restoring backup: {e}[/red]")
+            console.print(f"[red]Error restoring backup: {safe(e)}[/red]")
             try:
                 os.rename(previous, target)
             except OSError as back_err:
                 console.print(
-                    f"[red]Could not move the existing library back ({back_err}); "
-                    f"it is intact at {previous}[/red]"
+                    f"[red]Could not move the existing library back ({safe(back_err)}); "
+                    f"it is intact at {safe(previous)}[/red]"
                 )
             else:
                 console.print("[yellow]The existing library was put back unchanged.[/yellow]")
@@ -745,13 +751,13 @@ def restore(
             os.rename(staging, target)
         except OSError as e:
             shutil.rmtree(staging, ignore_errors=True)
-            console.print(f"[red]Error restoring backup: {e}[/red]")
+            console.print(f"[red]Error restoring backup: {safe(e)}[/red]")
             console.print("[yellow]Nothing was changed.[/yellow]")
             raise typer.Exit(code=1)
 
-    console.print(f"\n[green]✓ Library restored to: {library_path}[/green]")
+    console.print(f"\n[green]✓ Library restored to: {safe(library_path)}[/green]")
     if previous is not None:
-        console.print(f"  Previous library kept at: {previous}")
+        console.print(f"  Previous library kept at: {safe(previous)}")
         console.print("  [dim]Delete it once you have checked the restored library.[/dim]")
 
     try:
@@ -762,7 +768,7 @@ def restore(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[yellow]Restored, but could not open the library: {e}[/yellow]")
+        console.print(f"[yellow]Restored, but could not open the library: {safe(e)}[/yellow]")
         raise typer.Exit(code=1)
 
 
@@ -858,9 +864,9 @@ def check(
                     f"matches the generator:[/yellow]"
                 )
                 for bid, stored, expected, title in mismatches:
-                    console.print(f"  • [{bid}] {title}")
-                    console.print(f"      stored:   {stored}")
-                    console.print(f"      expected: {expected}")
+                    console.print(f"  • [{bid}] {safe(title)}")
+                    console.print(f"      stored:   {safe(stored)}")
+                    console.print(f"      expected: {safe(expected)}")
                 console.print(
                     "\n[dim]These are not auto-fixed: changing a unique_id would break "
                     "existing book-memex://book/<id> references in trails and marginalia.[/dim]"
@@ -874,7 +880,7 @@ def check(
                     f"they may be distinct books merged into one record:[/yellow]"
                 )
                 for bid, title, count, dups in merged:
-                    console.print(f"  • [{bid}] {title}: {count} files ({', '.join(dups)} repeated)")
+                    console.print(f"  • [{bid}] {safe(title)}: {count} files ({safe(', '.join(dups))} repeated)")
                 console.print(
                     "\n[dim]Review them with `book-memex book info <id>`. Nothing is split "
                     "automatically.[/dim]"
@@ -893,8 +899,8 @@ def check(
                     if by_title:
                         signs.append(f"title '{title}'")
                     console.print(
-                        f"  • [{bid}] {title}: {count} file(s) ({', '.join(fmts) or 'none'}); "
-                        f"{', '.join(signs)}"
+                        f"  • [{bid}] {safe(title)}: {count} file(s) ({safe(', '.join(fmts) or 'none')}); "
+                        f"{safe(', '.join(signs))}"
                     )
                 console.print(
                     "\n[dim]Fix the metadata with `book-memex book edit <id>`. The book's id is "
@@ -915,7 +921,7 @@ def check(
             "hash_mismatches": [],
         }
 
-        console.print(f"[cyan]Checking library integrity: {library_path}[/cyan]\n")
+        console.print(f"[cyan]Checking library integrity: {safe(library_path)}[/cyan]\n")
 
         # Get all files from database
         from .db.models import File, Book
@@ -932,9 +938,9 @@ def check(
                     "path": f.path,
                     "book_id": f.book_id,
                 })
-                console.print(f"  [red]✗ Missing: {f.path}[/red]")
+                console.print(f"  [red]✗ Missing: {safe(f.path)}[/red]")
             elif verbose:
-                console.print(f"  [green]✓ {f.path}[/green]")
+                console.print(f"  [green]✓ {safe(f.path)}[/green]")
 
         # Check for orphan files on disk
         console.print("\n[bold]Checking for orphan files...[/bold]")
@@ -946,9 +952,9 @@ def check(
 
                     if rel_path not in db_file_paths:
                         issues["orphan_files"].append(rel_path)
-                        console.print(f"  [yellow]? Orphan: {rel_path}[/yellow]")
+                        console.print(f"  [yellow]? Orphan: {safe(rel_path)}[/yellow]")
                     elif verbose:
-                        console.print(f"  [green]✓ {rel_path}[/green]")
+                        console.print(f"  [green]✓ {safe(rel_path)}[/green]")
 
         # Re-hash files on request (streams every byte, so opt-in).
         if verify_hashes:
@@ -964,9 +970,9 @@ def check(
                         "path": f.path,
                         "book_id": f.book_id,
                     })
-                    console.print(f"  [red]✗ Hash mismatch: {f.path}[/red]")
+                    console.print(f"  [red]✗ Hash mismatch: {safe(f.path)}[/red]")
                 elif verbose:
-                    console.print(f"  [green]✓ {f.path}[/green]")
+                    console.print(f"  [green]✓ {safe(f.path)}[/green]")
 
         # Check for books without files
         console.print("\n[bold]Checking for books without files...[/bold]")
@@ -979,7 +985,7 @@ def check(
                 "id": book.id,
                 "title": book.title,
             })
-            console.print(f"  [yellow]? Book #{book.id}: {book.title[:50]}[/yellow]")
+            console.print(f"  [yellow]? Book #{book.id}: {safe(book.title[:50])}[/yellow]")
 
         # Summary
         console.print("\n[bold]Summary:[/bold]")
@@ -1005,7 +1011,7 @@ def check(
                 file_obj = lib.session.get(File, item["id"])
                 if file_obj:
                     lib.session.delete(file_obj)
-                    console.print(f"  [dim]Removed DB entry for: {item['path']}[/dim]")
+                    console.print(f"  [dim]Removed DB entry for: {safe(item['path'])}[/dim]")
             lib.session.commit()
             console.print("[green]✓ Fixed missing file entries[/green]")
 
@@ -1018,7 +1024,7 @@ def check(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error checking library: {e}[/red]")
+        console.print(f"[red]Error checking library: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -1051,7 +1057,7 @@ def import_add(
     from .extract_metadata import extract_metadata
 
     if not file_path.exists():
-        console.print(f"[red]Error: File not found: {file_path}[/red]")
+        console.print(f"[red]Error: File not found: {safe(file_path)}[/red]")
         raise typer.Exit(code=1)
 
     library_path = resolve_library_path(library_path)
@@ -1104,7 +1110,7 @@ def import_add(
         if book:
             console.print(_import_headline(lib.last_import_outcome, book))
             console.print(f"  ID: {book.id}")
-            console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+            console.print(f"  Authors: {safe(', '.join(a.name for a in book.authors))}")
             console.print(f"  Files: {len(book.files)}")
         else:
             console.print("[yellow]Import failed or book already exists[/yellow]")
@@ -1114,7 +1120,7 @@ def import_add(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error importing book: {e}[/red]")
+        console.print(f"[red]Error importing book: {safe(e)}[/red]")
         logger.exception("Import error details:")
         raise typer.Exit(code=1)
 
@@ -1137,7 +1143,7 @@ def import_calibre(
     """
 
     if not calibre_path.exists():
-        console.print(f"[red]Error: Calibre library not found: {calibre_path}[/red]")
+        console.print(f"[red]Error: Calibre library not found: {safe(calibre_path)}[/red]")
         raise typer.Exit(code=1)
 
     if not library_path.exists():
@@ -1208,7 +1214,7 @@ def import_calibre(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error importing Calibre library: {e}[/red]")
+        console.print(f"[red]Error importing Calibre library: {safe(e)}[/red]")
         logger.exception("Calibre import error details:")
         raise typer.Exit(code=1)
 
@@ -1249,11 +1255,11 @@ def import_folder(
     import time
 
     if not folder_path.exists():
-        console.print(f"[red]Error: Folder not found: {folder_path}[/red]")
+        console.print(f"[red]Error: Folder not found: {safe(folder_path)}[/red]")
         raise typer.Exit(code=1)
 
     if not folder_path.is_dir():
-        console.print(f"[red]Error: Not a directory: {folder_path}[/red]")
+        console.print(f"[red]Error: Not a directory: {safe(folder_path)}[/red]")
         raise typer.Exit(code=1)
 
     library_path = resolve_library_path(library_path)
@@ -1311,7 +1317,7 @@ def import_folder(
         if dry_run:
             console.print("\n[yellow]Dry run mode - no files will be imported[/yellow]\n")
             for fp in ebook_files[:20]:  # Show first 20
-                console.print(f"  • {fp.name}")
+                console.print(f"  • {safe(fp.name)}")
             if len(ebook_files) > 20:
                 console.print(f"  ... and {len(ebook_files) - 20} more")
             lib.close()
@@ -1343,7 +1349,7 @@ def import_folder(
                 else:
                     eta = "calculating..."
 
-                progress.update(task, description=f"[cyan]{file_path.name[:40]}", eta=eta)
+                progress.update(task, description=f"[cyan]{safe(file_path.name[:40])}", eta=eta)
 
                 try:
                     # Check if already imported (by hash) for resume
@@ -1396,14 +1402,14 @@ def import_folder(
             with open(log_failures, 'w') as f:
                 for path, error in failed_files:
                     f.write(f"{path}\t{error}\n")
-            console.print(f"\n[dim]Failed imports logged to: {log_failures}[/dim]")
+            console.print(f"\n[dim]Failed imports logged to: {safe(log_failures)}[/dim]")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error importing folder: {e}[/red]")
+        console.print(f"[red]Error importing folder: {safe(e)}[/red]")
         logger.exception("Folder import error details:")
         raise typer.Exit(code=1)
 
@@ -1437,22 +1443,22 @@ def import_url(
     try:
         lib = open_library(library_path, create=True)
         try:
-            console.print(f"Downloading from: {url}")
+            console.print(f"Downloading from: {safe(url)}")
             # Streamed into a private temp dir under the original file name;
             # removed on every path (book-B-B25).
             with remote_import.download_dir() as tmp_dir:
                 with httpx.Client(follow_redirects=True, timeout=60.0) as client:
                     tmp_path = remote_import.download(url, tmp_dir, client=client)
                 size_kb = tmp_path.stat().st_size / 1024
-                console.print(f"Downloaded: {tmp_path.name} ({size_kb:.1f} KB)")
+                console.print(f"Downloaded: {safe(tmp_path.name)} ({size_kb:.1f} KB)")
                 book = remote_import.import_local_file(
                     lib, tmp_path, extract_text=not no_text, extract_cover=not no_cover
                 )
 
             if book:
-                console.print(f"[green]✓ Imported: {book.title}[/green]")
+                console.print(f"[green]✓ Imported: {safe(book.title)}[/green]")
                 console.print(f"  ID: {book.id}")
-                console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+                console.print(f"  Authors: {safe(', '.join(a.name for a in book.authors))}")
             else:
                 console.print("[yellow]Import failed or book already exists[/yellow]")
         finally:
@@ -1461,13 +1467,13 @@ def import_url(
     except typer.Exit:
         raise
     except remote_import.RemoteImportError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except httpx.HTTPError as e:
-        console.print(f"[red]Error downloading file: {e}[/red]")
+        console.print(f"[red]Error downloading file: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except Exception as e:
-        console.print(f"[red]Error importing from URL: {e}[/red]")
+        console.print(f"[red]Error importing from URL: {safe(e)}[/red]")
         logger.exception("URL import error details:")
         raise typer.Exit(code=1)
 
@@ -1506,7 +1512,7 @@ def import_opds(
     try:
         lib = open_library(library_path, create=True)
 
-        console.print(f"Fetching OPDS catalog: {opds_url}")
+        console.print(f"Fetching OPDS catalog: {safe(opds_url)}")
 
         with httpx.Client(follow_redirects=True, timeout=30.0) as client:
             feed = remote_import.fetch_feed(opds_url, client=client)
@@ -1545,7 +1551,7 @@ def import_opds(
                 for entry in entries:
                     title_el = remote_import.find_child(entry, 'atom:title', 'title', ns=ns)
                     title = (title_el.text or 'Unknown') if title_el is not None else 'Unknown'
-                    progress.update(task, description=f"[cyan]Importing: {title[:40]}...")
+                    progress.update(task, description=f"[cyan]Importing: {safe(title[:40])}...")
 
                     try:
                         # Find acquisition link
@@ -1612,13 +1618,13 @@ def import_opds(
     except typer.Exit:
         raise
     except httpx.HTTPError as e:
-        console.print(f"[red]Error fetching OPDS feed: {e}[/red]")
+        console.print(f"[red]Error fetching OPDS feed: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except ET.ParseError as e:
-        console.print(f"[red]Error parsing OPDS feed: {e}[/red]")
+        console.print(f"[red]Error parsing OPDS feed: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except Exception as e:
-        console.print(f"[red]Error importing from OPDS: {e}[/red]")
+        console.print(f"[red]Error importing from OPDS: {safe(e)}[/red]")
         logger.exception("OPDS import error details:")
         raise typer.Exit(code=1)
 
@@ -1646,7 +1652,7 @@ def import_isbn(
     try:
         clean_isbn = remote_import.validate_isbn(isbn)
     except remote_import.RemoteImportError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -1656,28 +1662,28 @@ def import_isbn(
             if existing is not None:
                 state = " (archived)" if existing.archived_at is not None else ""
                 console.print(
-                    f"[yellow]Already in library{state}: [{existing.id}] {existing.title}[/yellow]"
+                    f"[yellow]Already in library{state}: [{existing.id}] {safe(existing.title)}[/yellow]"
                 )
                 return
 
-            console.print(f"Looking up ISBN: {clean_isbn}")
+            console.print(f"Looking up ISBN: {safe(clean_isbn)}")
             with httpx.Client(timeout=15.0) as client:
                 metadata = remote_import.lookup_isbn(clean_isbn, client)
             if not metadata:
-                console.print(f"[red]Error: No book found for ISBN: {clean_isbn}[/red]")
+                console.print(f"[red]Error: No book found for ISBN: {safe(clean_isbn)}[/red]")
                 raise typer.Exit(code=1)
 
             # Canonical isbn_<n> id, FTS row, identifier row (book-B-B27).
             book, _created = remote_import.create_book_from_isbn(lib, clean_isbn, metadata)
 
-            console.print(f"[green]✓ Created: {book.title}[/green]")
+            console.print(f"[green]✓ Created: {safe(book.title)}[/green]")
             console.print(f"  ID: {book.id}")
             if book.authors:
-                console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+                console.print(f"  Authors: {safe(', '.join(a.name for a in book.authors))}")
             if book.publisher:
-                console.print(f"  Publisher: {book.publisher}")
+                console.print(f"  Publisher: {safe(book.publisher)}")
             if book.subjects:
-                console.print(f"  Subjects: {', '.join(s.name for s in book.subjects[:5])}")
+                console.print(f"  Subjects: {safe(', '.join(s.name for s in book.subjects[:5]))}")
             console.print(f"  [dim]Note: This is a metadata-only entry (no file attached)[/dim]")
         finally:
             lib.close()
@@ -1685,10 +1691,10 @@ def import_isbn(
     except typer.Exit:
         raise
     except httpx.HTTPError as e:
-        console.print(f"[red]Error looking up ISBN: {e}[/red]")
+        console.print(f"[red]Error looking up ISBN: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except Exception as e:
-        console.print(f"[red]Error importing from ISBN: {e}[/red]")
+        console.print(f"[red]Error importing from ISBN: {safe(e)}[/red]")
         logger.exception("ISBN import error details:")
         raise typer.Exit(code=1)
 
@@ -1740,7 +1746,7 @@ def search(
 
         # The query is the user's text: escaped, so "[...]" is not read as
         # rich markup (it raised MarkupError and turned a search into exit 1).
-        shown = escape_markup(query)
+        shown = safe(query)
         if not results:
             if offset > 0:
                 console.print(f"[yellow]No more results for: {shown}[/yellow]")
@@ -1760,9 +1766,9 @@ def search(
 
                 table.add_row(
                     str(book.id),
-                    escape_markup(book.title[:50]),
-                    escape_markup(authors),
-                    escape_markup(book.language or "?"),
+                    safe(book.title[:50]),
+                    safe(authors),
+                    safe(book.language or "?"),
                 )
 
             console.print(table)
@@ -1783,7 +1789,7 @@ def search(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error searching library: {e}[/red]")
+        console.print(f"[red]Error searching library: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -1827,20 +1833,20 @@ def stats(
         if stats['languages']:
             console.print("\n[bold]Languages:[/bold]")
             for lang, count in sorted(stats['languages'].items(), key=lambda x: x[1], reverse=True):
-                console.print(f"  {lang}: {count}")
+                console.print(f"  {safe(lang)}: {count}")
 
         # Format distribution
         if stats['formats']:
             console.print("\n[bold]Formats:[/bold]")
             for fmt, count in sorted(stats['formats'].items(), key=lambda x: x[1], reverse=True):
-                console.print(f"  {fmt}: {count}")
+                console.print(f"  {safe(fmt)}: {count}")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error getting library stats: {e}[/red]")
+        console.print(f"[red]Error getting library stats: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -1885,7 +1891,7 @@ def sql(
     db_path = library_path / 'library.db'
 
     if not db_path.exists():
-        console.print(f"[red]Error: Database not found at {db_path}[/red]")
+        console.print(f"[red]Error: Database not found at {safe(db_path)}[/red]")
         raise typer.Exit(code=1)
 
     max_rows = 1000 if limit is None else limit
@@ -1904,7 +1910,7 @@ def sql(
             max_bytes=None, deadline_s=timeout,
         )
     except ReadOnlyQueryError as exc:
-        console.print(f"[red]SQL Error: {escape_markup(str(exc))}[/red]")
+        console.print(f"[red]SQL Error: {safe(exc)}[/red]")
         raise typer.Exit(code=1)
 
     columns = result["columns"]
@@ -1926,9 +1932,9 @@ def sql(
     else:  # table format (default)
         table = Table(show_header=True, header_style="bold cyan")
         for col in columns:
-            table.add_column(escape_markup(col))
+            table.add_column(safe(col))
         for row in rows:
-            table.add_row(*[escape_markup(str(v)) if v is not None else "" for v in row])
+            table.add_row(*[safe(v) if v is not None else "" for v in row])
         console.print(table)
 
     console.print(f"\n[dim]{len(rows)} row(s) returned[/dim]")
@@ -2006,7 +2012,7 @@ def list_books(
                 books = books[offset:offset + limit]
 
             except ValueError as e:
-                console.print(f"[red]Error: {e}[/red]")
+                console.print(f"[red]Error: {safe(e)}[/red]")
                 lib.close()
                 raise typer.Exit(code=1)
         else:
@@ -2056,10 +2062,10 @@ def list_books(
 
                 table.add_row(
                     str(book.id),
-                    book.title[:40],
-                    authors[:30],
-                    book.language or "?",
-                    formats
+                    safe(book.title[:40]),
+                    safe(authors[:30]),
+                    safe(book.language or "?"),
+                    safe(formats),
                 )
 
             console.print(table)
@@ -2074,7 +2080,7 @@ def list_books(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error listing books: {e}[/red]")
+        console.print(f"[red]Error listing books: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2137,28 +2143,28 @@ def book_info(
             table.add_column("Field", style="cyan")
             table.add_column("Value")
 
-            table.add_row("Title", book.title)
-            table.add_row("Authors", ", ".join(a.name for a in book.authors))
-            table.add_row("Language", book.language or "")
-            table.add_row("Subjects", ", ".join(s.name for s in book.subjects))
-            table.add_row("Publisher", book.publisher or "")
-            table.add_row("Published", book.publication_date or "")
+            table.add_row("Title", safe(book.title or ""))
+            table.add_row("Authors", safe(", ".join(a.name for a in book.authors)))
+            table.add_row("Language", safe(book.language or ""))
+            table.add_row("Subjects", safe(", ".join(s.name for s in book.subjects)))
+            table.add_row("Publisher", safe(book.publisher or ""))
+            table.add_row("Published", safe(book.publication_date or ""))
             if book.series:
                 series_info = book.series
                 if book.series_index:
                     series_info += f" #{book.series_index}"
-                table.add_row("Series", series_info)
-            table.add_row("Tags", ", ".join(t.path for t in book.tags))
+                table.add_row("Series", safe(series_info))
+            table.add_row("Tags", safe(", ".join(t.path for t in book.tags)))
 
             if book.files:
                 files_str = ", ".join(f"{f.format} ({f.size_bytes or 0:,} bytes)" for f in book.files)
-                table.add_row("Files", files_str)
+                table.add_row("Files", safe(files_str))
 
             if book.personal:
                 pm = book.personal
                 table.add_row("Rating", f"{pm.rating}/5" if pm.rating else "Not rated")
                 table.add_row("Favorite", "Yes" if pm.favorite else "No")
-                table.add_row("Status", pm.reading_status or "unread")
+                table.add_row("Status", safe(pm.reading_status or "unread"))
                 if pm.reading_progress:
                     table.add_row("Progress", f"{pm.reading_progress}%")
 
@@ -2167,14 +2173,14 @@ def book_info(
             if book.description:
                 console.print("\n[bold]Description:[/bold]")
                 desc = book.description[:500] + ("..." if len(book.description) > 500 else "")
-                console.print(desc)
+                console.print(safe(desc, multiline=True))
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error getting book info: {e}[/red]")
+        console.print(f"[red]Error getting book info: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2212,17 +2218,17 @@ def book_status(
 
         if status:
             lib.update_reading_status(book_id, status)
-            console.print(f"[green]✓ Set status of '{book.title}' to: {status}[/green]")
+            console.print(f"[green]✓ Set status of '{safe(book.title)}' to: {safe(status)}[/green]")
         else:
             current = book.personal.reading_status if book.personal else "unread"
-            console.print(f"[cyan]{book.title}[/cyan]: {current}")
+            console.print(f"[cyan]{safe(book.title)}[/cyan]: {safe(current)}")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error updating status: {e}[/red]")
+        console.print(f"[red]Error updating status: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2259,17 +2265,17 @@ def book_progress(
             # Use update_reading_status with progress parameter (keeps current status)
             current_status = book.personal.reading_status if book.personal else "reading"
             lib.update_reading_status(book_id, current_status, progress=progress)
-            console.print(f"[green]✓ Set progress of '{book.title}' to: {progress}%[/green]")
+            console.print(f"[green]✓ Set progress of '{safe(book.title)}' to: {progress}%[/green]")
         else:
             current = book.personal.reading_progress if book.personal and book.personal.reading_progress else 0
-            console.print(f"[cyan]{book.title}[/cyan]: {current}%")
+            console.print(f"[cyan]{safe(book.title)}[/cyan]: {safe(current)}%")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error updating progress: {e}[/red]")
+        console.print(f"[red]Error updating progress: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2317,7 +2323,7 @@ def book_rate(
 
         book = lib.get_book(book_id)
         if book:
-            console.print(f"[green]✓ Rated '{book.title}': {rating} stars[/green]")
+            console.print(f"[green]✓ Rated '{safe(book.title)}': {rating} stars[/green]")
         else:
             console.print(f"[yellow]Book {book_id} not found[/yellow]")
 
@@ -2326,7 +2332,7 @@ def book_rate(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error rating book: {e}[/red]")
+        console.print(f"[red]Error rating book: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2353,7 +2359,7 @@ def book_favorite(
         book = lib.get_book(book_id)
         if book:
             action = "Removed from" if unfavorite else "Added to"
-            console.print(f"[green]✓ {action} favorites: '{book.title}'[/green]")
+            console.print(f"[green]✓ {action} favorites: '{safe(book.title)}'[/green]")
         else:
             console.print(f"[yellow]Book {book_id} not found[/yellow]")
 
@@ -2362,7 +2368,7 @@ def book_favorite(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error updating favorite: {e}[/red]")
+        console.print(f"[red]Error updating favorite: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2398,7 +2404,7 @@ def book_tag(
 
         book = lib.get_book(book_id)
         if book:
-            console.print(f"[green]✓ {action} '{book.title}': {', '.join(tag_list)}[/green]")
+            console.print(f"[green]✓ {action} '{safe(book.title)}': {safe(', '.join(tag_list))}[/green]")
         else:
             console.print(f"[yellow]Book {book_id} not found[/yellow]")
 
@@ -2407,7 +2413,7 @@ def book_tag(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error updating tags: {e}[/red]")
+        console.print(f"[red]Error updating tags: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2457,8 +2463,8 @@ def book_delete(
         mode = "permanently delete" if hard else "archive (soft delete)"
         console.print(f"[cyan]Book to {mode}:[/cyan]")
         console.print(f"  ID: {book.id}")
-        console.print(f"  Title: {book.title}")
-        console.print(f"  Authors: {', '.join(a.name for a in book.authors)}")
+        console.print(f"  Title: {safe(book.title)}")
+        console.print(f"  Authors: {safe(', '.join(a.name for a in book.authors))}")
         if book.files:
             console.print(f"  Files: {len(book.files)}")
 
@@ -2477,7 +2483,7 @@ def book_delete(
         title = book.title
         lib.delete_book(book_id, hard=hard, delete_files=delete_files)
         verb = "Deleted" if hard else "Archived"
-        console.print(f"[green]✓ {verb} book: {title}[/green]")
+        console.print(f"[green]✓ {verb} book: {safe(title)}[/green]")
         if not hard:
             # A literal placeholder, not the id (closure D13).
             console.print(
@@ -2490,7 +2496,7 @@ def book_delete(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error deleting book: {e}[/red]")
+        console.print(f"[red]Error deleting book: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2524,13 +2530,13 @@ def book_restore(
                 return
             _restore_row(lib.session, book)
             lib.session.commit()
-            console.print(f"[green]✓ Restored book: {book.title}[/green]")
+            console.print(f"[green]✓ Restored book: {safe(book.title)}[/green]")
         finally:
             lib.close()
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error restoring book: {e}[/red]")
+        console.print(f"[red]Error restoring book: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2635,16 +2641,16 @@ def book_edit(
             reindex_book_metadata(lib.session, book_id)
 
         lib.session.commit()
-        console.print(f"[green]✓ Updated '{book.title}':[/green]")
+        console.print(f"[green]✓ Updated '{safe(book.title)}':[/green]")
         for change in changes:
-            console.print(f"  • {change}")
+            console.print(f"  • {safe(change)}")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error editing book: {e}[/red]")
+        console.print(f"[red]Error editing book: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2720,8 +2726,8 @@ def book_merge(
         console.print(f"\n[bold cyan]Merge Preview[/bold cyan]\n")
         console.print(f"[green]Primary book (will keep):[/green]")
         console.print(f"  ID: {primary.id}")
-        console.print(f"  Title: {primary.title}")
-        console.print(f"  Authors: {', '.join(a.name for a in primary.authors)}")
+        console.print(f"  Title: {safe(primary.title)}")
+        console.print(f"  Authors: {safe(', '.join(a.name for a in primary.authors))}")
         console.print(f"  Files: {len(primary.files)}")
 
         console.print(f"\n[yellow]Books to merge (will be deleted):[/yellow]")
@@ -2738,8 +2744,8 @@ def book_merge(
                 authors += "..."
             table.add_row(
                 str(book.id),
-                book.title[:50] + ("..." if len(book.title) > 50 else ""),
-                authors,
+                safe(book.title[:50] + ("..." if len(book.title) > 50 else "")),
+                safe(authors),
                 str(len(book.files))
             )
             total_files += len(book.files)
@@ -2755,7 +2761,7 @@ def book_merge(
         # Confirm
         if not yes:
             from rich.prompt import Confirm
-            if not Confirm.ask(f"\nMerge {len(secondaries)} book(s) into '{primary.title}'?"):
+            if not Confirm.ask(f"\nMerge {len(secondaries)} book(s) into '{safe(primary.title)}'?"):
                 console.print("[dim]Cancelled[/dim]")
                 lib.close()
                 return
@@ -2768,11 +2774,11 @@ def book_merge(
         )
 
         if merged:
-            console.print(f"\n[green]✓ Merged {len(deleted_ids)} book(s) into '{merged.title}'[/green]")
+            console.print(f"\n[green]✓ Merged {len(deleted_ids)} book(s) into '{safe(merged.title)}'[/green]")
             console.print(f"  Files: {len(merged.files)}")
-            console.print(f"  Authors: {', '.join(a.name for a in merged.authors)}")
+            console.print(f"  Authors: {safe(', '.join(a.name for a in merged.authors))}")
             if merged.subjects:
-                console.print(f"  Subjects: {', '.join(s.name for s in merged.subjects[:5])}")
+                console.print(f"  Subjects: {safe(', '.join(s.name for s in merged.subjects[:5]))}")
         else:
             console.print("[red]Merge failed[/red]")
             raise typer.Exit(code=1)
@@ -2782,7 +2788,7 @@ def book_merge(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error merging books: {e}[/red]")
+        console.print(f"[red]Error merging books: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -2870,7 +2876,7 @@ def book_bulk_edit(
             try:
                 selected_books = ViewService(lib.session).books(view_name)
             except ValueError as e:
-                console.print(f"[red]Error: {escape_markup(str(e))}[/red]")
+                console.print(f"[red]Error: {safe(e)}[/red]")
                 lib.close()
                 raise typer.Exit(code=1)
 
@@ -2889,7 +2895,7 @@ def book_bulk_edit(
         table.add_column("Title")
 
         for book in selected_books[:10]:
-            table.add_row(str(book.id), book.title[:50] + ("..." if len(book.title) > 50 else ""))
+            table.add_row(str(book.id), safe(book.title[:50] + ("..." if len(book.title) > 50 else "")))
 
         if len(selected_books) > 10:
             table.add_row("...", f"and {len(selected_books) - 10} more")
@@ -2899,21 +2905,21 @@ def book_bulk_edit(
         # Show changes
         console.print("\n[bold]Changes to apply:[/bold]")
         if language:
-            console.print(f"  • Language: {language}")
+            console.print(f"  • Language: {safe(language)}")
         if publisher:
-            console.print(f"  • Publisher: {publisher}")
+            console.print(f"  • Publisher: {safe(publisher)}")
         if series:
-            console.print(f"  • Series: {series}")
+            console.print(f"  • Series: {safe(series)}")
         if add_tag:
-            console.print(f"  • Add tag: {add_tag}")
+            console.print(f"  • Add tag: {safe(add_tag)}")
         if remove_tag:
-            console.print(f"  • Remove tag: {remove_tag}")
+            console.print(f"  • Remove tag: {safe(remove_tag)}")
         if add_subject:
-            console.print(f"  • Add subject: {add_subject}")
+            console.print(f"  • Add subject: {safe(add_subject)}")
         if rating is not None:
             console.print(f"  • Rating: {rating}")
         if status:
-            console.print(f"  • Reading status: {status}")
+            console.print(f"  • Reading status: {safe(status)}")
         if favorite is not None:
             console.print(f"  • Favorite: {favorite}")
 
@@ -2989,7 +2995,7 @@ def book_bulk_edit(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error in bulk edit: {e}[/red]")
+        console.print(f"[red]Error in bulk edit: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3042,13 +3048,13 @@ def book_similar(
             elif mode == "sparse":
                 similarity_config = BookSimilarity().sparse_friendly()
             else:
-                console.print(f"[yellow]Unknown mode '{mode}', using auto[/yellow]")
+                console.print(f"[yellow]Unknown mode '{safe(mode)}', using auto[/yellow]")
                 mode_name = "auto"
 
         similar = lib.find_similar(book_id, top_k=limit, similarity_config=similarity_config)
 
         if not similar:
-            console.print(f"[yellow]No similar books found for '{book.title}'[/yellow]")
+            console.print(f"[yellow]No similar books found for '{safe(book.title)}'[/yellow]")
             lib.close()
             return
 
@@ -3064,7 +3070,7 @@ def book_similar(
             ]
             _emit(json.dumps(result, indent=2))
         else:
-            console.print(f"\n[bold]Books similar to '{book.title}':[/bold]\n")
+            console.print(f"\n[bold]Books similar to '{safe(book.title)}':[/bold]\n")
 
             table = Table(show_header=True, header_style="bold cyan")
             table.add_column("ID", style="dim")
@@ -3078,8 +3084,8 @@ def book_similar(
                     authors += "..."
                 table.add_row(
                     str(sim_book.id),
-                    sim_book.title[:50] + ("..." if len(sim_book.title) > 50 else ""),
-                    authors,
+                    safe(sim_book.title[:50] + ("..." if len(sim_book.title) > 50 else "")),
+                    safe(authors),
                     f"{score:.2f}"
                 )
 
@@ -3090,7 +3096,7 @@ def book_similar(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error finding similar books: {e}[/red]")
+        console.print(f"[red]Error finding similar books: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3160,7 +3166,7 @@ def book_export(
 
             if output:
                 output.write_text(result)
-                console.print(f"[green]✓ Exported to {output}[/green]")
+                console.print(f"[green]✓ Exported to {safe(output)}[/green]")
             else:
                 _emit(result)
 
@@ -3186,7 +3192,7 @@ def book_export(
 
             if output:
                 output.write_text(bibtex)
-                console.print(f"[green]✓ Exported BibTeX to {output}[/green]")
+                console.print(f"[green]✓ Exported BibTeX to {safe(output)}[/green]")
             else:
                 _emit(bibtex)
 
@@ -3196,7 +3202,7 @@ def book_export(
 
             if output:
                 output.write_text(entry)
-                console.print(f"[green]✓ Exported OPDS entry to {output}[/green]")
+                console.print(f"[green]✓ Exported OPDS entry to {safe(output)}[/green]")
             else:
                 _emit(entry)
 
@@ -3209,19 +3215,19 @@ def book_export(
             output.mkdir(parents=True, exist_ok=True)
 
             if not book.files:
-                console.print(f"[yellow]No files attached to book '{book.title}'[/yellow]")
+                console.print(f"[yellow]No files attached to book '{safe(book.title)}'[/yellow]")
             else:
                 for f in book.files:
                     src = library_path / f.path
                     if src.exists():
                         dst = output / src.name
                         shutil.copy2(src, dst)
-                        console.print(f"[green]✓ Copied {src.name}[/green]")
+                        console.print(f"[green]✓ Copied {safe(src.name)}[/green]")
                     else:
-                        console.print(f"[yellow]File not found: {f.path}[/yellow]")
+                        console.print(f"[yellow]File not found: {safe(f.path)}[/yellow]")
 
         else:
-            console.print(f"[red]Unknown format: {format}[/red]")
+            console.print(f"[red]Unknown format: {safe(format)}[/red]")
             lib.close()
             raise typer.Exit(code=1)
 
@@ -3236,14 +3242,14 @@ def book_export(
                 if src.exists():
                     dst = files_dir / src.name
                     shutil.copy2(src, dst)
-                    console.print(f"[dim]Copied {src.name}[/dim]")
+                    console.print(f"[dim]Copied {safe(src.name)}[/dim]")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting book: {e}[/red]")
+        console.print(f"[red]Error exporting book: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3309,7 +3315,7 @@ def purge(
         raise typer.Exit(code=1)
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -3365,10 +3371,10 @@ def purge(
             files = ", ".join(f.format for f in book.files) or "None"
             table.add_row(
                 str(book.id),
-                (book.title or "")[:50],
-                authors[:30],
-                files,
-                book.language or "?"
+                safe((book.title or "")[:50]),
+                safe(authors[:30]),
+                safe(files),
+                safe(book.language or "?")
             )
 
         if len(books) > 20:
@@ -3413,9 +3419,8 @@ def purge(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error during purge: {e}[/red]")
-        import traceback
-        traceback.print_exc()
+        console.print(f"[red]Error during purge: {safe(e)}[/red]")
+        logger.exception("Error details:")
         raise typer.Exit(code=1)
 
 
@@ -3466,7 +3471,7 @@ def note_add(
 
             if book is not None:
                 loc_info = f" (page {page})" if page else ""
-                console.print(f"[green]✓ Added marginalia to '{book.title}'{loc_info}[/green]")
+                console.print(f"[green]✓ Added marginalia to '{safe(book.title)}'{loc_info}[/green]")
             else:
                 console.print("[green]✓ Added collection-level marginalia[/green]")
             console.print(f"  ID: {entry_id}")
@@ -3476,7 +3481,7 @@ def note_add(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error adding marginalia: {e}[/red]")
+        console.print(f"[red]Error adding marginalia: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3509,23 +3514,23 @@ def note_list(
         entries = service.list_for_book(book_id, category=category)
 
         if not entries:
-            console.print(f"[yellow]No marginalia for '{book.title}'[/yellow]")
+            console.print(f"[yellow]No marginalia for '{safe(book.title)}'[/yellow]")
         else:
-            console.print(f"\n[bold]Marginalia: {book.title}[/bold]\n")
+            console.print(f"\n[bold]Marginalia: {safe(book.title)}[/bold]\n")
 
             for i, m in enumerate(entries, 1):
                 page_info = f" p.{m.page_number}" if m.page_number else ""
                 cat_info = f" [{m.category}]" if m.category else ""
                 pin = "📌 " if m.pinned else ""
-                console.print(f"{pin}{i}.{page_info}{cat_info}")
+                console.print(f"{pin}{i}.{page_info}{safe(cat_info)}")
                 if m.highlighted_text:
-                    console.print(f"   > {m.highlighted_text}")
+                    console.print(f"   > {safe(m.highlighted_text, multiline=True)}")
                 if m.content:
-                    console.print(f"   {m.content}")
+                    console.print(f"   {safe(m.content, multiline=True)}")
                 cross = [b for b in m.books if b.id != book_id]
                 if cross:
                     refs = ", ".join(f"'{b.title}'" for b in cross)
-                    console.print(f"   [dim]Also: {refs}[/dim]")
+                    console.print(f"   [dim]Also: {safe(refs)}[/dim]")
                 console.print(f"   [dim]ID: {m.id} | {m.created_at.strftime('%Y-%m-%d %H:%M')}[/dim]\n")
 
         lib.close()
@@ -3533,7 +3538,7 @@ def note_list(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error listing marginalia: {e}[/red]")
+        console.print(f"[red]Error listing marginalia: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3562,10 +3567,10 @@ def note_extract(
             lib.close()
             raise typer.Exit(code=1)
 
-        console.print(f"[cyan]Extracting from: {book.title}[/cyan]")
+        console.print(f"[cyan]Extracting from: {safe(book.title)}[/cyan]")
         for f in book.files:
             filename = Path(f.path).name if f.path else "unknown"
-            console.print(f"  [dim]- {f.format.upper()}: {filename}[/dim]")
+            console.print(f"  [dim]- {safe(f.format.upper())}: {safe(filename)}[/dim]")
 
         count = extract_and_save_marginalia(lib, book_id, format_filter)
 
@@ -3579,7 +3584,7 @@ def note_extract(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error extracting marginalia: {e}[/red]")
+        console.print(f"[red]Error extracting marginalia: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3615,7 +3620,7 @@ def note_export(
         if output:
             output.write_text(result)
             count = service.count(book_id)
-            console.print(f"[green]✓ Exported {count} marginalia to {output}[/green]")
+            console.print(f"[green]✓ Exported {count} marginalia to {safe(output)}[/green]")
         else:
             _emit(result)
 
@@ -3624,7 +3629,7 @@ def note_export(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting marginalia: {e}[/red]")
+        console.print(f"[red]Error exporting marginalia: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3650,7 +3655,7 @@ def export_json(
     from .exports.timestamps import now_utc_z, utc_z
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -3662,7 +3667,7 @@ def export_json(
             svc = ViewService(lib.session)
             transformed = svc.evaluate(view)
             books = [tb.book for tb in transformed]
-            console.print(f"[blue]Exporting view '{view}' ({len(books)} books)...[/blue]")
+            console.print(f"[blue]Exporting view '{safe(view)}' ({len(books)} books)...[/blue]")
         else:
             books = preload_books(lib.session, lib.get_all_books())
 
@@ -3721,13 +3726,13 @@ def export_json(
         with open(output_file, 'w', encoding='utf-8') as f:
             json.dump(export_data, f, indent=2, ensure_ascii=False)
 
-        console.print(f"[green]✓ Exported {len(books)} books to {output_file}[/green]")
+        console.print(f"[green]✓ Exported {len(books)} books to {safe(output_file)}[/green]")
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting to JSON: {e}[/red]")
+        console.print(f"[red]Error exporting to JSON: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3747,7 +3752,7 @@ def export_csv(
     import csv
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -3759,7 +3764,7 @@ def export_csv(
             svc = ViewService(lib.session)
             transformed = svc.evaluate(view)
             books = [tb.book for tb in transformed]
-            console.print(f"[blue]Exporting view '{view}' ({len(books)} books)...[/blue]")
+            console.print(f"[blue]Exporting view '{safe(view)}' ({len(books)} books)...[/blue]")
         else:
             books = preload_books(lib.session, lib.get_all_books())
 
@@ -3801,13 +3806,13 @@ def export_csv(
                     formats
                 ])
 
-        console.print(f"[green]✓ Exported {len(books)} books to {output_file}[/green]")
+        console.print(f"[green]✓ Exported {len(books)} books to {safe(output_file)}[/green]")
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting to CSV: {e}[/red]")
+        console.print(f"[red]Error exporting to CSV: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -3859,7 +3864,7 @@ def export_html(
     import shutil
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -3871,7 +3876,7 @@ def export_html(
             svc = ViewService(lib.session)
             transformed = svc.evaluate(view)
             books = [tb.book for tb in transformed]
-            console.print(f"[blue]Exporting view '{view}' to HTML ({len(books)} books)...[/blue]")
+            console.print(f"[blue]Exporting view '{safe(view)}' to HTML ({len(books)} books)...[/blue]")
         else:
             console.print("[blue]Exporting library to HTML...[/blue]")
             # Build filtered query
@@ -3920,7 +3925,7 @@ def export_html(
             copy_dest = output_dir / base_url.lstrip('/')
             copy_dest.mkdir(parents=True, exist_ok=True)
 
-            console.print(f"[blue]Copying files to {copy_dest}...[/blue]")
+            console.print(f"[blue]Copying files to {safe(copy_dest)}...[/blue]")
             files_copied = 0
             covers_copied = 0
             total_size = 0
@@ -3975,23 +3980,22 @@ def export_html(
                 # A broken view must not stop the export, but leaving it out
                 # of the sidebar silently hid the reason (review B-R6).
                 err_console.print(
-                    f"[yellow]View '{v['name']}' left out of the sidebar: {exc}[/yellow]"
+                    f"[yellow]View '{safe(v['name'])}' left out of the sidebar: {safe(exc)}[/yellow]"
                 )
 
         export_to_html(books, output_file, include_stats=include_stats, base_url=base_url, views=views_data)
 
-        console.print(f"[green]✓ Exported {len(books)} books to {output_file}[/green]")
+        console.print(f"[green]✓ Exported {len(books)} books to {safe(output_file)}[/green]")
         if base_url:
-            console.print(f"  File links will use base URL: {base_url}")
-        console.print(f"  Open {output_file} in a web browser to view your library")
+            console.print(f"  File links will use base URL: {safe(base_url)}")
+        console.print(f"  Open {safe(output_file)} in a web browser to view your library")
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting to HTML: {e}[/red]")
-        import traceback
-        traceback.print_exc()
+        console.print(f"[red]Error exporting to HTML: {safe(e)}[/red]")
+        logger.exception("Error details:")
         raise typer.Exit(code=1)
 
 
@@ -4041,7 +4045,7 @@ def export_opds(
     from .exports.opds_export import export_to_opds
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -4053,7 +4057,7 @@ def export_opds(
             svc = ViewService(lib.session)
             transformed = svc.evaluate(view)
             books = [tb.book for tb in transformed]
-            console.print(f"[blue]Exporting view '{view}' to OPDS catalog ({len(books)} books)...[/blue]")
+            console.print(f"[blue]Exporting view '{safe(view)}' to OPDS catalog ({len(books)} books)...[/blue]")
         else:
             console.print("[blue]Exporting library to OPDS catalog...[/blue]")
             # Build filtered query
@@ -4092,7 +4096,7 @@ def export_opds(
             copy_covers=copy_covers,
         )
 
-        console.print(f"[green]✓ Exported {stats['books']} books to {output_file}[/green]")
+        console.print(f"[green]✓ Exported {stats['books']} books to {safe(output_file)}[/green]")
 
         if copy_files:
             console.print(f"  Files copied: {stats['files_copied']}")
@@ -4101,19 +4105,18 @@ def export_opds(
         if stats['errors']:
             console.print(f"[yellow]  Warnings: {len(stats['errors'])} errors during export[/yellow]")
             for error in stats['errors'][:5]:
-                console.print(f"    - {error}")
+                console.print(f"    - {safe(error)}")
 
         if base_url:
-            console.print(f"  Links use base URL: {base_url}")
+            console.print(f"  Links use base URL: {safe(base_url)}")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting to OPDS: {e}[/red]")
-        import traceback
-        traceback.print_exc()
+        console.print(f"[red]Error exporting to OPDS: {safe(e)}[/red]")
+        logger.exception("Error details:")
         raise typer.Exit(code=1)
 
 
@@ -4144,7 +4147,7 @@ def export_goodreads(
     from .services.export_service import ExportService
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -4156,7 +4159,7 @@ def export_goodreads(
             svc = ViewService(lib.session)
             transformed = svc.evaluate(view)
             books = [tb.book for tb in transformed]
-            console.print(f"[blue]Exporting view '{view}' to Goodreads format ({len(books)} books)...[/blue]")
+            console.print(f"[blue]Exporting view '{safe(view)}' to Goodreads format ({len(books)} books)...[/blue]")
         else:
             books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to Goodreads format...[/blue]")
@@ -4167,14 +4170,14 @@ def export_goodreads(
         with open(output_file, 'w', encoding='utf-8') as f:
             f.write(csv_content)
 
-        console.print(f"[green]✓ Exported {len(books)} books to {output_file}[/green]")
+        console.print(f"[green]✓ Exported {len(books)} books to {safe(output_file)}[/green]")
         console.print("  Import this file at: https://www.goodreads.com/review/import")
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting to Goodreads format: {e}[/red]")
+        console.print(f"[red]Error exporting to Goodreads format: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -4206,7 +4209,7 @@ def export_calibre(
     from .services.export_service import ExportService
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -4218,7 +4221,7 @@ def export_calibre(
             svc = ViewService(lib.session)
             transformed = svc.evaluate(view)
             books = [tb.book for tb in transformed]
-            console.print(f"[blue]Exporting view '{view}' to Calibre format ({len(books)} books)...[/blue]")
+            console.print(f"[blue]Exporting view '{safe(view)}' to Calibre format ({len(books)} books)...[/blue]")
         else:
             books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to Calibre format...[/blue]")
@@ -4229,14 +4232,14 @@ def export_calibre(
         with open(output_file, 'w', encoding='utf-8') as f:
             f.write(csv_content)
 
-        console.print(f"[green]✓ Exported {len(books)} books to {output_file}[/green]")
+        console.print(f"[green]✓ Exported {len(books)} books to {safe(output_file)}[/green]")
         console.print("  Use with: calibredb add --from-csv <file>")
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting to Calibre format: {e}[/red]")
+        console.print(f"[red]Error exporting to Calibre format: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -4258,7 +4261,7 @@ def export_html_app(
     """
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -4268,12 +4271,12 @@ def export_html_app(
     except typer.Exit:
         raise
     except Exception as exc:
-        console.print(f"[red]Error exporting html-app: {exc}[/red]")
+        console.print(f"[red]Error exporting html-app: {safe(exc)}[/red]")
         raise typer.Exit(code=1) from exc
 
     mb = result["html_bytes"] / (1024 * 1024)
     console.print(
-        f"[green]Wrote {result['path']} ({mb:.1f} MB); "
+        f"[green]Wrote {safe(result['path'])} ({mb:.1f} MB); "
         f"DB: {result['original_db_bytes']:,} -> "
         f"{result['embedded_db_bytes']:,} bytes gzipped[/green]"
     )
@@ -4305,7 +4308,7 @@ def export_arkiv(
     """
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -4315,14 +4318,14 @@ def export_arkiv(
     except typer.Exit:
         raise
     except Exception as exc:
-        console.print(f"[red]Error exporting arkiv: {exc}[/red]")
+        console.print(f"[red]Error exporting arkiv: {safe(exc)}[/red]")
         raise typer.Exit(code=1) from exc
 
     counts = result.get("counts", {})
     console.print(
         f"[green]Exported {counts.get('book', 0)} books, "
         f"{counts.get('marginalia', 0)} marginalia, "
-        f"{counts.get('reading', 0)} reading sessions to {result['path']} "
+        f"{counts.get('reading', 0)} reading sessions to {safe(result['path'])} "
         f"({result['format']})[/green]"
     )
 
@@ -4358,12 +4361,12 @@ def import_arkiv(
     from .services.arkiv_import import detect as detect_arkiv
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     if not detect_arkiv(bundle_path):
         console.print(
-            f"[red]{bundle_path} does not look like a book-memex arkiv bundle[/red]"
+            f"[red]{safe(bundle_path)} does not look like a book-memex arkiv bundle[/red]"
         )
         raise typer.Exit(code=1)
 
@@ -4374,7 +4377,7 @@ def import_arkiv(
     except typer.Exit:
         raise
     except Exception as exc:
-        console.print(f"[red]Error importing arkiv: {exc}[/red]")
+        console.print(f"[red]Error importing arkiv: {safe(exc)}[/red]")
         raise typer.Exit(code=1) from exc
 
     console.print(
@@ -4442,7 +4445,7 @@ def export_echo(
     from .exports.timestamps import utc_z
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        console.print(f"[red]Error: Library not found: {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -4454,7 +4457,7 @@ def export_echo(
             svc = ViewService(lib.session)
             transformed = svc.evaluate(view)
             books = [tb.book for tb in transformed]
-            console.print(f"[blue]Exporting view '{view}' to ECHO format ({len(books)} books)...[/blue]")
+            console.print(f"[blue]Exporting view '{safe(view)}' to ECHO format ({len(books)} books)...[/blue]")
         else:
             books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to ECHO format...[/blue]")
@@ -4526,7 +4529,7 @@ def export_echo(
         )
 
         console.print(f"[green]✓ Exported {result['total_exported']} books to ECHO archive[/green]")
-        console.print(f"  Output: {result['output_dir']}")
+        console.print(f"  Output: {safe(result['output_dir'])}")
         console.print(f"  Authors: {result['authors']}")
         console.print(f"  Covers: {result['covers_copied']}")
         if result['db_included']:
@@ -4539,9 +4542,8 @@ def export_echo(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error exporting to ECHO format: {e}[/red]")
-        import traceback
-        traceback.print_exc()
+        console.print(f"[red]Error exporting to ECHO format: {safe(e)}[/red]")
+        logger.exception("Error details:")
         raise typer.Exit(code=1)
 
 
@@ -4590,15 +4592,15 @@ def read_book(
                     break
 
             if not extracted_text:
-                console.print(f"[yellow]No extracted text available for '{book.title}'[/yellow]")
+                console.print(f"[yellow]No extracted text available for '{safe(book.title)}'[/yellow]")
                 console.print("[dim]Try re-importing the book with text extraction enabled[/dim]")
                 lib.close()
                 raise typer.Exit(code=1)
 
             # Display book info
-            console.print(f"\n[bold blue]{book.title}[/bold blue]")
+            console.print(f"\n[bold blue]{safe(book.title)}[/bold blue]")
             if book.authors:
-                console.print(f"[dim]by {', '.join(a.name for a in book.authors)}[/dim]")
+                console.print(f"[dim]by {safe(', '.join(a.name for a in book.authors))}[/dim]")
             console.print()
 
             # If page specified, try to show just that page
@@ -4618,16 +4620,16 @@ def read_book(
                 page_words = words[start_idx:end_idx]
                 text_content = ' '.join(page_words)
                 console.print(f"[dim]Approximate page {page} (words {start_idx+1}-{end_idx}):[/dim]\n")
-                console.print(text_content)
+                console.print(safe(text_content, multiline=True))
             else:
                 # Show full text with paging
                 # Use rich pager for long text
                 with console.pager(styles=True):
-                    console.print(extracted_text)
+                    console.print(safe(extracted_text, multiline=True))
         else:
             # Open file in default application
             if not book.files:
-                console.print(f"[yellow]No files available for '{book.title}'[/yellow]")
+                console.print(f"[yellow]No files available for '{safe(book.title)}'[/yellow]")
                 lib.close()
                 raise typer.Exit(code=1)
 
@@ -4640,8 +4642,8 @@ def read_book(
                         file_to_open = f
                         break
                 if not file_to_open:
-                    console.print(f"[yellow]No {format_choice} file found for this book[/yellow]")
-                    console.print(f"Available formats: {', '.join(f.format for f in book.files)}")
+                    console.print(f"[yellow]No {safe(format_choice)} file found for this book[/yellow]")
+                    console.print(f"Available formats: {safe(', '.join(f.format for f in book.files))}")
                     lib.close()
                     raise typer.Exit(code=1)
             else:
@@ -4661,11 +4663,11 @@ def read_book(
             file_path = library_path / file_to_open.path
 
             if not file_path.exists():
-                console.print(f"[red]File not found: {file_path}[/red]")
+                console.print(f"[red]File not found: {safe(file_path)}[/red]")
                 lib.close()
                 raise typer.Exit(code=1)
 
-            console.print(f"[blue]Opening '{book.title}' ({file_to_open.format})[/blue]")
+            console.print(f"[blue]Opening '{safe(book.title)}' ({safe(file_to_open.format)})[/blue]")
 
             # Open with default application based on OS
             system = platform.system()
@@ -4679,8 +4681,8 @@ def read_book(
 
                 console.print("[green]✓ File opened successfully[/green]")
             except subprocess.CalledProcessError as e:
-                console.print(f"[red]Failed to open file: {e}[/red]")
-                console.print(f"[dim]File location: {file_path}[/dim]")
+                console.print(f"[red]Failed to open file: {safe(e)}[/red]")
+                console.print(f"[dim]File location: {safe(file_path)}[/dim]")
                 lib.close()
                 raise typer.Exit(code=1)
 
@@ -4689,7 +4691,7 @@ def read_book(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error viewing book: {e}[/red]")
+        console.print(f"[red]Error viewing book: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -4750,10 +4752,10 @@ def review_add(
             review_type=review_type
         )
 
-        console.print(f"[green]✓ Added {review_type} review to '{book.title}'[/green]")
+        console.print(f"[green]✓ Added {safe(review_type)} review to '{safe(book.title)}'[/green]")
         console.print(f"  Review ID: {review_id}")
         if title:
-            console.print(f"  Title: {title}")
+            console.print(f"  Title: {safe(title)}")
         if rating:
             console.print(f"  Rating: {'★' * int(rating)}{'☆' * (5 - int(rating))}")
 
@@ -4762,7 +4764,7 @@ def review_add(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error adding review: {e}[/red]")
+        console.print(f"[red]Error adding review: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -4797,7 +4799,7 @@ def review_list(
         reviews = lib.get_reviews(book_id)
 
         if not reviews:
-            console.print(f"[yellow]No reviews found for '{book.title}'[/yellow]")
+            console.print(f"[yellow]No reviews found for '{safe(book.title)}'[/yellow]")
             lib.close()
             return
 
@@ -4827,13 +4829,13 @@ def review_list(
                 _emit("\n---\n")
 
         else:  # table format
-            console.print(f"\n[bold blue]Reviews for: {book.title}[/bold blue]\n")
+            console.print(f"\n[bold blue]Reviews for: {safe(book.title)}[/bold blue]\n")
 
             for r in reviews:
                 # Header with ID and type
-                header = f"[bold cyan]#{r.id}[/bold cyan] - {r.review_type}"
+                header = f"[bold cyan]#{r.id}[/bold cyan] - {safe(r.review_type)}"
                 if r.title:
-                    header += f" - [bold]{r.title}[/bold]"
+                    header += f" - [bold]{safe(r.title)}[/bold]"
                 console.print(header)
 
                 # Rating
@@ -4847,7 +4849,7 @@ def review_list(
 
                 # Content (truncated if long)
                 content_preview = r.content[:200] + "..." if len(r.content) > 200 else r.content
-                console.print(f"  [dim]{content_preview}[/dim]")
+                console.print(f"  [dim]{safe(content_preview, multiline=True)}[/dim]")
                 console.print()
 
         lib.close()
@@ -4855,7 +4857,7 @@ def review_list(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error listing reviews: {e}[/red]")
+        console.print(f"[red]Error listing reviews: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -4885,9 +4887,9 @@ def review_show(
         book = lib.get_book(review.book_id)
         book_title = book.title if book else f"Book #{review.book_id}"
 
-        console.print(f"\n[bold blue]{review.title or f'Review #{review.id}'}[/bold blue]")
-        console.print(f"[dim]For: {book_title}[/dim]")
-        console.print(f"[dim]Type: {review.review_type}[/dim]")
+        console.print(f"\n[bold blue]{safe(review.title or f'Review #{review.id}')}[/bold blue]")
+        console.print(f"[dim]For: {safe(book_title)}[/dim]")
+        console.print(f"[dim]Type: {safe(review.review_type)}[/dim]")
 
         if review.rating:
             stars = '★' * int(review.rating) + '☆' * (5 - int(review.rating))
@@ -4897,14 +4899,14 @@ def review_show(
         if review.updated_at and review.updated_at != review.created_at:
             console.print(f"Updated: {review.updated_at.strftime('%Y-%m-%d %H:%M')}")
 
-        console.print(f"\n{review.content}\n")
+        console.print(f"\n{safe(review.content, multiline=True)}\n")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error showing review: {e}[/red]")
+        console.print(f"[red]Error showing review: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -4973,7 +4975,7 @@ def review_edit(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error editing review: {e}[/red]")
+        console.print(f"[red]Error editing review: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5005,10 +5007,10 @@ def review_delete(
         # Show review info
         console.print(f"\n[bold]Review #{review.id}[/bold]")
         if review.title:
-            console.print(f"Title: {review.title}")
-        console.print(f"Type: {review.review_type}")
+            console.print(f"Title: {safe(review.title)}")
+        console.print(f"Type: {safe(review.review_type)}")
         content_preview = review.content[:100] + "..." if len(review.content) > 100 else review.content
-        console.print(f"Content: {content_preview}")
+        console.print(f"Content: {safe(content_preview, multiline=True)}")
 
         if not yes:
             confirm = typer.confirm("\nDelete this review?")
@@ -5029,7 +5031,7 @@ def review_delete(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error deleting review: {e}[/red]")
+        console.print(f"[red]Error deleting review: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5115,7 +5117,7 @@ def serve(
     loopback = is_loopback_host(server_host)
     if not loopback and not allow_remote:
         console.print(
-            f"[red]Refusing to bind {server_host!r}: the REST API is unauthenticated "
+            f"[red]Refusing to bind {safe(repr(server_host))}: the REST API is unauthenticated "
             f"and includes destructive routes (delete, file unlink, upload).[/red]"
         )
         console.print(
@@ -5141,8 +5143,8 @@ def serve(
         from . import server as server_module
 
         console.print(f"[blue]Starting book-memex server...[/blue]")
-        console.print(f"[blue]Library: {library_path}[/blue]")
-        console.print(f"[green]Server running at http://{server_host}:{server_port}[/green]")
+        console.print(f"[blue]Library: {safe(library_path)}[/blue]")
+        console.print(f"[green]Server running at http://{safe(server_host)}:{server_port}[/green]")
         console.print("[dim]Press Ctrl+C to stop[/dim]")
 
         # Auto-open browser
@@ -5150,7 +5152,7 @@ def serve(
             # Use localhost for browser even if binding to 0.0.0.0
             browser_host = "localhost" if server_host in ("0.0.0.0", "::") else server_host
             url = f"http://{browser_host}:{server_port}"
-            console.print(f"[dim]Opening browser to {url}...[/dim]")
+            console.print(f"[dim]Opening browser to {safe(url)}...[/dim]")
             webbrowser.open(url)
 
         if reload:
@@ -5182,9 +5184,8 @@ def serve(
     except KeyboardInterrupt:
         console.print("\n[yellow]Server stopped[/yellow]")
     except Exception as e:
-        console.print(f"[red]Error starting server: {e}[/red]")
-        import traceback
-        traceback.print_exc()
+        console.print(f"[red]Error starting server: {safe(e)}[/red]")
+        logger.exception("Error details:")
         raise typer.Exit(code=1)
 
 
@@ -5232,7 +5233,7 @@ def config(
     # Handle --init
     if init:
         config_path = ensure_config_exists()
-        console.print(f"[green]Configuration initialized at {config_path}[/green]")
+        console.print(f"[green]Configuration initialized at {safe(config_path)}[/green]")
         return
 
     # Check if any settings provided
@@ -5247,16 +5248,16 @@ def config(
         config_path = get_config_path()
 
         console.print(f"\n[bold]book-memex Configuration[/bold]")
-        console.print(f"[dim]Location: {config_path}[/dim]\n")
+        console.print(f"[dim]Location: {safe(config_path)}[/dim]\n")
 
         console.print("[bold cyan]Library Settings:[/bold cyan]")
         if config.library.default_path:
-            console.print(f"  Default Path: {config.library.default_path}")
+            console.print(f"  Default Path: {safe(config.library.default_path)}")
         else:
             console.print(f"  Default Path: [dim]not set[/dim]")
 
         console.print("\n[bold cyan]Server Settings:[/bold cyan]")
-        console.print(f"  Host:        {config.server.host}")
+        console.print(f"  Host:        {safe(config.server.host)}")
         console.print(f"  Port:        {config.server.port}")
         console.print(f"  Auto-open:   {config.server.auto_open_browser}")
         console.print(f"  Page Size:   {config.server.page_size}")
@@ -5267,7 +5268,7 @@ def config(
         console.print(f"  Page Size:   {config.cli.page_size}")
 
         console.print(f"\n[dim]Edit with: book-memex config --library-path <path> --server-port <port> etc.[/dim]")
-        console.print(f"[dim]Or edit directly: {config_path}[/dim]\n")
+        console.print(f"[dim]Or edit directly: {safe(config_path)}[/dim]\n")
         return
 
     # Handle setting values
@@ -5289,7 +5290,7 @@ def config(
     if changes:
         console.print("[blue]Updating configuration:[/blue]")
         for change in changes:
-            console.print(f"  • {change}")
+            console.print(f"  • {safe(change)}")
 
         update_config(
             server_host=set_server_host,
@@ -5325,7 +5326,7 @@ def tag_list(
 
     library_path = Path(library_path).expanduser()
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found at {library_path}[/red]")
+        console.print(f"[red]Error: Library not found at {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -5337,18 +5338,18 @@ def tag_list(
             books = tag_service.get_books_with_tag(tag_path, include_subtags=include_subtags)
 
             if not books:
-                console.print(f"[yellow]No books found with tag '{tag_path}'[/yellow]")
+                console.print(f"[yellow]No books found with tag '{safe(tag_path)}'[/yellow]")
                 lib.close()
                 raise typer.Exit(code=0)
 
-            table = Table(title=f"Books with tag '{tag_path}'", show_header=True, header_style="bold magenta")
+            table = Table(title=f"Books with tag '{safe(tag_path)}'", show_header=True, header_style="bold magenta")
             table.add_column("ID", style="cyan", width=6)
             table.add_column("Title", style="white")
             table.add_column("Authors", style="green")
 
             for book in books:
                 authors = ", ".join([a.name for a in book.authors]) if book.authors else "Unknown"
-                table.add_row(str(book.id), book.title or "Untitled", authors)
+                table.add_row(str(book.id), safe(book.title or "Untitled"), safe(authors))
 
             console.print(table)
             console.print(f"\n[cyan]Total:[/cyan] {len(books)} books")
@@ -5372,10 +5373,10 @@ def tag_list(
                 stats = tag_service.get_tag_stats(tag.path)
                 desc = tag.description[:50] + "..." if tag.description and len(tag.description) > 50 else tag.description or ""
                 table.add_row(
-                    tag.path,
+                    safe(tag.path),
                     str(stats.get('book_count', 0)),
                     str(stats.get('subtag_count', 0)),
-                    desc
+                    safe(desc)
                 )
 
             console.print(table)
@@ -5386,7 +5387,7 @@ def tag_list(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error listing tags: {e}[/red]")
+        console.print(f"[red]Error listing tags: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5406,7 +5407,7 @@ def tag_tree(
 
     library_path = Path(library_path).expanduser()
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found at {library_path}[/red]")
+        console.print(f"[red]Error: Library not found at {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     def print_tree(tag, tag_service, prefix="", is_last=True):
@@ -5420,7 +5421,7 @@ def tag_tree(
         book_count = stats.get('book_count', 0)
 
         # Format tag name with book count
-        tag_display = f"[cyan]{tag.name}[/cyan]"
+        tag_display = f"[cyan]{safe(tag.name)}[/cyan]"
         if book_count > 0:
             tag_display += f" [dim]({book_count} books)[/dim]"
 
@@ -5440,11 +5441,11 @@ def tag_tree(
             # Display specific subtree
             root_tag = tag_service.get_tag(root)
             if not root_tag:
-                console.print(f"[red]Tag '{root}' not found[/red]")
+                console.print(f"[red]Tag '{safe(root)}' not found[/red]")
                 lib.close()
                 raise typer.Exit(code=1)
 
-            console.print(f"[bold]Tag Tree: {root}[/bold]\n")
+            console.print(f"[bold]Tag Tree: {safe(root)}[/bold]\n")
             print_tree(root_tag, tag_service, "", True)
 
         else:
@@ -5466,7 +5467,7 @@ def tag_tree(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error displaying tag tree: {e}[/red]")
+        console.print(f"[red]Error displaying tag tree: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5493,7 +5494,7 @@ def tag_add(
 
     library_path = Path(library_path).expanduser()
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found at {library_path}[/red]")
+        console.print(f"[red]Error: Library not found at {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -5519,16 +5520,16 @@ def tag_add(
             tag.color = color
             lib.session.commit()
 
-        console.print(f"[green]✓ Added tag '{tag.path}' to book {book.id}[/green]")
+        console.print(f"[green]✓ Added tag '{safe(tag.path)}' to book {book.id}[/green]")
         if book.title:
-            console.print(f"  Book: {book.title}")
+            console.print(f"  Book: {safe(book.title)}")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error adding tag: {e}[/red]")
+        console.print(f"[red]Error adding tag: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5550,7 +5551,7 @@ def tag_remove(
 
     library_path = Path(library_path).expanduser()
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found at {library_path}[/red]")
+        console.print(f"[red]Error: Library not found at {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -5568,18 +5569,18 @@ def tag_remove(
         removed = tag_service.remove_tag_from_book(book, tag_path)
 
         if removed:
-            console.print(f"[green]✓ Removed tag '{tag_path}' from book {book.id}[/green]")
+            console.print(f"[green]✓ Removed tag '{safe(tag_path)}' from book {book.id}[/green]")
             if book.title:
-                console.print(f"  Book: {book.title}")
+                console.print(f"  Book: {safe(book.title)}")
         else:
-            console.print(f"[yellow]Book {book.id} didn't have tag '{tag_path}'[/yellow]")
+            console.print(f"[yellow]Book {book.id} didn't have tag '{safe(tag_path)}'[/yellow]")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error removing tag: {e}[/red]")
+        console.print(f"[red]Error removing tag: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5600,7 +5601,7 @@ def tag_rename(
 
     library_path = Path(library_path).expanduser()
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found at {library_path}[/red]")
+        console.print(f"[red]Error: Library not found at {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -5610,7 +5611,7 @@ def tag_rename(
         # Get tag stats before rename
         old_tag = tag_service.get_tag(old_path)
         if not old_tag:
-            console.print(f"[red]Tag '{old_path}' not found[/red]")
+            console.print(f"[red]Tag '{safe(old_path)}' not found[/red]")
             lib.close()
             raise typer.Exit(code=1)
 
@@ -5621,7 +5622,7 @@ def tag_rename(
         # Rename tag
         tag = tag_service.rename_tag(old_path, new_path)
 
-        console.print(f"[green]✓ Renamed tag '{old_path}' → '{new_path}'[/green]")
+        console.print(f"[green]✓ Renamed tag '{safe(old_path)}' → '{safe(new_path)}'[/green]")
         if book_count > 0:
             console.print(f"  Books: {book_count}")
         if subtag_count > 0:
@@ -5630,12 +5631,12 @@ def tag_rename(
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error renaming tag: {e}[/red]")
+        console.print(f"[red]Error renaming tag: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5658,7 +5659,7 @@ def tag_delete(
 
     library_path = Path(library_path).expanduser()
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found at {library_path}[/red]")
+        console.print(f"[red]Error: Library not found at {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -5668,7 +5669,7 @@ def tag_delete(
         # Get tag stats
         tag = tag_service.get_tag(tag_path)
         if not tag:
-            console.print(f"[red]Tag '{tag_path}' not found[/red]")
+            console.print(f"[red]Tag '{safe(tag_path)}' not found[/red]")
             lib.close()
             raise typer.Exit(code=1)
 
@@ -5678,7 +5679,7 @@ def tag_delete(
 
         # Confirm deletion if not forced
         if not force:
-            console.print(f"[yellow]About to delete tag:[/yellow] {tag_path}")
+            console.print(f"[yellow]About to delete tag:[/yellow] {safe(tag_path)}")
             if book_count > 0:
                 console.print(f"  Books: {book_count}")
             if subtag_count > 0:
@@ -5697,20 +5698,20 @@ def tag_delete(
         deleted = tag_service.delete_tag(tag_path, delete_children=recursive)
 
         if deleted:
-            console.print(f"[green]✓ Deleted tag '{tag_path}'[/green]")
+            console.print(f"[green]✓ Deleted tag '{safe(tag_path)}'[/green]")
         else:
-            console.print(f"[yellow]Tag '{tag_path}' not found[/yellow]")
+            console.print(f"[yellow]Tag '{safe(tag_path)}' not found[/yellow]")
 
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         console.print(f"[yellow]Hint: Use -r flag to delete tag with children[/yellow]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error deleting tag: {e}[/red]")
+        console.print(f"[red]Error deleting tag: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5731,7 +5732,7 @@ def tag_stats(
 
     library_path = Path(library_path).expanduser()
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found at {library_path}[/red]")
+        console.print(f"[red]Error: Library not found at {safe(library_path)}[/red]")
         raise typer.Exit(code=1)
 
     try:
@@ -5742,27 +5743,27 @@ def tag_stats(
             # Show stats for specific tag
             tag = tag_service.get_tag(tag_path)
             if not tag:
-                console.print(f"[red]Tag '{tag_path}' not found[/red]")
+                console.print(f"[red]Tag '{safe(tag_path)}' not found[/red]")
                 lib.close()
                 raise typer.Exit(code=1)
 
             stats = tag_service.get_tag_stats(tag_path)
 
-            console.print(f"[bold cyan]Tag Statistics: {tag_path}[/bold cyan]\n")
-            console.print(f"Name:        {tag.name}")
-            console.print(f"Path:        {tag.path}")
+            console.print(f"[bold cyan]Tag Statistics: {safe(tag_path)}[/bold cyan]\n")
+            console.print(f"Name:        {safe(tag.name)}")
+            console.print(f"Path:        {safe(tag.path)}")
             console.print(f"Depth:       {stats.get('depth', 0)}")
             console.print(f"Books:       {stats.get('book_count', 0)}")
             console.print(f"Subtags:     {stats.get('subtag_count', 0)}")
 
             if tag.description:
-                console.print(f"Description: {tag.description}")
+                console.print(f"Description: {safe(tag.description)}")
 
             if tag.color:
-                console.print(f"Color:       {tag.color}")
+                console.print(f"Color:       {safe(tag.color)}")
 
             if stats.get('created_at'):
-                console.print(f"Created:     {stats['created_at']}")
+                console.print(f"Created:     {safe(stats['created_at'])}")
 
         else:
             # Show overall statistics
@@ -5787,14 +5788,14 @@ def tag_stats(
                 console.print("\n[bold]Most Popular Tags:[/bold]")
                 for tag, count in tags_with_counts[:10]:
                     if count > 0:
-                        console.print(f"  {tag.path:<40} {count:>3} books")
+                        console.print(f"  {safe(tag.path):<40} {count:>3} books")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error getting tag statistics: {e}[/red]")
+        console.print(f"[red]Error getting tag statistics: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5844,8 +5845,8 @@ def queue_list(
             table.add_row(
                 str(book.personal.queue_position),
                 str(book.id),
-                book.title[:50] + "..." if len(book.title) > 50 else book.title,
-                ", ".join(a.name for a in book.authors[:2]) or "-",
+                safe(book.title[:50] + "..." if len(book.title) > 50 else book.title),
+                safe(", ".join(a.name for a in book.authors[:2]) or "-"),
                 progress
             )
 
@@ -5857,7 +5858,7 @@ def queue_list(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5890,14 +5891,14 @@ def queue_add(
         lib.add_to_queue(book_id, position)
 
         pos = position or len(lib.get_reading_queue())
-        console.print(f"[green]✓ Added to queue at #{pos}: '{book.title}'[/green]")
+        console.print(f"[green]✓ Added to queue at #{pos}: '{safe(book.title)}'[/green]")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5925,14 +5926,14 @@ def queue_remove(
             raise typer.Exit(code=1)
 
         lib.remove_from_queue(book_id)
-        console.print(f"[green]✓ Removed from queue: '{book.title}'[/green]")
+        console.print(f"[green]✓ Removed from queue: '{safe(book.title)}'[/green]")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -5962,14 +5963,14 @@ def queue_move(
             raise typer.Exit(code=1)
 
         lib.reorder_queue(book_id, position)
-        console.print(f"[green]✓ Moved '{book.title}' to position #{position}[/green]")
+        console.print(f"[green]✓ Moved '{safe(book.title)}' to position #{position}[/green]")
 
         lib.close()
 
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6003,7 +6004,7 @@ def queue_clear(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6031,9 +6032,9 @@ def queue_next(
 
         book = queue[0]
         console.print(f"\n[bold cyan]Up Next:[/bold cyan]")
-        console.print(f"  [green]{book.title}[/green]")
+        console.print(f"  [green]{safe(book.title)}[/green]")
         if book.authors:
-            console.print(f"  by {', '.join(a.name for a in book.authors)}")
+            console.print(f"  by {safe(', '.join(a.name for a in book.authors))}")
         if book.personal and book.personal.reading_progress:
             console.print(f"  Progress: {book.personal.reading_progress}%")
         console.print(f"\n  [dim]Book ID: {book.id}[/dim]")
@@ -6046,7 +6047,7 @@ def queue_next(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6126,17 +6127,17 @@ def view_create(
 
         # Show count
         count = svc.count(name)
-        console.print(f"[green]✓ Created view '{name}' ({count} books)[/green]")
+        console.print(f"[green]✓ Created view '{safe(name)}' ({count} books)[/green]")
 
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6179,7 +6180,7 @@ def view_list(
             count = v.get('count')
             count_str = str(count) if count is not None else "-"
             view_type = "built-in" if v.get('builtin') else "user"
-            table.add_row(v['name'], v.get('description', ''), count_str, view_type)
+            table.add_row(safe(v['name']), safe(v.get('description') or ''), count_str, view_type)
 
         console.print(table)
         lib.close()
@@ -6187,7 +6188,7 @@ def view_list(
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6216,19 +6217,19 @@ def view_show(
 
         if show_definition:
             yaml_content = svc.export_yaml(name)
-            console.print(f"[bold cyan]View: {name}[/bold cyan]\n")
-            console.print(yaml_content)
+            console.print(f"[bold cyan]View: {safe(name)}[/bold cyan]\n")
+            console.print(safe(yaml_content, multiline=True))
             lib.close()
             return
 
         books = svc.evaluate(name)
 
         if not books:
-            console.print(f"[yellow]View '{name}' is empty[/yellow]")
+            console.print(f"[yellow]View '{safe(name)}' is empty[/yellow]")
             lib.close()
             return
 
-        console.print(f"[bold cyan]View: {name}[/bold cyan] ({len(books)} books)\n")
+        console.print(f"[bold cyan]View: {safe(name)}[/bold cyan] ({len(books)} books)\n")
 
         table = Table()
         table.add_column("ID", style="dim", justify="right")
@@ -6244,7 +6245,7 @@ def view_show(
             # Mark overridden books
             modified = "*" if tb.title_override or tb.description_override else ""
 
-            table.add_row(str(tb.id), tb.title[:60], authors, modified)
+            table.add_row(str(tb.id), safe(tb.title[:60]), safe(authors), modified)
 
         console.print(table)
 
@@ -6254,12 +6255,12 @@ def view_show(
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6286,27 +6287,27 @@ def view_delete(
 
         view = svc.get(name)
         if not view:
-            console.print(f"[red]View '{name}' not found[/red]")
+            console.print(f"[red]View '{safe(name)}' not found[/red]")
             lib.close()
             raise typer.Exit(code=1)
 
         if not force:
-            if not Confirm.ask(f"Delete view '{name}'?"):
+            if not Confirm.ask(f"Delete view '{safe(name)}'?"):
                 console.print("[yellow]Cancelled[/yellow]")
                 lib.close()
                 return
 
         svc.delete(name)
-        console.print(f"[green]✓ Deleted view '{name}'[/green]")
+        console.print(f"[green]✓ Deleted view '{safe(name)}'[/green]")
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6332,16 +6333,16 @@ def view_add(
         svc = ViewService(lib.session)
 
         svc.add_book(name, book_id)
-        console.print(f"[green]✓ Added book {book_id} to view '{name}'[/green]")
+        console.print(f"[green]✓ Added book {book_id} to view '{safe(name)}'[/green]")
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6366,16 +6367,16 @@ def view_remove(
         svc = ViewService(lib.session)
 
         svc.remove_book(name, book_id)
-        console.print(f"[green]✓ Removed book {book_id} from view '{name}'[/green]")
+        console.print(f"[green]✓ Removed book {book_id} from view '{safe(name)}'[/green]")
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6412,16 +6413,16 @@ def view_set(
         svc = ViewService(lib.session)
 
         svc.set_override(name, book_id, title=title, description=description, position=position)
-        console.print(f"[green]✓ Set override for book {book_id} in view '{name}'[/green]")
+        console.print(f"[green]✓ Set override for book {book_id} in view '{safe(name)}'[/green]")
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6448,18 +6449,18 @@ def view_unset(
         svc = ViewService(lib.session)
 
         if svc.unset_override(name, book_id, field=field):
-            console.print(f"[green]✓ Removed override for book {book_id} in view '{name}'[/green]")
+            console.print(f"[green]✓ Removed override for book {book_id} in view '{safe(name)}'[/green]")
         else:
-            console.print(f"[yellow]No override found for book {book_id} in view '{name}'[/yellow]")
+            console.print(f"[yellow]No override found for book {book_id} in view '{safe(name)}'[/yellow]")
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6488,19 +6489,19 @@ def view_export(
 
         if output:
             svc.export_file(name, output)
-            console.print(f"[green]✓ Exported view '{name}' to {output}[/green]")
+            console.print(f"[green]✓ Exported view '{safe(name)}' to {safe(output)}[/green]")
         else:
             _emit(yaml_content, end="")
 
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6527,16 +6528,16 @@ def view_import(
 
         view = svc.import_file(file_path, overwrite=overwrite)
         count = svc.count(view.name)
-        console.print(f"[green]✓ Imported view '{view.name}' ({count} books)[/green]")
+        console.print(f"[green]✓ Imported view '{safe(view.name)}' ({count} books)[/green]")
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6593,19 +6594,19 @@ def view_edit(
         if new_content != yaml_content:
             svc.import_yaml(new_content, overwrite=True)
             count = svc.count(name)
-            console.print(f"[green]✓ Updated view '{name}' ({count} books)[/green]")
+            console.print(f"[green]✓ Updated view '{safe(name)}' ({count} books)[/green]")
         else:
             console.print("[yellow]No changes made[/yellow]")
 
         lib.close()
 
     except ValueError as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
     except typer.Exit:
         raise
     except Exception as e:
-        console.print(f"[red]Error: {e}[/red]")
+        console.print(f"[red]Error: {safe(e)}[/red]")
         raise typer.Exit(code=1)
 
 
@@ -6790,7 +6791,7 @@ def archive_record_cmd(
             raise typer.Exit(code=1)
         if hard and not yes:
             if not Confirm.ask(
-                f"Permanently delete this {parsed.kind} ({escape_markup(obj.uri)})? "
+                f"Permanently delete this {parsed.kind} ({safe(obj.uri)})? "
                 "It cannot be restored"
             ):
                 err_console.print("[dim]Cancelled[/dim]")

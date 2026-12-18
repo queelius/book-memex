@@ -13,9 +13,14 @@ Two rules, both about values that come from the archive or its sources
 All fixtures are synthetic.
 """
 
+import io
 import json
+import logging
+import re
 
 import pytest
+from rich.console import Console
+from rich.table import Table
 from typer.testing import CliRunner
 
 from book_memex.cli import app
@@ -56,20 +61,45 @@ def hostile_lib(tmp_path):
             extract_cover=False,
         )
         book_id = book.id
+        src2 = tmp_path / "src2.txt"
+        src2.write_text("other synthetic content")
+        lib.add_book(
+            src2, {"title": "Second " + HOSTILE, "creators": ["Other " + HOSTILE], "language": "fr\x1b[2J\x9b\u202e"},
+            extract_text=False, extract_cover=False,
+        )
         lib.add_review(book_id, content="Review " + HOSTILE + " " + LONG, title="Head " + HOSTILE)
         lib.add_marginalia(
             book_ids=[book_id], content="Note " + HOSTILE + " " + LONG,
             highlighted_text="Passage " + HOSTILE, category="cat " + HOSTILE,
         )
+        from book_memex.services.tag_service import TagService
         from book_memex.views import ViewService
 
+        tag = TagService(lib.session).add_tag_to_book(book, "Tag " + HOSTILE)
+        tag.description = "Tagdesc " + HOSTILE
         ViewService(lib.session).create(
             "hostile-view", definition={"select": "all"}, description="View " + HOSTILE,
         )
         lib.session.commit()
+        lib.add_to_queue(book_id)
     finally:
         lib.close()
     return path, book_id
+
+
+# Raw C0 (except TAB and LF), DEL and C1; bidi embeddings, overrides, isolates.
+RAW_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")
+
+
+def assert_inert(text: str, *, body: bool = False, replaced: bool = True) -> None:
+    """No raw control in ``text``; no bidi control unless a body view kept it."""
+    assert not RAW_CONTROL.search(text), sorted(set(RAW_CONTROL.findall(text)))
+    if not body:
+        assert not BIDI.search(text), sorted(set(BIDI.findall(text)))
+    if replaced:
+        # The hostile value was shown (neutralized), not dropped.
+        assert "\ufffd" in text
 
 
 # --- machine formats: verbatim ---------------------------------------------
@@ -129,3 +159,195 @@ class TestMachineFormatsVerbatim:
         assert r.exit_code == 0, r.output
         # Not read as markup, not wrapped.
         assert "Review " + HOSTILE + " " + LONG + "\n" in r.stdout
+
+
+# --- the helper -------------------------------------------------------------
+
+
+class TestDisplayHelper:
+    def test_clean_single_line_neutralizes_every_terminal_control(self):
+        from book_memex._display import clean
+
+        out = clean("a\x1b[2J\x07\x00\x7f\x9b\x85\u202e\u2066\nb\tc\r\n")
+        assert out == "a\ufffd[2J\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffdb\tc\ufffd\ufffd"
+        assert clean(None) == "None" and clean(3) == "3"
+
+    def test_clean_multiline_keeps_newlines_and_bidi(self):
+        from book_memex._display import clean
+
+        assert clean("a\r\nb\nc\x1b\u202e", multiline=True) == "a\nb\nc\ufffd\u202e"
+
+    def test_safe_escapes_markup_after_cleaning(self):
+        from book_memex._display import safe
+
+        assert safe("[/green] [bold]x\x1b") == "\\[/green] \\[bold]x\ufffd"
+
+    def test_hardened_console_is_a_backstop(self):
+        """A value printed without safe() (a missed site, a traceback)."""
+        from book_memex._display import harden
+
+        buf = io.StringIO()
+        console = harden(Console(file=buf, width=200))
+        table = Table()
+        table.add_column("x")
+        table.add_row(HOSTILE.replace("[", "("))
+        console.print(HOSTILE.replace("[", "("))
+        console.print(table)
+        assert not RAW_CONTROL.search(buf.getvalue())
+
+    def test_log_handler_cleans_messages_and_tracebacks(self):
+        from book_memex._display import TerminalSafeRichHandler, harden
+
+        buf = io.StringIO()
+        handler = TerminalSafeRichHandler(
+            console=harden(Console(file=buf, width=200)), rich_tracebacks=True,
+        )
+        log = logging.getLogger("book_memex.test_display")
+        log.addHandler(handler)
+        log.propagate = False
+        try:
+            try:
+                raise ValueError("bad title " + HOSTILE)
+            except ValueError:
+                log.exception("Failed to import %s", HOSTILE)
+        finally:
+            log.removeHandler(handler)
+        out = buf.getvalue()
+        assert "Failed to import" in out and "bad title" in out
+        assert not RAW_CONTROL.search(out)
+        # The message is one line: the embedded newline did not forge another.
+        assert not BIDI.search(out.split("Traceback")[0])
+
+
+# --- human-facing CLI output: inert -------------------------------------------
+
+
+def _other_id(path, book_id):
+    import sqlite3
+
+    conn = sqlite3.connect(path / "library.db")
+    try:
+        return conn.execute("SELECT id FROM books WHERE id != ?", (book_id,)).fetchone()[0]
+    finally:
+        conn.close()
+
+
+# argv templates; {path}, {id}, {other} and {out} are filled in per test.
+SINGLE_LINE_COMMANDS = [
+    ["query", "list", "{path}"],
+    ["query", "search", "Evil", "{path}"],
+    ["query", "stats", "{path}"],
+    ["query", "sql", "SELECT title, publisher FROM books", "{path}"],
+    ["book", "status", "{id}", "{path}"],
+    ["book", "progress", "{id}", "{path}"],
+    ["book", "rate", "{id}", "{path}", "--rating", "4"],
+    ["book", "favorite", "{id}", "{path}"],
+    ["book", "tag", "{id}", "{path}", "--tags", "x"],
+    ["book", "similar", "{id}", "{path}", "--mode", "metadata"],
+    ["book", "merge", "{id}", "{other}", "{path}", "--dry-run"],
+    ["book", "bulk-edit", "{path}", "--ids", "{id}", "--language", "en", "--dry-run"],
+    ["tag", "list", "{path}"],
+    ["tag", "tree", "{path}"],
+    ["tag", "stats", "{path}"],
+    ["queue", "list", "{path}"],
+    ["queue", "next", "{path}"],
+    ["view", "list", "-L", "{path}"],
+    ["view", "show", "hostile-view", "-L", "{path}"],
+]
+# Body views (a description, a note, a review, a YAML definition) keep their
+# newlines and bidi controls; the YAML escapes its own newlines.
+BODY_COMMANDS = [
+    (["book", "info", "{id}", "{path}"], True),
+    (["book", "review", "list", "{id}", "{path}"], True),
+    (["book", "review", "show", "1", "{path}"], True),
+    (["note", "list", "{id}", "{path}"], True),
+    (["view", "show", "hostile-view", "-L", "{path}", "--definition"], False),
+]
+
+
+def _argv(template, path, book_id, tmp_path):
+    values = {"path": str(path), "id": str(book_id), "other": str(_other_id(path, book_id)),
+              "out": str(tmp_path / "out")}
+    return [arg.format(**values) for arg in template]
+
+
+class TestHumanOutputIsInert:
+    @pytest.mark.parametrize("template", SINGLE_LINE_COMMANDS, ids=lambda t: " ".join(t[:3]))
+    def test_single_line_fields(self, hostile_lib, tmp_path, template):
+        path, book_id = hostile_lib
+        r = runner.invoke(app, _argv(template, path, book_id, tmp_path))
+        assert r.exit_code == 0, r.output
+        assert_inert(r.output)
+
+    @pytest.mark.parametrize("template, newline", BODY_COMMANDS, ids=lambda t: " ".join(t[:3]) if isinstance(t, list) else str(t))
+    def test_body_views_keep_newlines_only(self, hostile_lib, tmp_path, template, newline):
+        path, book_id = hostile_lib
+        r = runner.invoke(app, _argv(template, path, book_id, tmp_path), env={"COLUMNS": "200"})
+        assert r.exit_code == 0, r.output
+        # YAML escapes the controls itself, so nothing is left to replace.
+        assert_inert(r.output, body=True, replaced=newline)
+        # Markup in the body is shown as written; a body keeps its line break.
+        assert "[bold]b[/bold]" in r.output and "[/green]" in r.output
+        if newline:
+            assert "Txt\nForged [bold]b[/bold] [/green]" in r.output
+
+    def test_title_newline_cannot_forge_a_line(self, hostile_lib):
+        path, book_id = hostile_lib
+        r = runner.invoke(app, ["book", "status", str(book_id), str(path)], env={"COLUMNS": "200"})
+        assert r.exit_code == 0, r.output
+        # One line; rich markup in the title printed literally (an
+        # unmatched [/green] used to raise MarkupError, exit 1).
+        assert r.output.count("\n") == 1, r.output
+        assert "Txt\ufffdForged [bold]b[/bold] [/green]" in r.output
+
+    def test_delete_restore_and_queue_messages(self, hostile_lib):
+        path, book_id = hostile_lib
+        for argv in (
+            ["book", "delete", str(book_id), str(path), "-y"],
+            ["book", "restore", str(book_id), str(path)],
+            ["queue", "move", str(book_id), "1", str(path)],
+            ["queue", "remove", str(book_id), str(path)],
+            ["queue", "add", str(book_id), str(path)],
+        ):
+            r = runner.invoke(app, argv)
+            assert r.exit_code == 0, (argv, r.output)
+            assert_inert(r.output)
+
+    def test_merge_confirmation_prompt(self, hostile_lib):
+        path, book_id = hostile_lib
+        other = _other_id(path, book_id)
+        r = runner.invoke(app, ["book", "merge", str(book_id), str(other), str(path)], input="n\n")
+        assert r.exit_code == 0, r.output
+        assert "Merge 1 book(s) into" in r.output
+        assert_inert(r.output)
+
+    def test_folder_dry_run_names_files_inert(self, hostile_lib, tmp_path):
+        path, _ = hostile_lib
+        folder = tmp_path / "incoming"
+        folder.mkdir()
+        (folder / "evil\x1b[2J\x9b\u202e[bold]name.txt").write_text("synthetic")
+        r = runner.invoke(app, ["import", "folder", str(folder), str(path), "--dry-run",
+                                "--extensions", "txt"])
+        assert r.exit_code == 0, r.output
+        assert_inert(r.output)
+        assert "[bold]name.txt" in r.output
+
+    def test_missing_library_path_is_shown_with_repr(self, tmp_path):
+        bad = tmp_path / "no\x9bsuch\u202elib"
+        r = runner.invoke(app, ["query", "list", str(bad)])
+        assert r.exit_code == 1
+        assert not RAW_CONTROL.search(r.output) and not BIDI.search(r.output)
+        assert "\\x9b" in r.output and "\\u202e" in r.output
+
+
+def test_show_path_reprs_every_non_printable_character():
+    from pathlib import Path
+
+    from book_memex.open_guard import migrate_command, show_path
+
+    assert show_path(Path("/plain/lib")) == "/plain/lib"
+    for hostile in ("/a\x9bb", "/a\u202eb", "/a\x7fb", "/a\nb", "/a\tb"):
+        shown = show_path(Path(hostile))
+        assert shown == repr(hostile) and shown.isprintable()
+        # Such a path is never pasted into the suggested command (D13).
+        assert migrate_command(Path(hostile)) == "book-memex lib migrate <library>"

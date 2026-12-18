@@ -1,0 +1,122 @@
+"""Terminal-safe display of archive and source values (closure D15).
+
+Book metadata comes from third-party files (EPUB and OPF packages, PDF
+info dictionaries, Calibre's ``metadata.opf``, OPDS feeds, ISBN lookups,
+arkiv bundles), and file names come from whatever folder was imported.
+Printed raw, a value holding ESC, another C0 control, DEL or a C1 control
+(0x80-0x9f; 0x9b is a one-byte CSI) can clear or rewrite the screen,
+retitle the window, plant an OSC 8 link or, in some terminals, write the
+clipboard (OSC 52). A bidi override (U+202A-U+202E, U+2066-U+2069) can
+reorder the rest of a line. rich's ``escape`` handles markup only, and
+rich strips just BEL, BS, VT, FF and CR.
+
+* :func:`clean` makes a value inert for a terminal. Each control becomes
+  U+FFFD. A single-line field (the default) also loses newlines and bidi
+  overrides; ``multiline=True`` keeps newlines and bidi for a body view
+  (a description, a note, a review).
+* :func:`safe` is :func:`clean` plus rich markup escaping: use it for
+  every value placed in a string that rich parses (``console.print``,
+  table cells and titles, progress descriptions, ``Confirm.ask``).
+* :func:`harden` is a backstop for the CLI's consoles: whatever reaches
+  them (a missed site, an exception message in a traceback, a log line)
+  has its C0, DEL and C1 controls replaced. It cannot tell a single-line
+  field from a body, so newlines and bidi are the call sites' job.
+
+Display only: stored data and machine formats (JSON, CSV, YAML, BibTeX,
+XML) never pass through these functions; they are written byte-exact.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import List
+
+from rich.console import Console, ConsoleOptions, RenderHook, RenderResult
+from rich.logging import RichHandler
+from rich.markup import escape as _escape_markup
+from rich.segment import Segment
+
+#: What a neutralized character becomes: visible, one cell, never a control.
+REPLACEMENT = "\ufffd"
+
+# C0 except TAB and LF, then DEL, then C1.
+_CONTROLS = (
+    [chr(c) for c in range(0x20) if c not in (0x09, 0x0A)]
+    + ["\x7f"]
+    + [chr(c) for c in range(0x80, 0xA0)]
+)
+#: Explicit bidi embeddings, overrides and isolates.
+BIDI_CONTROLS = (
+    "\u202a\u202b\u202c\u202d\u202e"  # LRE RLE PDF LRO RLO
+    "\u2066\u2067\u2068\u2069"  # LRI RLI FSI PDI
+)
+
+_MULTILINE = str.maketrans({ch: REPLACEMENT for ch in _CONTROLS})
+_SINGLE_LINE = str.maketrans(
+    {ch: REPLACEMENT for ch in [*_CONTROLS, "\n", *BIDI_CONTROLS]}
+)
+
+
+def clean(value: object, *, multiline: bool = False) -> str:
+    """``str(value)`` with every terminal control replaced by U+FFFD.
+
+    Tabs are kept. Newlines and bidi controls are replaced too unless
+    ``multiline``; a multi-line value has CRLF folded to LF first, so a
+    body written on Windows does not end each line in U+FFFD.
+    """
+    text = value if isinstance(value, str) else str(value)
+    if multiline:
+        return text.replace("\r\n", "\n").translate(_MULTILINE)
+    return text.translate(_SINGLE_LINE)
+
+
+def safe(value: object, *, multiline: bool = False) -> str:
+    """:func:`clean`, then escaped so rich prints it as written, not as markup."""
+    return _escape_markup(clean(value, multiline=multiline))
+
+
+class _Inert:
+    """A renderable whose text segments carry no C0, DEL or C1 control."""
+
+    def __init__(self, renderable) -> None:
+        self.renderable = renderable
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        for segment in console.render(self.renderable, options):
+            # A control segment is rich's own cursor movement (progress
+            # bars, live displays); only text can come from the archive.
+            if segment.control:
+                yield segment
+            else:
+                text = segment.text.translate(_MULTILINE)
+                yield segment if text == segment.text else Segment(text, segment.style)
+
+
+class _InertHook(RenderHook):
+    def process_renderables(self, renderables: List) -> List:
+        return [_Inert(renderable) for renderable in renderables]
+
+
+def harden(console: Console) -> Console:
+    """Make ``console`` replace C0, DEL and C1 controls in all it prints."""
+    console.push_render_hook(_InertHook())
+    return console
+
+
+class TerminalSafeRichHandler(RichHandler):
+    """A ``RichHandler`` whose messages are single-line :func:`clean` text.
+
+    Log messages name files, titles and exception text from imports. The
+    handler renders them without markup, so no escaping is needed; the
+    traceback, rendered separately, is covered when the handler's console
+    is :func:`harden`-ed.
+    """
+
+    def render_message(self, record: logging.LogRecord, message: str):
+        return super().render_message(record, clean(message))
+
+
+__all__ = (
+    "BIDI_CONTROLS", "REPLACEMENT", "TerminalSafeRichHandler", "clean",
+    "harden", "safe",
+)

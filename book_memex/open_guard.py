@@ -177,10 +177,11 @@ def snapshot_before_migrate(library_path: Path, *, reason: str = "pre-migrate") 
 
 def show_path(path: Path) -> str:
     """A path for a one-line message: as written, or ``repr`` when it holds
-    a control character (a newline, an escape sequence), so the message
-    stays on one line and cannot drive the terminal (closure D12/D13)."""
+    a character ``repr`` would escape (a C0 or C1 control, DEL, a newline,
+    an escape sequence, a bidi override), so the message stays on one line
+    and cannot drive the terminal (closure D12/D13/D15)."""
     text = str(path)
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+    if not text.isprintable():
         return repr(text)
     return text
 

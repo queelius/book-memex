@@ -378,6 +378,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     import json
     import sys
 
+    from book_memex._display import clean
     from book_memex.db.heavy_migrations import InsufficientSpaceError
 
     parser = argparse.ArgumentParser(
@@ -403,7 +404,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     library_path = args.library.expanduser()
     if not (library_path / "library.db").is_file():
-        print(f"error: no library.db in {library_path}", file=sys.stderr)
+        print(f"error: no library.db in {clean(library_path)}", file=sys.stderr)
         return 1
 
     def progress(done: int, total: int, _file: File, result) -> None:
@@ -417,7 +418,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             include_archived=args.include_archived, progress=progress,
         )
     except (RepairIncompleteError, InsufficientSpaceError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {clean(exc)}", file=sys.stderr)
         return 1
     if not (args.status or args.finalize):
         print(file=sys.stderr)
