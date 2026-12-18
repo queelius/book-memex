@@ -41,6 +41,10 @@ many of those commands have since been renamed or removed (see the
   copy is atomic. `serve` and `mcp` refuse a library with a pending migration
   and name `lib migrate`, instead of copying and migrating inside a client's
   startup. A library left with a hot journal by a crash opens normally.
+- A `--sql` view gets 5 seconds through the web API; the CLI runs it to
+  completion. `export html` reports a view it leaves out on stderr.
+- `export echo` no longer includes `library.db` by default; `--db` adds it
+  as a private recovery snapshot, and the bundle README names its profile.
 - Views compile to one SQL query, and listings and exports load books in
   batches. On 5,000 synthetic books: `/api/books` 55 to 30 ms warm (156 to
   16 statements), the top-rated view 634 to 40 ms (1,783 to 11 statements),
