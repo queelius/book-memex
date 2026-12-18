@@ -35,8 +35,8 @@ _OFFSET = re.compile(r"^offset=(\d+)(?:,length=(\d+))?$")
 _CFI_SPINE = re.compile(r"^epubcfi\(\s*/6/(\d+)(?:\[([^\]]*)\])?")
 
 NOT_INDEXED = (
-    "the book's text is not indexed; `book-memex reindex-content` builds "
-    "the index"
+    "the book's text is not indexed; `book-memex reindex-content --book <id>` "
+    "builds the index"
 )
 
 

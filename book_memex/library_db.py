@@ -90,19 +90,51 @@ class Library:
         return self.library_path / "library.db"
 
     @classmethod
-    def open(cls, library_path: Path, echo: bool = False) -> 'Library':
+    def open(
+        cls,
+        library_path: Path,
+        echo: bool = False,
+        *,
+        create: bool = True,
+        migrate: bool = True,
+    ) -> 'Library':
         """
-        Open or create a library.
+        Open a library, creating it unless ``create=False``.
+
+        This is the one open policy for the CLI, the REST server and the MCP
+        server (audit book-B-B13, closure D12):
+
+        * ``create=False``: the path must already hold a book-memex
+          ``library.db``; otherwise :class:`book_memex.open_guard.NotALibraryError`
+          is raised and nothing is created (no directory, no file).
+        * ``migrate=False``: a pending registered migration raises
+          :class:`book_memex.open_guard.MigrationPendingError` (naming
+          ``book-memex lib migrate``) before anything is written. The
+          long-running servers pass it; ``lib migrate`` snapshots first.
+
+        The defaults (create and migrate) keep the Python API's old
+        behaviour for scripts and tests. Every CLI command passes ``create``
+        explicitly through :func:`book_memex.open_guard.open_existing`, and
+        ``mcp`` / ``serve`` pass ``create=False, migrate=False``.
 
         Args:
             library_path: Path to library directory
             echo: If True, log all SQL statements
+            create: Create the library when the path holds none
+            migrate: Apply pending registered migrations on open
 
         Returns:
             Library instance
         """
         # "~/books" must not become a literal ./~ directory (book-B-B26).
         library_path = Path(library_path).expanduser()
+        if not create or not migrate:
+            from .open_guard import ensure_library, refuse_if_pending
+
+            if not create:
+                ensure_library(library_path)
+            if not migrate and (library_path / "library.db").exists():
+                refuse_if_pending(library_path)
         # Each Library has its own engine and session registry; closing one
         # library no longer disposes another's (book-A-B13). It also becomes
         # the "current" database for the module-level helpers in db.session.

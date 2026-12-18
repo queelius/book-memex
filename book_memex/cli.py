@@ -94,6 +94,7 @@ def resolve_library_path(library_path: Optional[Path], *, out: Optional[Console]
                    or if path doesn't exist
     """
     from .config import load_config
+    from .open_guard import CREATE_COMMAND, show_path
 
     out = console if out is None else out
     if library_path is None:
@@ -101,16 +102,25 @@ def resolve_library_path(library_path: Optional[Path], *, out: Optional[Console]
         if config.library.default_path:
             library_path = Path(config.library.default_path)
         else:
-            out.print("[red]Error: No library path specified[/red]")
-            out.print("[yellow]Either provide a path or set default with:[/yellow]")
-            out.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
+            # One line (closure D12): `mcp` reports on stderr, and a client
+            # shows the last line of a failed spawn.
+            _print_unwrapped(
+                "No library path specified and no default configured. Pass the "
+                "library directory, or set a default with "
+                "`book-memex config --library-path <path>`.",
+                out=out,
+            )
             raise typer.Exit(code=1)
 
     # A config value or a quoted argument can carry a literal "~" (book-B-B26).
     library_path = Path(library_path).expanduser()
 
     if not library_path.exists():
-        _print_unwrapped(f"Library not found: {library_path}", out=out)
+        _print_unwrapped(
+            f"Library not found: {show_path(library_path)}. "
+            f"Create one with `{CREATE_COMMAND}`.",
+            out=out,
+        )
         raise typer.Exit(code=1)
 
     return library_path
@@ -1108,8 +1118,14 @@ def import_calibre(
         raise typer.Exit(code=1)
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
-        console.print(f"[yellow]Initialize a library first with: book-memex init {library_path}[/yellow]")
+        # The path is named once, never pasted into the suggested command
+        # (closure D13); the command also had the wrong name (`init`).
+        from .open_guard import CREATE_COMMAND, show_path
+        _print_unwrapped(
+            f"Library not found: {show_path(library_path)}. "
+            f"Initialize a library first with `{CREATE_COMMAND}`.",
+            out=console,
+        )
         raise typer.Exit(code=1)
 
     try:
@@ -1209,8 +1225,14 @@ def import_folder(
     library_path = resolve_library_path(library_path)
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
-        console.print(f"[yellow]Initialize a library first with: book-memex init {library_path}[/yellow]")
+        # The path is named once, never pasted into the suggested command
+        # (closure D13); the command also had the wrong name (`init`).
+        from .open_guard import CREATE_COMMAND, show_path
+        _print_unwrapped(
+            f"Library not found: {show_path(library_path)}. "
+            f"Initialize a library first with `{CREATE_COMMAND}`.",
+            out=console,
+        )
         raise typer.Exit(code=1)
 
     try:
@@ -2403,7 +2425,11 @@ def book_delete(
         verb = "Deleted" if hard else "Archived"
         console.print(f"[green]✓ {verb} book: {title}[/green]")
         if not hard:
-            console.print(f"[dim]Undo with: book-memex book restore {book_id}[/dim]")
+            # A literal placeholder, not the id (closure D13).
+            console.print(
+                f"[dim]Undo with `book-memex book restore <id>` (this book's id is {int(book_id)}).[/dim]",
+                soft_wrap=True,
+            )
 
         lib.close()
 
@@ -6775,7 +6801,14 @@ def _run_mcp(library_path: Optional[Path]) -> None:
     except ImportError:
         err_console.print("MCP dependencies not installed. Run: pip install 'book-memex[mcp]'")
         raise typer.Exit(code=1)
-    run_server(resolved_path)
+    try:
+        # run_server re-checks through Library.open(create=False,
+        # migrate=False): the library could vanish, or a migration appear,
+        # between the probe above and the open.
+        run_server(resolved_path)
+    except (NotALibraryError, MigrationPendingError) as exc:
+        _print_unwrapped(exc, style="")
+        raise typer.Exit(code=1) from None
 
 
 @app.command("mcp")

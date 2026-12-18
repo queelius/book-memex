@@ -732,8 +732,16 @@ def create_mcp_server(
 
 
 def run_server(library_path):
-    """Entry point: open library and run MCP server over stdio."""
-    lib = Library.open(Path(library_path))
+    """Entry point: open an existing library and serve MCP over stdio.
+
+    The server never creates a library and never migrates one (closure
+    decision D12): ``Library.open(create=False, migrate=False)`` raises
+    :class:`book_memex.open_guard.NotALibraryError` or
+    :class:`book_memex.open_guard.MigrationPendingError` before a byte of
+    JSON-RPC is written. ``book-memex mcp`` reports either on one stderr
+    line and exits 1.
+    """
+    lib = Library.open(Path(library_path), create=False, migrate=False)
     mcp = create_mcp_server(lib)
     try:
         mcp.run(transport="stdio")

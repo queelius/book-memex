@@ -1,10 +1,13 @@
 """Open an existing library safely (audit 2026-12-17, book-B-B13).
 
-``Library.open`` creates the directory, runs ``create_all`` and applies every
-pending migration. Called on an arbitrary path, that silently turned any
-directory into a library (``query stats ~/Downloads`` created ``library.db``,
-``files/`` and ``covers/`` there), and a federation spawn of ``mcp-serve``
-migrated the live library as a side effect.
+``Library.open`` by default creates the directory, runs ``create_all`` and
+applies every pending migration. Called on an arbitrary path, that silently
+turned any directory into a library (``query stats ~/Downloads`` created
+``library.db``, ``files/`` and ``covers/`` there), and a federation spawn of
+``mcp-serve`` migrated the live library as a side effect. ``Library.open``
+now takes ``create=`` and ``migrate=`` and enforces them itself, with the
+checks below; the CLI, ``server.init_library`` and ``mcp.server.run_server``
+all go through that one policy.
 
 Every command that is not meant to create a library goes through
 :func:`open_existing`, which:
@@ -48,6 +51,8 @@ __all__ = [
     "refuse_if_pending",
     "open_existing",
     "describe_snapshot",
+    "show_path",
+    "CREATE_COMMAND",
 ]
 
 #: Directory inside a library that holds pre-migration snapshots.
@@ -168,14 +173,35 @@ def snapshot_before_migrate(library_path: Path, *, reason: str = "pre-migrate") 
     return snapshot_sqlite(db_path, dest)
 
 
+def show_path(path: Path) -> str:
+    """A path for a one-line message: as written, or ``repr`` when it holds
+    a control character (a newline, an escape sequence), so the message
+    stays on one line and cannot drive the terminal (closure D12/D13)."""
+    text = str(path)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return repr(text)
+    return text
+
+
+#: The command that creates a library, with a literal placeholder: messages
+#: never paste a user's path or id into a suggested command (closure D13).
+CREATE_COMMAND = "book-memex lib init <path>"
+
+
 def ensure_library(library_path: Path) -> Path:
-    """Return the expanded path, or raise :class:`NotALibraryError`."""
+    """Return the expanded path, or raise :class:`NotALibraryError`.
+
+    Only reads: a missing directory (or a missing parent) is reported, never
+    created. Each message is one line naming the path, and the ones for a
+    missing library name :data:`CREATE_COMMAND`.
+    """
     library_path = Path(library_path).expanduser()
     db_path = library_path / "library.db"
     if not db_path.is_file():
+        where = "no such directory" if not library_path.is_dir() else "no library.db"
         raise NotALibraryError(
-            f"not a book-memex library: {library_path} (no library.db). "
-            "Create one with `book-memex lib init <path>`."
+            f"not a book-memex library: {show_path(library_path)} ({where}). "
+            f"Create one with `{CREATE_COMMAND}`."
         )
     try:
         conn = _probe_connect(db_path)
@@ -185,11 +211,12 @@ def ensure_library(library_path: Path) -> Path:
             conn.close()
     except sqlite3.DatabaseError as exc:
         raise NotALibraryError(
-            f"not a book-memex library: {db_path} is not a readable SQLite database ({exc})"
+            f"not a book-memex library: {show_path(db_path)} is not a readable "
+            f"SQLite database ({exc})"
         ) from None
     if "books" not in tables:
         raise NotALibraryError(
-            f"not a book-memex library: {db_path} has no 'books' table"
+            f"not a book-memex library: {show_path(db_path)} has no 'books' table"
         )
     return library_path
 
@@ -205,7 +232,7 @@ def refuse_if_pending(library_path: Path) -> None:
     if pending:
         names = ", ".join(pending[:4]) + (" ..." if len(pending) > 4 else "")
         raise MigrationPendingError(
-            f"schema migration pending in {library_path} ({names}). Run "
+            f"schema migration pending in {show_path(library_path)} ({names}). Run "
             f"`book-memex lib migrate {shlex.quote(str(library_path))}` first; it snapshots library.db "
             "to backups/ and then applies the migration."
         )
@@ -233,17 +260,19 @@ def open_existing(
 
     library_path = Path(library_path).expanduser()
     db_path = library_path / "library.db"
-    if db_path.exists() or not create:
+    if db_path.exists():
+        # Even with create=True an existing library.db must be a library:
+        # never add tables to (or snapshot) somebody else's SQLite file.
         ensure_library(library_path)
-        if not migrate:
-            refuse_if_pending(library_path)
-        else:
+        if migrate and backup:
             pending = pending_migrations(library_path)
-            if pending and backup:
+            if pending:
                 snap = snapshot_before_migrate(library_path)
                 if on_snapshot is not None:
                     on_snapshot(snap, pending)
-    return Library.open(library_path, echo=echo)
+    # Library.open applies the create/migrate policy itself (one policy for
+    # the CLI, the REST server and the MCP server).
+    return Library.open(library_path, echo=echo, create=create, migrate=migrate)
 
 
 def describe_snapshot(snapshot: Path, pending: List[str]) -> str:
