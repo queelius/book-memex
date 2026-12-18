@@ -325,7 +325,7 @@ class File(Base):
     # Segment index state, written by services.content_indexer: the
     # extractor version that last indexed this file and the outcome ('ok',
     # 'no_text_layer', 'empty', 'extractor_error', 'unsupported_format',
-    # 'missing_file'). `lib repair-content` skips files already at the
+    # 'missing_file'). The content repair skips files already at the
     # current version (audit book-A-B2, P5). Added on open (nullable).
     content_index_version = Column(String(50))
     content_index_status = Column(String(20))

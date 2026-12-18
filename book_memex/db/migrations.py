@@ -792,7 +792,7 @@ def migrate_rename_text_chunks_to_book_content(library_path: Path, dry_run: bool
         # the legacy text_chunks. Before 2026-12 that skipped the rename and
         # the migration was recorded as applied with every chunk left behind
         # (audit 2026-12-17, book-A-B2; libraries already in that state are
-        # repaired by `book-memex lib repair-content`). An empty
+        # repaired by services.content_repair). An empty
         # book_content is the ORM's placeholder: drop it and rename.
         if "text_chunks" in tables and "book_content" in tables:
             has_rows = conn.execute(text("SELECT 1 FROM book_content LIMIT 1")).fetchone()

@@ -199,10 +199,14 @@ file does not exist; nothing is moved.
   `<library>/backups/`. Until then everything keeps working on the older
   schema.
 - A library that still keeps its passage index in the legacy `text_chunks`
-  table (opening it logs a warning) needs `lib repair-content`: it
-  re-extracts every file, can be stopped and rerun, and skips files that are
-  already current. `lib repair-content --finalize` then drops the legacy
-  table and compacts the database (stop `serve` and `mcp-serve` first).
+  table (opening it logs a warning) needs the content repair, run with the
+  Python of the environment book-memex is installed in:
+  `python -m book_memex.services.content_repair <library>`. It re-extracts
+  every file, can be stopped and rerun (`--limit N` for a bounded batch), and
+  skips files that are already current; `--status` reports what is pending.
+  `--finalize` then drops the legacy table and compacts the database (stop
+  `serve` and `mcp-serve` first). There is no `book-memex` subcommand for it
+  yet.
 - `lib check --verify-hashes` re-reads every file and compares it with the
   hash stored at import. `lib check --identity` reports books whose id no
   longer matches the generator, and books that older imports may have

@@ -21,6 +21,17 @@ A file indexed before that column existed is recognized by its segments'
 ``VACUUM`` to give the space back. It refuses while files are pending,
 checks free space (a snapshot plus a VACUUM copy), writes a backup-API
 snapshot, and needs every other connection closed (stop ``mcp``/``serve``).
+
+Run it from a shell (:data:`REPAIR_COMMAND`)::
+
+    python -m book_memex.services.content_repair LIBRARY [--limit N] [--force]
+    python -m book_memex.services.content_repair LIBRARY --status
+    python -m book_memex.services.content_repair LIBRARY --finalize
+
+Use the interpreter of the environment book-memex is installed in. A
+``book-memex lib repair-content`` CLI command is meant to wrap the same
+functions; until it exists this module is the command, and every message
+that recommends the repair names it through :data:`REPAIR_COMMAND`.
 """
 from __future__ import annotations
 
@@ -42,6 +53,10 @@ from book_memex.services.content_indexer import (
 logger = logging.getLogger(__name__)
 
 LEGACY_TABLE = "text_chunks"
+
+#: The shell command that runs the repair (see the module doc). Messages
+#: name it through this constant, so wiring a CLI command changes one line.
+REPAIR_COMMAND = "python -m book_memex.services.content_repair <library>"
 
 #: Outcomes worth listing in the report (the file has no searchable text).
 PROBLEM_STATUSES = frozenset({"extractor_error", "missing_file", "no_text_layer"})
@@ -235,7 +250,7 @@ def finalize_content_repair(
         if pending and require_complete:
             raise RepairIncompleteError(
                 f"{pending} live files still need indexing; run "
-                "`book-memex lib repair-content` until none are pending"
+                f"`{REPAIR_COMMAND}` until none are pending"
             )
         with engine.connect() as conn:
             objects = _legacy_objects(conn)
@@ -296,7 +311,93 @@ def warn_if_repair_needed(session: Session) -> Optional[str]:
     if empty:
         return ("this library's content index is in the legacy text_chunks table, which "
                 "nothing reads (content search finds nothing); run "
-                "`book-memex lib repair-content`")
+                f"`{REPAIR_COMMAND}` (resumable)")
     return ("this library still holds the legacy text_chunks table; after "
-            "`book-memex lib repair-content` reports nothing pending, "
-            "`book-memex lib repair-content --finalize` drops it")
+            f"`{REPAIR_COMMAND} --status` reports nothing pending, "
+            f"`{REPAIR_COMMAND} --finalize` drops it")
+
+
+# ---------------------------------------------------------------------------
+# Shell entry point
+# ---------------------------------------------------------------------------
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Run the repair, report coverage or finalize; print a JSON report.
+
+    Exit status 0 on success, 1 when finalize refuses (files pending, not
+    enough free space) or the library does not exist.
+    """
+    import argparse
+    import json
+    import sys
+
+    parser = argparse.ArgumentParser(
+        prog="python -m book_memex.services.content_repair",
+        description="Rebuild the per-segment content index (book_content) of a "
+                    "book-memex library, resumably; then drop the legacy text_chunks "
+                    "table with --finalize.",
+    )
+    parser.add_argument("library", type=Path, help="library directory (holds library.db)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true",
+                      help="report index coverage and pending files; change nothing")
+    mode.add_argument("--finalize", action="store_true",
+                      help="drop text_chunks and VACUUM (stop serve and mcp-serve first; "
+                           "refuses while files are pending)")
+    parser.add_argument("--force", action="store_true",
+                        help="re-extract files that are already current")
+    parser.add_argument("--limit", type=int, default=None,
+                        help="stop after this many extractions (run again to continue)")
+    parser.add_argument("--include-archived", action="store_true",
+                        help="also index files of archived books")
+    args = parser.parse_args(argv)
+
+    library_path = args.library.expanduser()
+    if not (library_path / "library.db").is_file():
+        print(f"error: no library.db in {library_path}", file=sys.stderr)
+        return 1
+
+    if args.finalize:
+        from book_memex.db.heavy_migrations import InsufficientSpaceError
+
+        try:
+            out = finalize_content_repair(library_path)
+        except (RepairIncompleteError, InsufficientSpaceError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(out, indent=2))
+        return 0
+
+    from book_memex.library_db import Library
+
+    lib = Library.open(library_path)
+    try:
+        if args.status:
+            out = coverage(lib.session, include_archived=args.include_archived)
+        else:
+            def progress(done: int, total: int, _file: File, result) -> None:
+                if result is not None or done == total or done % 100 == 0:
+                    print(f"\r{done}/{total} files", end="", file=sys.stderr, flush=True)
+
+            report = repair_content(
+                lib.session, library_path, force=args.force,
+                include_archived=args.include_archived, limit=args.limit,
+                progress=progress,
+            )
+            print(file=sys.stderr)
+            out = report.as_dict()
+            out["pending"] = len(pending_files(lib.session,
+                                               include_archived=args.include_archived))
+    finally:
+        lib.close()
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    # Run the package copy of main, not this __main__ copy, so the classes
+    # it raises and catches are the ones the rest of book_memex uses.
+    from book_memex.services.content_repair import main as _main
+
+    raise SystemExit(_main())

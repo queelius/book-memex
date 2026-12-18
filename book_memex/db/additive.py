@@ -35,7 +35,8 @@ ADDITIVE_COLUMNS: List[Tuple[str, str, str]] = [
     ("marginalia", "orphan_book_uris", "JSON"),
     # Per-file segment-index state (services.content_indexer): which
     # extractor version indexed the file and with what outcome, so
-    # `lib repair-content` can resume and skip current files.
+    # the content repair (services.content_repair) can resume and skip
+    # current files.
     ("files", "content_index_version", "VARCHAR(50)"),
     ("files", "content_index_status", "VARCHAR(20)"),
     # When this archive last wrote the row, the C16 change cursor once

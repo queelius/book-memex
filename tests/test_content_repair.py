@@ -76,7 +76,7 @@ def test_repair_reindexes_a_legacy_library_and_resumes(lib, tmp_path, caplog):
     with caplog.at_level(logging.WARNING):
         lib2 = Library.open(path)
     try:
-        assert "repair-content" in caplog.text
+        assert "book_memex.services.content_repair" in caplog.text
         assert search_content(lib2.session, '"bravo"') == []
         assert len(pending_files(lib2.session)) == 2
 
@@ -299,3 +299,71 @@ def test_books_fts_follows_title_edits_and_deletes(lib):
     lib.session.execute(text("DELETE FROM books WHERE id = :b"), {"b": book_id})
     lib.session.commit()
     assert rows() == []
+
+
+# --- shell entry point (review F3) -----------------------------------------
+
+
+def test_the_open_warning_names_a_command_that_exists():
+    # The warning used to recommend `book-memex lib repair-content`, which
+    # no CLI defines. It now names the module entry point (REPAIR_COMMAND).
+    import importlib
+
+    from book_memex.services.content_repair import REPAIR_COMMAND
+
+    module = REPAIR_COMMAND.split()[2]
+    assert REPAIR_COMMAND.startswith("python -m ")
+    assert callable(importlib.import_module(module).main)
+
+
+def test_entry_point_status_repair_and_finalize(lib, tmp_path, capsys):
+    import json
+
+    from book_memex.services.content_repair import REPAIR_COMMAND, main
+
+    one = _add_text_book(lib, tmp_path, "alpha", "alpha bravo charlie")
+    two = _add_text_book(lib, tmp_path, "delta", "delta echo foxtrot")
+    file_ids = [f.id for b in (one, two) for f in b.files]
+    lib.session.commit()
+    path = lib.library_path
+    lib.close()
+    _make_legacy(path / "library.db", file_ids)
+
+    assert main([str(path), "--status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["pending"] == 2 and status["legacy_chunk_rows"] == 2
+
+    # finalize refuses while files are pending, and says what to run
+    assert main([str(path), "--finalize"]) == 1
+    assert REPAIR_COMMAND in capsys.readouterr().err
+
+    assert main([str(path), "--limit", "1"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["files_indexed"] == 1 and first["pending"] == 1
+
+    assert main([str(path)]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["files_indexed"] == 1 and second["pending"] == 0
+
+    assert main([str(path), "--finalize"]) == 0
+    done = json.loads(capsys.readouterr().out)
+    assert "text_chunks" in done["dropped"] and done["vacuumed"] is True
+    conn = sqlite3.connect(path / "library.db")
+    try:
+        assert not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'text_chunks'").fetchone()
+    finally:
+        conn.close()
+    lib2 = Library.open(path)
+    try:
+        assert search_content(lib2.session, '"bravo"')
+        assert warn_if_repair_needed(lib2.session) is None
+    finally:
+        lib2.close()
+
+
+def test_entry_point_rejects_a_missing_library(tmp_path, capsys):
+    from book_memex.services.content_repair import main
+
+    assert main([str(tmp_path / "nowhere")]) == 1
+    assert "no library.db" in capsys.readouterr().err

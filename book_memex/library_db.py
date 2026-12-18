@@ -116,7 +116,8 @@ class Library:
         session = database.registry
 
         # A library whose segments are still in the legacy text_chunks table
-        # needs `lib repair-content` (book-A-B2); opening never runs it.
+        # needs the content repair (services.content_repair, book-A-B2);
+        # opening never runs it.
         from .services.content_repair import warn_if_repair_needed
         warning = warn_if_repair_needed(session)
         if warning:
