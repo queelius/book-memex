@@ -221,3 +221,41 @@ def test_last_outcome_is_per_thread(lib, tmp_path):
     t.start()
     t.join()
     assert seen == [None]  # another request thread has its own outcome
+
+
+def test_failed_import_removes_the_extracted_cover(lib, sample_epub, monkeypatch):
+    """Wave 1 follow-up: the copy was removed on failure, the extracted cover
+    and its thumbnail were not."""
+    def fail(*args, **kwargs):
+        raise RuntimeError("text extraction blew up")
+
+    monkeypatch.setattr(lib.import_service.text_service, "extract_full_text", fail)
+
+    def fake_cover(source_path, book, file):
+        cover = lib.import_service._get_cover_path(file.file_hash, "png")
+        cover.write_bytes(b"png")
+        thumbs = lib.library_path / "covers" / "thumbnails"
+        thumbs.mkdir(parents=True, exist_ok=True)
+        (thumbs / f"{file.file_hash}_thumb.jpg").write_bytes(b"jpg")
+
+    monkeypatch.setattr(lib.import_service, "_extract_cover", fake_cover)
+    src = lib.library_path.parent / "cover-test.epub"
+    shutil.copy(sample_epub, src)
+
+    assert lib.add_book(src, {"title": "Cover", "creators": ["A"]}) is None
+    covers = lib.library_path / "covers"
+    assert [p for p in covers.rglob("*") if p.is_file()] == []
+
+
+def test_import_records_file_times_in_utc(lib, tmp_path):
+    """book-A-B23: file times were local wall-clock time."""
+    import os
+    from datetime import datetime, timezone
+
+    src = tmp_path / "utc.txt"
+    src.write_text("utc " * 50)
+    stamp = 1_700_000_000  # 2023-11-14T22:13:20Z
+    os.utime(src, (stamp, stamp))
+    book = lib.add_book(src, {"title": "UTC", "creators": ["A"]})
+    expected = datetime.fromtimestamp(stamp, timezone.utc).replace(tzinfo=None)
+    assert book.files[0].modified_date == expected

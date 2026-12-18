@@ -5,12 +5,11 @@ Handles ratings, favorites, reading status, progress tracking, and personal tags
 """
 
 from typing import List, Optional, Dict, Any
-from datetime import datetime
 import logging
 
 from sqlalchemy.orm import Session
 
-from ..db.models import Book, PersonalMetadata
+from ..db.models import Book, PersonalMetadata, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -127,9 +126,9 @@ class PersonalMetadataService:
 
         # Update dates based on status
         if status == 'reading' and not personal.date_started:
-            personal.date_started = datetime.now()
+            personal.date_started = utc_now()
         elif status == 'read':
-            personal.date_finished = datetime.now()
+            personal.date_finished = utc_now()
             personal.reading_progress = 100
 
         self.session.commit()
@@ -157,10 +156,10 @@ class PersonalMetadataService:
         if progress > 0 and personal.reading_status == 'unread':
             personal.reading_status = 'reading'
             if not personal.date_started:
-                personal.date_started = datetime.now()
+                personal.date_started = utc_now()
         elif progress == 100:
             personal.reading_status = 'read'
-            personal.date_finished = datetime.now()
+            personal.date_finished = utc_now()
 
         self.session.commit()
         logger.debug(f"Updated progress for book {book_id}: {progress}%")
@@ -238,7 +237,8 @@ class PersonalMetadataService:
             List of favorite books
         """
         return self.session.query(Book).join(Book.personal).filter(
-            PersonalMetadata.favorite == True
+            PersonalMetadata.favorite == True,
+            Book.archived_at.is_(None),
         ).all()
 
     def get_by_status(self, status: str) -> List[Book]:
@@ -252,7 +252,8 @@ class PersonalMetadataService:
             List of books with the specified status
         """
         return self.session.query(Book).join(Book.personal).filter(
-            PersonalMetadata.reading_status == status
+            PersonalMetadata.reading_status == status,
+            Book.archived_at.is_(None),
         ).all()
 
     def get_by_rating(self, min_rating: float, max_rating: float = 5.0) -> List[Book]:
@@ -268,7 +269,8 @@ class PersonalMetadataService:
         """
         return self.session.query(Book).join(Book.personal).filter(
             PersonalMetadata.rating >= min_rating,
-            PersonalMetadata.rating <= max_rating
+            PersonalMetadata.rating <= max_rating,
+            Book.archived_at.is_(None),
         ).order_by(PersonalMetadata.rating.desc()).all()
 
     def get_stats(self) -> Dict[str, Any]:
@@ -276,24 +278,27 @@ class PersonalMetadataService:
         Get personal metadata statistics.
 
         Returns:
-            Dictionary with statistics about personal metadata
+            Dictionary with statistics about personal metadata. Soft-deleted
+            books are left out (Wave 1 follow-up to book-A soft delete).
         """
         from sqlalchemy import func
 
+        def live(*columns):
+            q = self.session.query(*columns) if columns else self.session.query(PersonalMetadata)
+            return q.select_from(PersonalMetadata).join(
+                Book, Book.id == PersonalMetadata.book_id
+            ).filter(Book.archived_at.is_(None))
+
         stats = {
-            "total_with_metadata": self.session.query(PersonalMetadata).count(),
-            "favorites_count": self.session.query(PersonalMetadata).filter(
-                PersonalMetadata.favorite == True
-            ).count(),
+            "total_with_metadata": live().count(),
+            "favorites_count": live().filter(PersonalMetadata.favorite == True).count(),
             "by_status": {},
             "by_rating": {},
-            "in_queue": self.session.query(PersonalMetadata).filter(
-                PersonalMetadata.queue_position.isnot(None)
-            ).count(),
+            "in_queue": live().filter(PersonalMetadata.queue_position.isnot(None)).count(),
         }
 
         # Count by status
-        status_counts = self.session.query(
+        status_counts = live(
             PersonalMetadata.reading_status,
             func.count(PersonalMetadata.id)
         ).group_by(PersonalMetadata.reading_status).all()
@@ -303,7 +308,7 @@ class PersonalMetadataService:
                 stats["by_status"][status] = count
 
         # Count by rating
-        rating_counts = self.session.query(
+        rating_counts = live(
             func.round(PersonalMetadata.rating),
             func.count(PersonalMetadata.id)
         ).filter(
@@ -315,7 +320,7 @@ class PersonalMetadataService:
                 stats["by_rating"][int(rating)] = count
 
         # Average rating
-        avg_rating = self.session.query(
+        avg_rating = live(
             func.avg(PersonalMetadata.rating)
         ).filter(PersonalMetadata.rating.isnot(None)).scalar()
         stats["average_rating"] = round(avg_rating, 2) if avg_rating else None

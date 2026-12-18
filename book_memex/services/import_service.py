@@ -107,6 +107,8 @@ class ImportService:
 
         dest_path: Optional[Path] = None
         created_dest = False
+        covers_before: Optional[set] = None
+        file_hash: Optional[str] = None
         try:
             # Compute file hash
             file_hash = self._compute_file_hash(source_path)
@@ -167,10 +169,13 @@ class ImportService:
             # Get file metadata from filesystem
             file_stat = source_path.stat()
             import mimetypes
-            from datetime import datetime
+            from datetime import datetime, timezone
             mime_type = mimetypes.guess_type(str(source_path))[0]
-            created_date = datetime.fromtimestamp(file_stat.st_ctime)
-            modified_date = datetime.fromtimestamp(file_stat.st_mtime)
+            # UTC like every other time the archive writes (memex contract
+            # C17; audit book-A-B23). Rows imported before 2026-12 hold
+            # local time (documented in get_schema).
+            created_date = datetime.fromtimestamp(file_stat.st_ctime, timezone.utc).replace(tzinfo=None)
+            modified_date = datetime.fromtimestamp(file_stat.st_mtime, timezone.utc).replace(tzinfo=None)
 
             # Extract creator application from metadata if PDF
             creator_app = metadata.get('creator_application')
@@ -192,6 +197,7 @@ class ImportService:
 
             # Extract cover if needed
             if extract_cover:
+                covers_before = self._cover_files(file_hash)
                 self._extract_cover(source_path, book, file)
 
             # Extract text if needed
@@ -218,6 +224,7 @@ class ImportService:
         except Exception as e:
             self.session.rollback()
             self._discard_copy(dest_path, created_dest)
+            self._discard_covers(file_hash, covers_before)
             logger.error(f"Error importing {source_path}: {e}")
             self.last_outcome = ImportOutcome.FAILED
             return None
@@ -226,6 +233,7 @@ class ImportService:
         # (never written) while the commit silently committed nothing.
         if not sa_inspect(book).persistent:
             self._discard_copy(dest_path, created_dest)
+            self._discard_covers(file_hash, covers_before)
             logger.error(f"Import of {source_path} did not persist; nothing was added")
             self.last_outcome = ImportOutcome.FAILED
             return None
@@ -243,6 +251,28 @@ class ImportService:
             dest_path.unlink(missing_ok=True)
         except OSError as exc:
             logger.warning(f"Could not remove partial import copy {dest_path}: {exc}")
+
+    def _cover_files(self, file_hash: Optional[str]) -> set:
+        """Cover and thumbnail files that exist for *file_hash*."""
+        if not file_hash:
+            return set()
+        covers = self.library_root / 'covers'
+        found = set((covers / file_hash[:2]).glob(f"{file_hash}.*"))
+        thumb = covers / 'thumbnails' / f"{file_hash}_thumb.jpg"
+        if thumb.exists():
+            found.add(thumb)
+        return found
+
+    def _discard_covers(self, file_hash: Optional[str], before: Optional[set]) -> None:
+        """Remove cover and thumbnail files a failed import created (Wave 1
+        follow-up: the copy was removed, the extracted cover was not)."""
+        if before is None:
+            return
+        for path in self._cover_files(file_hash) - before:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(f"Could not remove partial import cover {path}: {exc}")
 
     def _create_book(self, metadata: Dict[str, Any], unique_id: str) -> Book:
         """Create book record with metadata."""

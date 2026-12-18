@@ -240,8 +240,11 @@ class ReadingQueueService:
         Returns:
             Number of books in queue
         """
-        return self.session.query(PersonalMetadata).filter(
-            PersonalMetadata.queue_position.isnot(None)
+        return self.session.query(PersonalMetadata).join(
+            Book, Book.id == PersonalMetadata.book_id
+        ).filter(
+            PersonalMetadata.queue_position.isnot(None),
+            Book.archived_at.is_(None),  # like get_queue
         ).count()
 
     def pop_next(self) -> Optional[Book]:

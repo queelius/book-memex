@@ -6,7 +6,6 @@ Provides a fluent API for managing ebook libraries using SQLAlchemy + SQLite.
 
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
-from datetime import datetime
 import logging
 
 from sqlalchemy import exists, func, literal_column, or_, and_, select, table, text
@@ -484,7 +483,9 @@ class Library:
                 personal.rating = rating
 
             if status == 'read':
-                personal.date_finished = datetime.now()
+                # UTC, like every time the archive writes (C17, book-A-B23).
+                from .db.models import utc_now
+                personal.date_finished = utc_now()
 
             self.session.commit()
             logger.debug(f"Updated reading status for book {book_id}: {status}")
