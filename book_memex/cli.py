@@ -5108,7 +5108,6 @@ def tag_list(
         book-memex tag list ~/my-library -t Work      - List books tagged with "Work"
         book-memex tag list ~/my-library -t Work -s   - Include books from Work/* subtags
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5190,7 +5189,6 @@ def tag_tree(
         book-memex tag tree ~/my-library              - Show all tags as tree
         book-memex tag tree ~/my-library -r Work      - Show Work tag subtree
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5277,7 +5275,6 @@ def tag_add(
         book-memex tag add 42 Work/Project-2024 ~/my-library -d "2024 project books"
         book-memex tag add 42 Reading-List ~/my-library -c "#3498db"
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
@@ -5335,7 +5332,6 @@ def tag_remove(
         book-memex tag remove 42 Work ~/my-library
         book-memex tag remove 42 Work/Project-2024 ~/my-library
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
@@ -5387,7 +5383,6 @@ def tag_rename(
         book-memex tag rename Work Archive ~/my-library
         book-memex tag rename Work/Old Work/Completed ~/my-library
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5446,7 +5441,6 @@ def tag_delete(
         book-memex tag delete OldProject ~/my-library -r     - Delete with children
         book-memex tag delete Archive ~/my-library -r -f     - Delete without confirmation
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5519,7 +5513,6 @@ def tag_stats(
         book-memex tag stats ~/my-library              - Overall tag statistics
         book-memex tag stats ~/my-library -t Work      - Stats for specific tag
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Tag
 

@@ -6,12 +6,9 @@ growing with the library) and ``/api/books?limit=50`` issued about two lazy
 loads per book (156 statements). Synthetic data only.
 """
 
-import json
 from datetime import datetime
-import re
 import sqlite3
 from contextlib import contextmanager
-from pathlib import Path
 
 import pytest
 from sqlalchemy import event
