@@ -152,12 +152,46 @@ def test_search_compiles_terms_as_text(catalog, query, expected):
     assert _ids(catalog, query) == expected
 
 
-def test_unknown_field_is_an_error(catalog):
+def test_unknown_field_is_an_error_when_strict(catalog):
     from book_memex.search_parser import SearchSyntaxError
 
     with pytest.raises(SearchSyntaxError, match="isbn"):
-        catalog.search("isbn:123")
+        catalog.search("isbn:123", strict=True)
     assert _ids(catalog, '"isbn:123"') == []   # quoted, it is text
+
+
+@pytest.fixture
+def colon_catalog(catalog):
+    from book_memex.services.text_extraction import reindex_book_metadata
+
+    for uid, title in [("re", "Re:Frame and other essays"),
+                       ("url", "Notes on http://example.com links")]:
+        book = Book(unique_id=uid, title=title)
+        catalog.session.add(book)
+        catalog.session.flush()
+        reindex_book_metadata(catalog.session, book.id)
+    catalog.session.commit()
+    return catalog
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("re:frame", ["re"]),
+    ("http://example.com", ["url"]),
+    ("isbn:123", []),                       # searched as text, nothing has it
+    ("tricks -re:frame", ["java", "py"]),   # a negated unknown field excludes text
+    ("re:frame title:essays", ["re"]),      # known fields still work beside it
+])
+def test_unknown_field_is_text_by_default(colon_catalog, query, expected):
+    # Library.search is lenient by default: the web search box and OPDS
+    # search pass user text through, and a pasted URL must not be an error
+    # (review F1: these returned HTTP 500).
+    assert _ids(colon_catalog, query) == expected
+
+
+def test_lenient_search_never_drops_the_term(colon_catalog):
+    # Lenient is not the pre-B8 fallback: the token is searched, not dropped,
+    # so an unknown field never lists the whole library.
+    assert _ids(colon_catalog, "nosuchfield:zzz") == []
 
 
 def test_negated_exact_filter_excludes(catalog):

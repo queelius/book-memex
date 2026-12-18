@@ -292,7 +292,9 @@ class Library:
             books = books.join(hits, Book.id == hits.c.book_id).order_by(hits.c.rank)
         return books.order_by(Book.id)
 
-    def search(self, query: str, limit: int = 50, offset: int = 0) -> List[Book]:
+    def search(
+        self, query: str, limit: int = 50, offset: int = 0, *, strict: bool = False,
+    ) -> List[Book]:
         """
         Advanced search across books with field-specific queries and boolean logic.
 
@@ -317,17 +319,22 @@ class Library:
             query: Search query (supports advanced syntax or plain text)
             limit: Maximum number of results
             offset: Number of results to skip (for pagination)
+            strict: Report an unknown ``field:`` instead of searching it.
+                Off by default: the web search box and OPDS search pass
+                user text straight through, and a pasted URL or
+                ``re:frame`` must be a plain text search, not an error.
+                The CLI can opt in to catch typos such as ``auhtor:``.
 
         Returns:
             List of matching books
 
         Raises:
-            SearchSyntaxError: (a ValueError) for an unknown ``field:``.
-                There is no fallback that retries the raw string: it failed
-                the same way and turned every error into "no results"
-                (audit book-A-B8).
+            SearchSyntaxError: (a ValueError) with ``strict`` only, for an
+                unknown ``field:``. Without it the whole ``word:word`` token
+                is searched as text. Neither mode drops a term or turns an
+                error into "no results" (audit book-A-B8).
         """
-        parsed, where_clause, params = compile_search_query(query)
+        parsed, where_clause, params = compile_search_query(query, strict=strict)
         if not parsed.has_fts_terms() and not where_clause:
             return []
 

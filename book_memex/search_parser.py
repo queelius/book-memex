@@ -18,9 +18,13 @@ explicit ``AND``; ``OR`` and balanced parentheses pass through. A negated
 term (``NOT java``, ``-java``, ``-title:java``) never enters the MATCH
 expression: it becomes an exclusion (``books.id NOT IN (...)``), so a
 query of only negations and filters works. A ``field:`` that is not a
-known field is an error (``ParsedQuery.errors``; ``Library.search`` raises
-:class:`SearchSyntaxError`) instead of being dropped; quote the term to
-search for it as text.
+known field is never dropped. A strict parser (the default here, and
+``Library.search(strict=True)``) reports it (``ParsedQuery.errors``;
+:class:`SearchSyntaxError`); quote the term to search for it as text. A
+lenient parser (``strict=False``, the default of ``Library.search``, which
+the web search box and OPDS search use) searches the whole ``word:word``
+token as text, so a pasted URL or ``re:frame`` is a plain search, not an
+error.
 """
 
 import re
@@ -42,6 +46,7 @@ class SearchToken:
     field: Optional[str] = None
     operator: Optional[str] = None  # For comparisons: '=', '>', '>=', '<', '<=', '-' (range)
     negated: bool = False
+    raw: Optional[str] = None  # the field token as typed (``name:value``)
 
 
 @dataclass
@@ -120,7 +125,10 @@ class SearchQueryParser:
     # books_fts column for each FTS field searched there.
     FTS_COLUMNS = {'title': 'title', 'description': 'description', 'text': 'extracted_text'}
 
-    def __init__(self):
+    def __init__(self, strict: bool = True):
+        # strict: an unknown ``field:`` is an error; otherwise the token is
+        # searched as text (see the module doc).
+        self.strict = strict
         # Regex patterns. A field name starts with a letter, so "10:30"
         # stays text.
         self.field_pattern = re.compile(r'([A-Za-z]\w*):(>=|<=|>|<|=)?("[^"]+"|[\S]+)')
@@ -199,7 +207,8 @@ class SearchQueryParser:
                     field=field_name,
                     value=value,
                     operator=operator,
-                    negated=negated
+                    negated=negated,
+                    raw=field_match.group(0),
                 ))
                 pos = field_match.end()
                 continue
@@ -288,7 +297,7 @@ class SearchQueryParser:
                         parsed.negated_filters.add(name)
                     else:
                         parsed.negated_filters.discard(name)
-                else:
+                elif self.strict:
                     known = sorted(
                         self.FTS_FIELDS | self.FILTER_FIELDS | set(self.FIELD_ALIASES)
                     )
@@ -296,6 +305,11 @@ class SearchQueryParser:
                         f"unknown search field {name!r} (known: {', '.join(known)}); "
                         f"to search for text with a colon, put it in quotes"
                     )
+                else:
+                    # Lenient: the whole token is text (a URL, ``re:frame``).
+                    term = self._fts_term(token.raw or f"{name}:{value}")
+                    if term is not None:
+                        (parsed.fts_exclude if token.negated else items).append(term)
                 continue
 
             # text and phrase
@@ -510,18 +524,21 @@ class SearchQueryParser:
 
 
 # Convenience function for parsing queries
-def parse_search_query(query: str) -> ParsedQuery:
+def parse_search_query(query: str, *, strict: bool = True) -> ParsedQuery:
     """Parse a search query string."""
-    parser = SearchQueryParser()
+    parser = SearchQueryParser(strict=strict)
     return parser.parse(query)
 
 
-def compile_search_query(query: str) -> Tuple[ParsedQuery, str, Dict[str, Any]]:
+def compile_search_query(
+    query: str, *, strict: bool = True,
+) -> Tuple[ParsedQuery, str, Dict[str, Any]]:
     """Parse *query* and compile its filters: ``(parsed, where, params)``.
 
-    Raises :class:`SearchSyntaxError` when the query names an unknown field.
+    With ``strict`` (the default) raises :class:`SearchSyntaxError` when the
+    query names an unknown field; otherwise that token is searched as text.
     """
-    parser = SearchQueryParser()
+    parser = SearchQueryParser(strict=strict)
     parsed = parser.parse(query)
     if parsed.errors:
         raise SearchSyntaxError("; ".join(parsed.errors))
