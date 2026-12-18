@@ -124,7 +124,7 @@ Key test files:
 - `tests/test_phase1_e2e.py` (REST ↔ MCP round-trip)
 - `tests/test_exports.py::TestArkivExport`
 
-Total: 1496 tests (1491 pass, 5 skip as of 2026-12-17, track A). The suite copies a template `library.db` into each new library (`tests/conftest.py`) and runs SQLite with `synchronous=OFF`; a full run takes about 5 minutes. Legacy-library tests build old schemas by hand: `tests/test_additive_open.py`, `tests/test_content_repair.py`. Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
+Total: 1528 tests (1523 pass, 5 skip as of 2026-12-17, track A after the review fixes). The suite copies a template `library.db` into each new library (`tests/conftest.py`) and runs SQLite with `synchronous=OFF`; a full run takes about 5 minutes. Legacy-library tests build old schemas by hand: `tests/test_additive_open.py`, `tests/test_content_repair.py`. Phase 1-3 modules sit at 89-100% coverage. Run a single file with `make test-file FILE=tests/test_marginalia_service_extended.py` or directly via `pytest tests/<file>.py -v`.
 
 ## Entry points
 
