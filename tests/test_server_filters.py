@@ -449,63 +449,38 @@ class TestExtendedStatsAPI:
 # ============================================================================
 
 class TestJavaScriptSyntaxValidation:
-    """Test that generated HTML contains valid JavaScript syntax."""
+    """Generated markup must not break out of its attribute quoting.
 
-    def test_onclick_handlers_use_html_entity_escaping(self, client):
-        """Test that onclick handlers use HTML entity escaping for quotes."""
-        # When: We get the main page HTML
+    These tests used to check that inline onclick handlers escaped their
+    quotes as &apos; (the import-results Done button once emitted
+    closeModal(\\'import-modal\\') and broke the page). Since December 2026
+    the UI has no inline handlers at all: buttons carry data-action /
+    data-arg and app.js dispatches them, so there is nothing left to quote.
+    The same regression is now guarded by checking that shape.
+    """
+
+    @staticmethod
+    def _app_js():
+        from pathlib import Path
+        import book_memex.server as server_mod
+
+        return (Path(server_mod.__file__).parent / "server" / "static" / "app.js").read_text()
+
+    def test_page_has_no_inline_handlers(self, client):
         response = client.get("/")
-
-        # Then: Should return HTML
         assert response.status_code == 200
-        html = response.text
+        assert not re.search(r"\son[a-z]+\s*=", response.text)
 
-        # Check for the specific pattern with &apos; entity escaping
-        # The showImportResults function should use &apos; for onclick handlers
-        assert "&apos;" in html, "HTML should contain &apos; entity for quote escaping"
+    def test_import_results_done_button_uses_delegation(self, client):
+        js = self._app_js()
+        assert '<button class="btn btn-primary" data-action="closeImportAndRefresh">Done</button>' in js
+        assert "closeImportAndRefresh: () => { closeModal('import-modal'); refreshBooks(); }" in js
 
-    def test_import_results_button_uses_entity_escaping(self, client):
-        """Test that showImportResults function uses HTML entity escaping."""
-        # When: We get the main page HTML
-        response = client.get("/")
-
-        # Then: The showImportResults function should use &apos; for the Done button
-        assert response.status_code == 200
-        html = response.text
-
-        # The specific fix was for the Done button in showImportResults
-        # It should use: closeModal(&apos;import-modal&apos;)
-        # NOT: closeModal(\'import-modal\')
-        assert "closeModal(&apos;import-modal&apos;)" in html, \
-            "showImportResults Done button should use &apos; entity escaping"
-
-    def test_html_contains_valid_onclick_with_entity_escaping(self, client):
-        """Test that HTML contains properly escaped onclick handlers."""
-        # When: We get the main page HTML
-        response = client.get("/")
-
-        # Then: Should contain properly escaped onclick handlers
-        assert response.status_code == 200
-        html = response.text
-
-        # The correct pattern uses &apos; for single quotes in onclick
-        # onclick="closeModal(&apos;import-modal&apos;)"
-        valid_pattern = r"onclick=\"[^\"]*&apos;[^\"]*&apos;[^\"]*\""
-        matches = re.findall(valid_pattern, html)
-
-        assert len(matches) > 0, "HTML should contain onclick handlers with &apos; entity escaping"
-
-    def test_closemodal_function_call_is_properly_escaped(self, client):
-        """Test that closeModal function calls are properly escaped in HTML."""
-        # When: We get the main page HTML
-        response = client.get("/")
-
-        # Then: Should contain properly formatted closeModal calls
-        assert response.status_code == 200
-        html = response.text
-
-        # Check for closeModal with proper entity escaping
-        assert "closeModal(&apos;" in html, "closeModal should use &apos; for argument quotes"
+    def test_close_buttons_pass_the_modal_id_as_data(self, client):
+        html = client.get("/").text
+        for modal in ("edit-modal", "import-modal", "details-modal"):
+            assert f'data-action="closeModal" data-arg="{modal}"' in html, modal
+        assert "closeModal(&apos;" not in html and "closeModal(\\'" not in html
 
 
 # ============================================================================
