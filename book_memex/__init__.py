@@ -31,17 +31,39 @@ Main API:
     lib.close()
 """
 
-from .library_db import Library
+# `Library` and `__version__` are resolved on first use (audit book-B-P3).
+# Importing Library eagerly pulled SQLAlchemy, PyMuPDF, pypdf and
+# BeautifulSoup into every process that touched the package, so
+# `book-memex --help` paid about 0.6 s before doing anything.
+import importlib as _importlib
 
-# Read the installed-package version at runtime. This is robust to
-# pytest configurations where a shadow package could hide the real one
-# — importlib.metadata always consults dist-info.
-from importlib.metadata import PackageNotFoundError
-from importlib.metadata import version as _pkg_version
+_LAZY = {"Library": ".library_db"}
 
-try:
-    __version__ = _pkg_version("book-memex")
-except PackageNotFoundError:
-    __version__ = "unknown"
+
+def _read_version() -> str:
+    # importlib.metadata reads the installed dist-info, so a shadow package
+    # under tests/ cannot hide the real version (workspace convention C10).
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("book-memex")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def __getattr__(name):
+    if name == "__version__":
+        value = _read_version()
+    elif name in _LAZY:
+        value = getattr(_importlib.import_module(_LAZY[name], __name__), name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+def __dir__():
+    return sorted(set(globals()) | set(_LAZY) | {"__version__"})
+
 
 __all__ = ["Library"]
