@@ -889,7 +889,9 @@ def import_add(
     title: Optional[str] = typer.Option(None, "--title", "-t", help="Book title"),
     authors: Optional[str] = typer.Option(None, "--authors", "-a", help="Authors (comma-separated)"),
     subjects: Optional[str] = typer.Option(None, "--subjects", "-s", help="Subjects/tags (comma-separated)"),
-    language: str = typer.Option("en", "--language", "-l", help="Language code"),
+    language: Optional[str] = typer.Option(
+        None, "--language", "-l",
+        help="Language code (default: the language found in the file, else 'en')"),
     no_text: bool = typer.Option(False, "--no-text", help="Skip text extraction"),
     no_cover: bool = typer.Option(False, "--no-cover", help="Skip cover extraction"),
     auto_metadata: bool = typer.Option(True, "--auto-metadata/--no-auto-metadata", help="Extract metadata from file")
@@ -935,8 +937,12 @@ def import_add(
         )
         if subjects:
             metadata['subjects'] = [s.strip() for s in subjects.split(',')]
+        # An explicit --language wins; otherwise the file's own language is
+        # kept (the old default 'en' overwrote it), with 'en' as the fallback.
         if language:
             metadata['language'] = language
+        elif not metadata.get('language'):
+            metadata['language'] = 'en'
 
         # Ensure title exists. With no name at all, the id comes from the
         # file content so unrelated files with one stem do not merge.

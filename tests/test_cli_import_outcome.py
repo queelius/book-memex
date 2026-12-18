@@ -71,3 +71,54 @@ def test_reimport_of_soft_deleted_book_reports_archived(tmp_path, sample_epub):
         assert lib.get_book(book_id, include_archived=True).archived_at is not None
     finally:
         lib.close()
+
+
+def _language(lib_dir):
+    lib = Library.open(lib_dir)
+    try:
+        (lang,) = [b.language for b in lib.session.query(Book).all()]
+        return lang
+    finally:
+        lib.close()
+
+
+def test_import_keeps_the_files_own_language(tmp_path, sample_epub):
+    """`--language` defaulted to 'en' and overwrote the language extracted
+    from the file. The fixture EPUB declares English, so build a French one."""
+    from ebooklib import epub
+
+    book = epub.EpubBook()
+    book.set_identifier("lang-fr")
+    book.set_title("Livre Synthetique")
+    book.set_language("fr")
+    book.add_author("Auteur")
+    c = epub.EpubHtml(title="Un", file_name="c1.xhtml", lang="fr")
+    c.set_content("<html><body><p>Bonjour.</p></body></html>")
+    book.add_item(c)
+    book.toc = (c,)
+    book.add_item(epub.EpubNcx())
+    book.add_item(epub.EpubNav())
+    book.spine = ["nav", c]
+    path = tmp_path / "fr.epub"
+    epub.write_epub(str(path), book)
+
+    lib_dir = tmp_path / "lib"
+    Library.open(lib_dir).close()
+    assert _import(lib_dir, path).exit_code == 0
+    assert _language(lib_dir) == "fr"
+
+    other = tmp_path / "lib2"
+    Library.open(other).close()
+    r = CliRunner().invoke(app, ["import", "add", str(path), str(other), "--language", "de",
+                                 "--no-text", "--no-cover"])
+    assert r.exit_code == 0, r.output
+    assert _language(other) == "de"
+
+
+def test_import_without_a_language_falls_back_to_en(tmp_path):
+    src = tmp_path / "plain.txt"
+    src.write_text("synthetic text without metadata")
+    lib_dir = tmp_path / "lib"
+    Library.open(lib_dir).close()
+    assert _import(lib_dir, src).exit_code == 0
+    assert _language(lib_dir) == "en"
