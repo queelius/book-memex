@@ -26,7 +26,7 @@ from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
 from .exports.html_safety import json_for_script
 from .eager import preload_books
-from .request_session import RequestSessionRoute, release_thread_session
+from .request_session import RequestSessionRoute, release_thread_session, set_served_library
 from . import remote_import
 from .web_security import GuardConfig, LocalRequestGuard, LOOPBACK_NAMES, is_loopback_host
 from . import opds
@@ -321,6 +321,7 @@ def init_library(library_path: Path):
     global _library, _library_path
     _library = open_existing(Path(library_path), migrate=False)
     _library_path = _library.library_path
+    set_served_library(_library)
 
 
 def _rest_view_service(lib: Library):
@@ -338,6 +339,7 @@ def set_library(library: Library):
     global _library, _library_path
     _library = library
     _library_path = library.library_path
+    set_served_library(library)
 
 
 def create_app(

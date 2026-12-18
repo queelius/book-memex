@@ -125,3 +125,23 @@ def test_wrapping_is_idempotent():
 
     once = with_request_session(f)
     assert with_request_session(once) is once
+
+
+def test_release_targets_the_served_library_not_the_last_opened(lib, tmp_path):
+    """Each Library has its own session registry (track A, book-A-B13), and
+    `db.session`'s "current" database is whichever library was opened last.
+    Opening (or closing) another library in the server process must not stop
+    the served library's request sessions from being released."""
+    engine = lib.session.get_bind()
+    other = Library.open(tmp_path / "other")   # becomes the current database
+    try:
+        with TestClient(server.app) as client:
+            for _ in range(20):
+                assert client.get("/api/books?limit=5").status_code == 200
+            assert engine.pool.checkedout() == 0
+    finally:
+        other.close()                          # no current database now
+    with TestClient(server.app) as client:
+        for _ in range(20):
+            assert client.get("/opds/all").status_code == 200
+        assert engine.pool.checkedout() == 0

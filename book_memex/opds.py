@@ -22,7 +22,7 @@ from fastapi.responses import Response, FileResponse
 
 from .library_db import Library
 from .db.models import Book
-from .request_session import RequestSessionRoute, release_thread_session
+from .request_session import RequestSessionRoute, release_thread_session, set_served_library
 
 
 # Each handler gets a fresh session and closes it on return (book-B-B20).
@@ -216,6 +216,7 @@ def set_library(lib: Library):
     """Set the library instance for OPDS routes."""
     global _library
     _library = lib
+    set_served_library(lib)
 
 
 def get_library() -> Library:

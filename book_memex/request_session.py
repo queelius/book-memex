@@ -14,6 +14,13 @@ So each route handler starts with a fresh session (:func:`release_thread_session
 in the routers' ``get_library``) and closes it when it returns
 (:class:`RequestSessionRoute`), both on the handler's own thread. Handlers
 build their response models before returning, so nothing lazy-loads later.
+
+Each ``Library`` has its own session registry (book-A-B13), and
+``db.session``'s "current" database is whichever library the process opened
+last. The release therefore targets the library the app serves, recorded by
+:func:`set_served_library` (``server.set_library``, ``server.init_library``
+and ``opds.set_library`` call it), so opening or closing another library in
+the same process does not leave request sessions holding connections.
 """
 
 from __future__ import annotations
@@ -24,14 +31,29 @@ import inspect
 from fastapi.routing import APIRoute
 
 
-def release_thread_session() -> None:
-    """Close and discard the calling thread's session, if the DB is open."""
-    from .db.session import get_scoped_session
+# The Library the web app serves; None until a server sets one.
+_served_library = None
 
-    try:
-        registry = get_scoped_session()
-    except RuntimeError:  # no library opened in this process
-        return
+
+def set_served_library(library) -> None:
+    """Record the library whose sessions :func:`release_thread_session` releases."""
+    global _served_library
+    _served_library = library
+
+
+def release_thread_session() -> None:
+    """Close and discard the calling thread's session on the served library.
+
+    Before a library is served, falls back to the current database, if any.
+    """
+    registry = getattr(_served_library, "session", None)
+    if registry is None:
+        from .db.session import get_scoped_session
+
+        try:
+            registry = get_scoped_session()
+        except RuntimeError:  # no library opened in this process
+            return
     registry.remove()
 
 
