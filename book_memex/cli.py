@@ -4214,10 +4214,11 @@ def export_echo(
     library_path: Path = typer.Argument(..., help="Path to library"),
     output_dir: Path = typer.Argument(..., help="Output directory for ECHO archive"),
     view: Optional[str] = typer.Option(None, "--view", "-V", help="Export only books from this view"),
-    include_db: Optional[bool] = typer.Option(
-        None, "--db/--no-db",
-        help="Include a snapshot of the SQLite database (default: on for a full export; "
-        "never with --view, since the database holds every book)",
+    include_db: bool = typer.Option(
+        False, "--db/--no-db",
+        help="Also write library.db, a full recovery snapshot of the database. It is "
+        "private: it holds archived books, notes and reading sessions, so the bundle "
+        "is then a recovery bundle, not a publication. Off by default; never with --view.",
     ),
     owner_name: str = typer.Option("Unknown", "--owner", help="Owner name for README"),
 ):
@@ -4225,15 +4226,19 @@ def export_echo(
     Export library to ECHO-compliant archive format.
 
     Creates an ECHO-compliant directory with:
-    - README.md explaining the archive
+    - README.md explaining the archive and naming its profile
     - books.jsonl (one book per line)
-    - library.db (SQLite database snapshot; full exports only)
     - covers/ directory with cover images
     - by-author/ directory with markdown indexes
+    - library.db only with --db (see below)
 
-    With --view, only the selected books are written and the database is
-    never included: it holds the whole library, including soft-deleted books
-    and notes, so shipping it would defeat the view.
+    Profile (contract C20): by default this is a publication. It is built
+    from an explicit list of book fields, and archived books are left out.
+
+    --db adds library.db, a backup-API snapshot of the whole database:
+    archived books, every note and every reading session. That makes the
+    directory a private recovery bundle, and its README says so. With --view
+    the database is never included, since it holds books outside the view.
 
     ECHO is a philosophy for durable personal data archives.
     Learn more: https://github.com/alextowell/longecho
@@ -4241,7 +4246,8 @@ def export_echo(
     Examples:
         book-memex export echo ~/my-library ~/archive/
         book-memex export echo ~/my-library ~/archive/ --owner "John Doe"
-        book-memex export echo ~/my-library ~/archive/ --view favorites --no-db
+        book-memex export echo ~/my-library ~/archive/ --view favorites
+        book-memex export echo ~/my-library ~/backup/ --db    # private recovery bundle
     """
     from .exports.echo_export import export_echo as do_echo_export
     from .exports.timestamps import utc_z
@@ -4303,7 +4309,9 @@ def export_echo(
             }
             entries.append(entry)
 
-        # The database holds every book (archived ones included), so a
+        # The database holds every book (archived ones included), notes and
+        # reading sessions. A publication never ships it (contract C20,
+        # review B-R3); --db opts in to a private recovery bundle, and a
         # subset export never ships it (book-B-B1).
         db_path = None
         if view:
@@ -4312,8 +4320,13 @@ def export_echo(
                     "[yellow]--db ignored with --view: the database contains books "
                     "outside the view.[/yellow]"
                 )
-        elif include_db is not False:
+        elif include_db:
             db_path = lib.db_path
+            err_console.print(
+                "[yellow]--db: library.db is a full recovery snapshot (archived books, "
+                "notes, reading sessions). This directory is private; do not publish "
+                "it.[/yellow]"
+            )
 
         result = do_echo_export(
             library_path=library_path,
@@ -4328,7 +4341,9 @@ def export_echo(
         console.print(f"  Authors: {result['authors']}")
         console.print(f"  Covers: {result['covers_copied']}")
         if result['db_included']:
-            console.print("  Database: included")
+            console.print("  Database: included (profile: recovery, private)")
+        else:
+            console.print("  Profile: publication (archived books left out)")
         console.print("\n  Verify with: longecho check " + str(output_dir))
         lib.close()
 

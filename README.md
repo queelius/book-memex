@@ -214,8 +214,10 @@ mistaken for a backup.
 
 ### Exports and privacy
 
-`export echo --view <name>` writes only the view's books and never includes
-`library.db` (the database holds every book). Exported times are UTC in one
+`export echo` is a publication by default: archived books are left out and
+`library.db` is not included. `--db` adds the database as a private recovery
+snapshot, and the bundle README says which profile it is. `export echo --view
+<name>` writes only the view's books and never includes `library.db`. Exported times are UTC in one
 form, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. Archived books and notes that
 only point at archived books are left out of `html-app`, `html`, `json`,
 views and OPDS. `export arkiv` is the interchange format: it keeps every

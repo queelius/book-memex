@@ -117,9 +117,11 @@ def test_html_export(planted, tmp_path, extra):
     s.check(out)
 
 
-@pytest.mark.parametrize("extra", [["--view", "all"], ["--no-db"]])
+@pytest.mark.parametrize("extra", [[], ["--view", "all"], ["--no-db"]])
 def test_echo_export(planted, tmp_path, extra):
-    """Echo publishes books, not notes; with --view it never ships the DB."""
+    """Echo publishes books, not notes. The default invocation is a
+    publication too (review B-R3): only --db, a recovery opt-in, ships the
+    database, and with --view it never does."""
     s, lib = planted
     out = tmp_path / "echo"
     _run(["export", "echo", lib, out, *extra])

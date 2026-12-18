@@ -80,7 +80,7 @@ All export commands take `LIBRARY_PATH OUTPUT` (both required).
 | `export csv LIB OUT` | CSV metadata. `--view`. |
 | `export goodreads LIB OUT` | Goodreads-importable CSV. `--view`. |
 | `export calibre LIB OUT` | Calibre-compatible CSV. `--view`. |
-| `export echo LIB OUT_DIR` | ECHO-style durable archive directory. `--view` (never includes `library.db`), `--no-db`, `--owner`. |
+| `export echo LIB OUT_DIR` | ECHO-style durable archive directory; a publication by default. `--db` adds `library.db` as a private recovery snapshot (never with `--view`), `--owner`. |
 
 See [Import/Export](import-export.md) for details.
 

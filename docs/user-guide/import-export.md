@@ -169,13 +169,17 @@ series, identifiers, and comments.
 
 ```bash
 book-memex export echo ~/my-library ~/archive/ --owner "Your Name"
-book-memex export echo ~/my-library ~/archive/ --view favorites --no-db
+book-memex export echo ~/my-library ~/archive/ --view favorites
+book-memex export echo ~/my-library ~/backup/ --db     # private recovery bundle
 ```
 
-A durable, self-describing directory: a `README.md`, `books.jsonl`, an optional
-snapshot of `library.db`, `covers/`, and `by-author/` Markdown indexes. With
-`--view` only the view's books are written and `library.db` is never included,
-since the database holds every book.
+A durable, self-describing directory: a `README.md`, `books.jsonl`, `covers/`,
+and `by-author/` Markdown indexes. By default it is a publication: archived
+books are left out and the database is not included. `--db` adds `library.db`,
+a full snapshot of the database with archived books, notes and reading
+sessions; the directory is then a private recovery bundle, and its
+`README.md` says so. With `--view` only the view's books are written and
+`library.db` is never included.
 
 ### A single book
 
