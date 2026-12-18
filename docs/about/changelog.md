@@ -32,6 +32,35 @@ many of those commands have since been renamed or removed (see the
   marginalia, reading, and content-search tools.
 - `serve` binds loopback by default and requires `--allow-remote` otherwise.
 
+### December 2026 audit (structure and performance)
+
+- `book-memex mcp` starts the MCP server; `mcp-serve` stays as an alias.
+- Commands other than `lib init` and the imports refuse a path that is not a
+  library instead of creating one. Before any migration, `library.db` is
+  copied to `<library>/backups/` (`lib migrate --no-backup` skips it).
+- Views compile to one SQL query, and listings and exports load books in
+  batches. On 5,000 synthetic books: `/api/books` 87 to 30 ms (156 to 16
+  statements), the top-rated view 634 to 40 ms, `export html` 8.9 to 2.6 s.
+- `book-memex --help` starts in about a quarter of a second (was about one
+  second), because the package no longer imports SQLAlchemy at import time.
+- `query sql` accepts `WITH` (including `RECURSIVE`), `VALUES` and read
+  `PRAGMA`s, and has `--timeout`.
+- The web UI moved out of `server.py` into `server/templates` and
+  `server/static`. The web UI and the reader send a Content-Security-Policy
+  with no inline script.
+- Blocking REST and OPDS handlers run in worker threads with one database
+  session per request (30 concurrent requests used to exhaust the connection
+  pool for 30 seconds).
+- REST imports report whether each file was imported, added a format, or was
+  a duplicate. `import add` keeps the language read from the file unless
+  `--language` is given.
+- Remote OPDS feeds that declare a DTD, or exceed 16 MiB, are refused.
+- Exported times are UTC in one form, `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+- `pyproject.toml` is the only packaging file (`setup.py`,
+  `requirements-core.txt` and `environment.yml` were removed). Core
+  dependencies gain `arkiv>=0.4.2` and `httpx`; `jinja2` moved to the
+  `server` extra.
+
 ### Removed
 
 Seven exporter modules and their templates had no caller (no CLI command,

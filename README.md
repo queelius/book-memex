@@ -168,13 +168,23 @@ book-memex config --server-host 127.0.0.1 --server-port 8080 --library-path ~/bo
 
 # Servers
 book-memex serve [LIBRARY]          # FastAPI web UI + reader (needs the server extra)
-book-memex mcp-serve [LIBRARY_PATH] # MCP server over stdio
+book-memex mcp [LIBRARY_PATH]       # MCP server over stdio (alias: mcp-serve)
 ```
 
 The configuration file is `$XDG_CONFIG_HOME/book-memex/config.json`
 (default `~/.config/book-memex/config.json`). An existing pre-rename
 `~/.config/ebk/config.json` or `~/.ebk/config.json` is still used when the new
 file does not exist; nothing is moved.
+
+### Opening a library and upgrading
+
+Only `lib init` and the `import` commands create a library; every other
+command (including `serve` and `mcp`) refuses a path without a `library.db`.
+After an upgrade, run `book-memex lib migrate <library>`: it first copies
+`library.db` to `<library>/backups/library.pre-migrate-<UTC time>.db` with the
+SQLite backup API (after a free-space check), then applies pending
+migrations. Any command that finds a pending migration takes the same copy
+before it migrates. `--no-backup` skips the copy for `lib migrate`.
 
 ### Deleting, restoring and backing up
 
@@ -187,7 +197,7 @@ file does not exist; nothing is moved.
   `--unread`, `--max-rating`, ...). It is a dry run by default; `--execute`
   archives the matches, `--execute --hard` deletes them.
 - `lib backup` snapshots `library.db` through the SQLite backup API, so a
-  backup taken while `serve` or `mcp-serve` is writing is still consistent.
+  backup taken while `serve` or `mcp` is writing is still consistent.
 - `lib restore <backup> <target>` extracts into a temporary directory next
   to the target and checks the database before touching anything. An
   existing target needs `--force` and is renamed to
@@ -201,7 +211,8 @@ file does not exist; nothing is moved.
 ### Exports and privacy
 
 `export echo --view <name>` writes only the view's books and never includes
-`library.db` (the database holds every book). Archived books and notes that
+`library.db` (the database holds every book). Exported times are UTC in one
+form, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. Archived books and notes that
 only point at archived books are left out of `html-app`, `html`, `json`,
 views and OPDS. `export arkiv` is the interchange format: it keeps every
 live note, with links to archived books removed.
@@ -215,7 +226,8 @@ and PDF, with highlight capture, reading-progress sync, and three themes (light,
 dark, sepia). The reader libraries (EPUB.js, JSZip, PDF.js and its worker) are
 vendored under `book_memex/server/static/vendor/` and served locally, so the
 running instance needs no CDN or internet access. DRM-protected books cannot be
-rendered.
+rendered. The web UI and the reader send a Content-Security-Policy that allows
+no inline script, so markup smuggled into book metadata cannot run.
 
 ---
 
@@ -234,13 +246,13 @@ through other archives.
 ## MCP Server
 
 ```bash
-book-memex mcp-serve ~/books
+book-memex mcp ~/books
 ```
 
 Configure in `.mcp.json`:
 
 ```json
-{"mcpServers": {"book-memex": {"command": "book-memex", "args": ["mcp-serve", "/path/to/library"]}}}
+{"mcpServers": {"book-memex": {"command": "book-memex", "args": ["mcp", "/path/to/library"]}}}
 ```
 
 The MCP surface includes the contract tools (`execute_sql`, `get_schema`) plus

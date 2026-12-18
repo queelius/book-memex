@@ -73,7 +73,7 @@ Migrations are idempotent functions in `db/migrations.py`, recorded in
 
 - **CLI** for imports, exports, and housekeeping.
 - **REST + reader** (`book-memex serve`), loopback-only unless `--allow-remote`.
-- **MCP** (`book-memex mcp-serve`), the LLM-facing query surface: read-only SQL,
+- **MCP** (`book-memex mcp`, alias `mcp-serve`), the LLM-facing query surface: read-only SQL,
   schema, URI resolution, content search, and marginalia/reading CRUD.
 
 ## Design patterns

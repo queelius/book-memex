@@ -49,7 +49,7 @@ The file has three sections. Defaults:
 - **server.page_size**: default number of books per page in the web UI.
 - **cli.verbose**, **cli.color**, **cli.page_size**: CLI output defaults.
 - **library.default_path**: the library used when a command's library argument
-  is omitted (including `book-memex serve` and `book-memex mcp-serve`).
+  is omitted (including `book-memex serve` and `book-memex mcp`).
 
 ## Managing configuration
 
@@ -98,7 +98,7 @@ book-memex --verbose import add book.pdf ~/my-library
 book-memex config --library-path ~/my-library
 book-memex query list
 book-memex serve
-book-memex mcp-serve
+book-memex mcp
 ```
 
 ### Network access to the web server
@@ -127,7 +127,7 @@ book-memex config --init            # create it if missing
 
 If the file cannot be parsed, or holds unknown keys, book-memex prints a warning
 to stderr and falls back to the defaults (stdout stays clean, which matters for
-`mcp-serve`). To start over, move the file aside (here the default location):
+`mcp`). To start over, move the file aside (here the default location):
 
 ```bash
 mv ~/.config/book-memex/config.json ~/.config/book-memex/config.json.bak
