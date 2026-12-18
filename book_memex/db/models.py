@@ -766,6 +766,38 @@ class Review(Base):
         return f"<Review(id={self.id}, book_id={self.book_id}, type='{self.review_type}')>"
 
 
+def utc_stamp(dt: Optional[datetime] = None) -> str:
+    """A UTC time in the contract's fixed-width form
+    ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` (memex contract C17). A naive *dt* is
+    taken as UTC, like every timestamp this archive writes."""
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    elif dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+class Tombstone(Base):
+    """A record that was hard-deleted (memex contract C16).
+
+    One row per URI: ``(uri, kind, deleted_at)``. Tombstones are not
+    records (no ``archived_at``, not declared by ``get_record_kinds``); they
+    let the federation drop a hard-deleted record from its indexes.
+    ``deleted_at`` is written in the C17 form, so string order is time
+    order. Created by ``create_all`` on open (a new, empty table: a cheap
+    additive step), written by ``services.tombstones.record_tombstones``
+    from every hard-delete path.
+    """
+    __tablename__ = 'tombstones'
+
+    uri = Column(String(300), primary_key=True)
+    kind = Column(String(32), nullable=False)
+    deleted_at = Column(String(27), nullable=False, index=True)
+
+    def __repr__(self):
+        return f"<Tombstone(uri={self.uri!r}, deleted_at={self.deleted_at!r})>"
+
+
 # Full-Text Search Virtual Table (SQLite FTS5)
 # This will be created separately as it's SQLite-specific
 """

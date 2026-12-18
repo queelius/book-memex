@@ -5,6 +5,7 @@ from typing import List, Optional, Dict, Any
 from sqlalchemy.orm import Session
 
 from book_memex.db.models import ReadingSession, Book
+from book_memex.services.tombstones import record_tombstones
 from book_memex.core.soft_delete import (
     filter_active, archive as _archive,
     restore as _restore, hard_delete as _hard_delete,
@@ -81,5 +82,7 @@ class ReadingSessionService:
         self.session.commit()
 
     def hard_delete(self, rs: ReadingSession) -> None:
+        """Permanently delete a session; writes its tombstone (C16)."""
+        record_tombstones(self.session, [(rs.uri, "reading")])
         _hard_delete(self.session, rs)
         self.session.commit()

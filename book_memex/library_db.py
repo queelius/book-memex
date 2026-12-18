@@ -13,7 +13,7 @@ from sqlalchemy import column, exists, func, literal_column, or_, and_, select, 
 from sqlalchemy.orm import Query, Session
 
 from .db.models import Book, Author, Subject, File, PersonalMetadata
-from .core.soft_delete import archive as _archive_row, filter_active
+from .core.soft_delete import filter_active
 from .db.session import init_db, get_session, get_scoped_session, close_db
 from .services.import_service import ImportService
 from .services.text_extraction import TextExtractionService
@@ -949,40 +949,37 @@ class Library:
             logger.warning(f"Book {book_id} not found")
             return
 
+        from .services.book_lifecycle import archive_book, hard_delete_book
+
         if not hard:
-            _archive_row(self.session, book)
-            self.session.commit()
+            archive_book(self.session, book)
             logger.debug(f"Archived book: {book.title}")
             return
 
-        # Delete physical files if requested (hard delete only).
-        if delete_files:
-            for file in book.files:
-                file_path = self.library_path / file.path
-                if file_path.exists():
-                    file_path.unlink()
-                    logger.debug(f"Deleted file: {file_path}")
+        title = book.title
+        # Files only with hard=True; tombstones (C16) for the book and the
+        # reading sessions the cascade takes; the books_fts row is dropped.
+        hard_delete_book(
+            self.session, book,
+            library_path=self.library_path, delete_files=delete_files,
+        )
+        logger.debug(f"Hard-deleted book: {title}")
 
-            # Delete covers
-            for cover in book.covers:
-                cover_path = self.library_path / cover.path
-                if cover_path.exists():
-                    cover_path.unlink()
+    def restore_book(self, book_id: int) -> bool:
+        """Restore a soft-deleted book (clear ``archived_at``).
 
-        # Delete from database (cascade will handle related records)
-        self.session.delete(book)
-        self.session.commit()
-        # Drop the now-orphaned metadata FTS row (books_fts is not
-        # trigger-maintained, so a hard delete would otherwise leave a ghost
-        # row that consumes LIMIT budget on every search).
-        try:
-            self.session.execute(
-                text("DELETE FROM books_fts WHERE book_id = :bid"), {"bid": book_id}
-            )
-            self.session.commit()
-        except Exception:  # noqa: BLE001 - FTS table may be absent
-            self.session.rollback()
-        logger.debug(f"Hard-deleted book: {book.title}")
+        Returns False when no book has that id. Restoring a live book is a
+        no-op that returns True. The book's files, notes, sessions and
+        personal metadata were kept by the soft delete, so nothing else
+        changes.
+        """
+        from .services.book_lifecycle import restore_book
+
+        book = self.get_book(book_id, include_archived=True)
+        if book is None:
+            return False
+        restore_book(self.session, book)
+        return True
 
     def merge_books(
         self,

@@ -13,6 +13,7 @@ import logging
 from sqlalchemy.orm import Session
 
 from ..db.models import Book, Marginalia, marginalia_books
+from .tombstones import record_tombstones
 from ..core.soft_delete import (
     filter_active,
     archive as _archive,
@@ -203,6 +204,7 @@ class MarginaliaService:
         entry = self.get(marginalia_id)
         if not entry:
             return False
+        record_tombstones(self.session, [(entry.uri, "marginalia")])
         self.session.delete(entry)
         self.session.commit()
         return True
@@ -213,6 +215,7 @@ class MarginaliaService:
         count = 0
         for entry in entries:
             if len(entry.books) == 1:
+                record_tombstones(self.session, [(entry.uri, "marginalia")])
                 self.session.delete(entry)
                 count += 1
         self.session.commit()
@@ -229,7 +232,10 @@ class MarginaliaService:
         self.session.commit()
 
     def hard_delete(self, entry: Marginalia) -> None:
-        """Permanently delete a marginalia entry from the database."""
+        """Permanently delete a marginalia entry from the database.
+
+        Writes a tombstone for its URI in the same transaction (C16)."""
+        record_tombstones(self.session, [(entry.uri, "marginalia")])
         _hard_delete(self.session, entry)
         self.session.commit()
 
