@@ -216,12 +216,20 @@ fragment such as `book-memex://book/<unique_id>#page=47`.
 ## Raw SQL
 
 For anything the search syntax cannot express, `query sql` runs a read-only
-`SELECT` against the database:
+query against the database. `SELECT`, `WITH` (common table expressions,
+`RECURSIVE` included), `VALUES` and read `PRAGMA`s are accepted; anything that
+would write is refused before it runs.
 
 ```bash
 book-memex query sql "SELECT title, language FROM books WHERE language = 'en'" ~/my-library
 book-memex query sql "SELECT COUNT(*) AS n FROM books" ~/my-library --format json
+book-memex query sql "WITH en AS (SELECT id FROM books WHERE language = 'en') SELECT COUNT(*) AS n FROM en" ~/my-library
+book-memex query sql "SELECT * FROM books_fts WHERE books_fts MATCH 'python'" ~/my-library --timeout 5
 ```
+
+`--limit` (default 1000 rows) and `--timeout` (default 30 seconds) bound the
+query. When either cuts the output short, a warning goes to stderr, so a
+redirected `--format csv > file` is never truncated silently.
 
 ## Search in Different Contexts
 

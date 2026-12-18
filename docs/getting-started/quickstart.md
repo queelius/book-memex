@@ -159,7 +159,7 @@ Some commands (for example `tag`, `export`, `book purge`, `import calibre`,
 ## 10. Connect an LLM client (optional)
 
 ```bash
-book-memex mcp-serve ~/my-library
+book-memex mcp ~/my-library
 ```
 
 See [MCP Server](../integrations/mcp.md) for client configuration and the tool list.
@@ -204,7 +204,7 @@ lib.close()
 | Add a note | `book-memex note add 42 ~/library --content "..."` |
 | Export (arkiv) | `book-memex export arkiv ~/library ~/archive.zip` |
 | Web UI + reader | `book-memex serve ~/library` |
-| MCP server | `book-memex mcp-serve ~/library` |
+| MCP server | `book-memex mcp ~/library` |
 
 ## Next steps
 

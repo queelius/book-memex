@@ -71,7 +71,7 @@ book-memex import folder ~/Downloads/ebooks ~/books
 book-memex query search "title:python rating:>=4" ~/books
 book-memex book rate 1 ~/books --rating 5
 book-memex serve ~/books          # web UI at http://127.0.0.1:8000, reader at /read/1
-book-memex mcp-serve ~/books      # MCP server over stdio
+book-memex mcp ~/books            # MCP server over stdio
 ```
 
 ```python

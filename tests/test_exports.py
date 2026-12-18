@@ -1181,10 +1181,10 @@ class TestArkivBundleReproducible:
 
     @pytest.mark.parametrize("ext", ["zip", "tar.gz"])
     def test_bundle_bytes_identical_with_fixed_clock(self, lib, tmp_path, ext, monkeypatch):
-        """schema.yaml stamps ``exported_at`` and README.md today's date, so
+        """schema.yaml stamps ``exported_at`` and README.md the UTC date, so
         the whole bundle is byte-identical only when the clock is fixed; the
         container itself (timestamps, order, gzip header) adds no variation."""
-        from datetime import date, datetime, timezone
+        from datetime import datetime, timezone
 
         import book_memex.exports.arkiv as arkiv_mod
 
@@ -1193,13 +1193,7 @@ class TestArkivBundleReproducible:
             def now(cls, tz=None):
                 return cls(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
-        class FixedDate(date):
-            @classmethod
-            def today(cls):
-                return cls(2026, 1, 2)
-
         monkeypatch.setattr(arkiv_mod, "datetime", FixedDatetime)
-        monkeypatch.setattr(arkiv_mod, "date", FixedDate)
 
         a, b = tmp_path / f"a.{ext}", tmp_path / f"b.{ext}"
         lib.export_arkiv(a)

@@ -17,7 +17,9 @@ book-memex import add ~/Downloads/book.epub ~/my-library \
     --subjects "Programming,Python"
 ```
 
-Supported formats: PDF, EPUB, MOBI/AZW3, and plaintext.
+Supported formats: PDF, EPUB, MOBI/AZW3, and plaintext. The language read
+from the file is kept; `--language` overrides it, and `en` is used only when
+the file names none.
 
 ### A whole folder
 
@@ -49,6 +51,11 @@ book-memex import isbn 978-0201633610 ~/my-library     # metadata-only entry
 
 ISBN lookups query Google Books and Open Library and create a book without a file.
 
+A remote OPDS feed is untrusted input. A feed that declares a DTD
+(`<!DOCTYPE ...>`) is refused before any entity is parsed, which rules out
+entity-expansion and external-entity attacks, and a feed larger than 16 MiB
+is refused. The web UI's OPDS import applies the same checks.
+
 ### arkiv bundles
 
 [arkiv](#arkiv-the-interchange-format) is the `*-memex` ecosystem's interchange
@@ -78,6 +85,10 @@ the older `{scheme: value}` map.
 All export commands take `LIBRARY_PATH OUTPUT`. Most accept `--view NAME` to
 export only one [view](library-management.md#views), including the built-in
 views (`favorites`, `reading`, `completed`, `unread`, `recent`, `top-rated`).
+
+Times in exports (arkiv records, `exported_at`, the JSON and HTML catalogs)
+are UTC, written as `YYYY-MM-DDTHH:MM:SS.ffffffZ`. OPDS feeds keep the Atom
+form with whole seconds.
 
 ### arkiv: the interchange format
 
@@ -164,13 +175,17 @@ series, identifiers, and comments.
 
 ```bash
 book-memex export echo ~/my-library ~/archive/ --owner "Your Name"
-book-memex export echo ~/my-library ~/archive/ --view favorites --no-db
+book-memex export echo ~/my-library ~/archive/ --view favorites
+book-memex export echo ~/my-library ~/backup/ --db     # private recovery bundle
 ```
 
-A durable, self-describing directory: a `README.md`, `books.jsonl`, an optional
-snapshot of `library.db`, `covers/`, and `by-author/` Markdown indexes. With
-`--view` only the view's books are written and `library.db` is never included,
-since the database holds every book.
+A durable, self-describing directory: a `README.md`, `books.jsonl`, `covers/`,
+and `by-author/` Markdown indexes. By default it is a publication: archived
+books are left out and the database is not included. `--db` adds `library.db`,
+a full snapshot of the database with archived books, notes and reading
+sessions; the directory is then a private recovery bundle, and its
+`README.md` says so. With `--view` only the view's books are written and
+`library.db` is never included.
 
 ### A single book
 
@@ -194,7 +209,7 @@ book-memex lib restore ~/backups/library.tar.gz ~/my-library --force
 ```
 
 The database is snapshotted through the SQLite backup API, so a running
-`serve` or `mcp-serve` does not tear it. `lib restore` checks the backup before
+`serve` or `mcp` does not tear it. `lib restore` checks the backup before
 it touches anything; with `--force`, the library it replaces is kept as
 `<name>.bak-<timestamp>`. A backup stored inside the target library is refused.
 

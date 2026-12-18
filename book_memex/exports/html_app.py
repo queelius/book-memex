@@ -89,7 +89,10 @@ def _build_export_db(library) -> bytes:
     Denormalized schema (no join tables; JSON array columns for the
     browser's LIKE-based filtering).
     """
+    from sqlalchemy.orm import selectinload
+
     from ..db.models import Book, Marginalia, ReadingSession
+    from ..eager import BOOK_LOAD_OPTIONS
 
     conn = sqlite3.connect(":memory:")
     cur = conn.cursor()
@@ -145,14 +148,14 @@ def _build_export_db(library) -> bytes:
 
     session = library.session
 
-    def _iso(dt) -> str | None:
-        return dt.isoformat() if dt else None
+    from .timestamps import utc_z as _iso  # canonical UTC form (C17)
 
     # Books. Soft-deleted (archived) records must never ship in a published
     # artifact (workspace convention #9 / C1), so filter archived_at IS NULL.
     for book in (
         session.query(Book)
         .filter(Book.archived_at.is_(None))
+        .options(*BOOK_LOAD_OPTIONS)
         .order_by(Book.id.asc())
     ):
         authors = [a.name for a in book.authors]
@@ -218,6 +221,7 @@ def _build_export_db(library) -> bytes:
     for rs in (
         session.query(ReadingSession)
         .filter(ReadingSession.archived_at.is_(None))
+        .options(selectinload(ReadingSession.book))
         .order_by(ReadingSession.id.asc())
     ):
         if not session_is_active(rs):

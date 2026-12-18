@@ -18,10 +18,11 @@ Features:
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 
 from .html_safety import json_for_script
 from .projection import active_books_of, scope_for
+from .timestamps import utc_z
 
 
 def export_to_html(
@@ -132,14 +133,14 @@ def export_to_html(
                     'pinned': m.pinned,
                     'scope': scope_for(m, active_books_of(m)),
                     'book_ids': [b.id for b in active_books_of(m)],
-                    'created_at': m.created_at.isoformat() if m.created_at else None,
+                    'created_at': utc_z(m.created_at),
                 }
                 for m in sorted(
                     (m for m in book.marginalia if m.archived_at is None),
                     key=lambda m: (not m.pinned, -(m.page_number or 0), m.created_at or datetime.min),
                 )
             ],
-            'created_at': book.created_at.isoformat(),
+            'created_at': utc_z(book.created_at),
         }
         books_data.append(book_data)
 
@@ -184,7 +185,7 @@ def _generate_html_template(
     nav_json = json_for_script(nav_data, indent=None, ensure_ascii=False)
     base_url_json = json_for_script(base_url, ensure_ascii=False)
     views_json = json_for_script(views or [], indent=None, ensure_ascii=False)
-    export_date = datetime.now().strftime('%Y-%m-%d %H:%M')
+    export_date = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
     return f'''<!DOCTYPE html>
 <html lang="en">

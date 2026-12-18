@@ -2,11 +2,13 @@
 ECHO format exporter for book-memex e-book library.
 
 Exports library in an ECHO-compliant directory structure with:
-- README.md explaining the archive
-- library.db (SQLite database snapshot, full exports only)
+- README.md explaining the archive and naming its profile (contract C20)
 - books.jsonl (one book per line)
 - covers/ directory with cover images
 - by-author/ directory with markdown indexes
+- library.db only when ``db_path`` is given: a full backup-API snapshot,
+  which makes the bundle a private recovery bundle. Without it the bundle
+  is a publication: the caller passes only active books' entries.
 """
 
 import json
@@ -179,12 +181,26 @@ def _generate_echo_readme(
     db_included: bool
 ) -> str:
     """Generate ECHO-compliant README for ebook archive."""
+    if db_included:
+        profile_section = """## Profile: recovery (private)
+
+This bundle includes `library.db`, a full snapshot of the source database:
+archived (soft-deleted) books, every note and every reading session. It is a
+private backup. Do not publish it.
+"""
+    else:
+        profile_section = """## Profile: publication
+
+Built from an explicit list of book fields. Archived (soft-deleted) books
+are left out, and the source database is not included.
+"""
     db_section = ""
     if db_included:
         db_section = """
 ### SQLite Database
 
-The `library.db` file is a snapshot of the whole source database.
+The `library.db` file is a snapshot of the whole source database, archived
+rows included.
 
 Key tables:
 - `books`: id, title, language, publisher, published_date, isbn, ...
@@ -215,6 +231,7 @@ Total books: {total_books}
 Total authors: {total_authors}
 Covers included: {covers_included}
 
+{profile_section}
 ## Format
 
 This is an ECHO-compliant archive. All data is in durable, open formats.

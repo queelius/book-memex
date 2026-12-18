@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>book-memex Library Manager</title>
+    <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+    <div class="sidebar-overlay" data-action="toggleSidebar"></div>
+
+    <div class="app">
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <div class="logo">
+                    <div class="logo-icon">&#128218;</div>
+                    <span>book-memex Library</span>
+                </div>
+            </div>
+            <nav class="sidebar-nav">
+                <div class="nav-section">
+                    <div class="nav-section-title">Library</div>
+                    <div class="nav-item active" data-filter="all" data-action="setFilter" data-arg="all">
+                        <span class="nav-item-icon">&#128214;</span>
+                        All Books
+                        <span class="nav-item-count" id="count-all">0</span>
+                    </div>
+                    <div class="nav-item" data-filter="favorites" data-action="setFilter" data-arg="favorites">
+                        <span class="nav-item-icon">&#11088;</span>
+                        Favorites
+                        <span class="nav-item-count" id="count-favorites">0</span>
+                    </div>
+                    <div class="nav-item" data-filter="reading" data-action="setFilter" data-arg="reading">
+                        <span class="nav-item-icon">&#128196;</span>
+                        Currently Reading
+                        <span class="nav-item-count" id="count-reading">0</span>
+                    </div>
+                    <div class="nav-item" data-filter="completed" data-action="setFilter" data-arg="completed">
+                        <span class="nav-item-icon">&#9989;</span>
+                        Completed
+                        <span class="nav-item-count" id="count-completed">0</span>
+                    </div>
+                </div>
+                <div class="nav-section">
+                    <div class="nav-section-title">Actions</div>
+                    <div class="nav-item" data-action="showImportModal">
+                        <span class="nav-item-icon">&#10133;</span>
+                        Import Book
+                    </div>
+                    <div class="nav-item" data-action="refreshBooks">
+                        <span class="nav-item-icon">&#128260;</span>
+                        Refresh
+                    </div>
+                </div>
+                <div class="nav-section" id="views-section">
+                    <div class="nav-section-title">Views</div>
+                    <div id="views-list">
+                        <div class="nav-item u-muted-italic">
+                            Loading views...
+                        </div>
+                    </div>
+                </div>
+            </nav>
+            <div class="sidebar-footer">
+                <div class="u-muted-small">
+                    book-memex Library Manager
+                </div>
+            </div>
+        </aside>
+
+        <main class="main">
+            <header class="header">
+                <button class="menu-btn" data-action="toggleSidebar">&#9776;</button>
+                <div class="search-box">
+                    <span class="search-icon">&#128269;</span>
+                    <input type="text" class="search-input" id="search-input"
+                           placeholder="Search books by title, author, description..." autocomplete="off">
+                </div>
+                <div class="header-actions">
+                    <button class="icon-btn active" id="view-grid" data-action="setView" data-arg="grid" title="Grid View">&#9638;</button>
+                    <button class="icon-btn" id="view-list" data-action="setView" data-arg="list" title="List View">&#9776;</button>
+                    <button class="icon-btn" id="view-table" data-action="setView" data-arg="table" title="Table View">&#9636;</button>
+                    <button class="icon-btn" id="theme-toggle" data-action="toggleTheme" title="Toggle Dark Mode">&#127769;</button>
+                </div>
+            </header>
+
+            <div class="stats-bar" id="stats-bar">
+                <div class="stat-item">
+                    <div class="stat-icon books">&#128218;</div>
+                    <div class="stat-content">
+                        <div class="stat-value" id="stat-books">0</div>
+                        <div class="stat-label">Books</div>
+                    </div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-icon authors">&#128100;</div>
+                    <div class="stat-content">
+                        <div class="stat-value" id="stat-authors">0</div>
+                        <div class="stat-label">Authors</div>
+                    </div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-icon files">&#128196;</div>
+                    <div class="stat-content">
+                        <div class="stat-value" id="stat-files">0</div>
+                        <div class="stat-label">Files</div>
+                    </div>
+                </div>
+                <div class="stat-item">
+                    <div class="stat-icon storage">&#128190;</div>
+                    <div class="stat-content">
+                        <div class="stat-value" id="stat-storage">0 MB</div>
+                        <div class="stat-label">Storage</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="toolbar">
+                <div class="toolbar-group">
+                    <span class="toolbar-label">Sort:</span>
+                    <select class="toolbar-select" id="sort-field" data-change="applyFilters">
+                        <option value="title">Title</option>
+                        <option value="created_at">Date Added</option>
+                        <option value="publication_date">Published</option>
+                        <option value="rating">Rating</option>
+                    </select>
+                    <select class="toolbar-select" id="sort-order" data-change="applyFilters">
+                        <option value="asc">A-Z</option>
+                        <option value="desc">Z-A</option>
+                    </select>
+                </div>
+                <div class="toolbar-divider"></div>
+                <div class="toolbar-group">
+                    <span class="toolbar-label">Language:</span>
+                    <select class="toolbar-select" id="filter-language" data-change="applyFilters">
+                        <option value="">All</option>
+                    </select>
+                </div>
+                <div class="toolbar-group">
+                    <span class="toolbar-label">Format:</span>
+                    <select class="toolbar-select" id="filter-format" data-change="applyFilters">
+                        <option value="">All</option>
+                    </select>
+                </div>
+                <div class="toolbar-group">
+                    <span class="toolbar-label">Rating:</span>
+                    <select class="toolbar-select" id="filter-rating" data-change="applyFilters">
+                        <option value="">Any</option>
+                        <option value="4">4+ Stars</option>
+                        <option value="3">3+ Stars</option>
+                        <option value="2">2+ Stars</option>
+                        <option value="1">1+ Stars</option>
+                    </select>
+                </div>
+                <button class="btn btn-outline u-btn-compact" data-action="clearFilters">
+                    Clear Filters
+                </button>
+                <div class="results-info" id="results-info"></div>
+            </div>
+
+            <div id="message-container"></div>
+
+            <div class="content">
+                <div id="loading" class="loading u-hidden">
+                    <div class="spinner"></div>
+                    <p>Loading books...</p>
+                </div>
+                <div id="book-container"></div>
+                <div id="empty-state" class="empty-state u-hidden">
+                    <div class="empty-state-icon">&#128366;</div>
+                    <h3>No books found</h3>
+                    <p>Try adjusting your search or filters</p>
+                </div>
+                <div class="pagination" id="pagination"></div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Edit Modal -->
+    <div id="edit-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title">Edit Book</h2>
+                <button class="modal-close" data-action="closeModal" data-arg="edit-modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <form id="edit-form" data-submit="saveBook">
+                    <input type="hidden" id="edit-book-id">
+                    <div class="form-group">
+                        <label class="form-label">Title</label>
+                        <input type="text" id="edit-title" class="form-control">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Subtitle</label>
+                        <input type="text" id="edit-subtitle" class="form-control">
+                    </div>
+                    <div class="u-grid-2">
+                        <div class="form-group">
+                            <label class="form-label">Language</label>
+                            <input type="text" id="edit-language" class="form-control">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Publisher</label>
+                            <input type="text" id="edit-publisher" class="form-control">
+                        </div>
+                    </div>
+                    <div class="u-grid-2">
+                        <div class="form-group">
+                            <label class="form-label">Publication Date</label>
+                            <input type="text" id="edit-publication-date" class="form-control" placeholder="YYYY-MM-DD">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Rating (1-5)</label>
+                            <input type="number" id="edit-rating" class="form-control" min="1" max="5" step="0.5">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">Description</label>
+                        <textarea id="edit-description" class="form-control"></textarea>
+                    </div>
+                    <div class="u-grid-2">
+                        <div class="form-group">
+                            <label class="form-label">Reading Status</label>
+                            <select id="edit-status" class="form-control">
+                                <option value="unread">Unread</option>
+                                <option value="reading">Reading</option>
+                                <option value="completed">Completed</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Tags (comma-separated)</label>
+                            <input type="text" id="edit-tags" class="form-control">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-check">
+                            <input type="checkbox" id="edit-favorite">
+                            <span>Mark as Favorite</span>
+                        </label>
+                    </div>
+                    <div class="btn-group">
+                        <button type="submit" class="btn btn-primary">Save Changes</button>
+                        <button type="button" class="btn btn-danger" data-action="deleteBook">Delete Book</button>
+                        <button type="button" class="btn btn-secondary" data-action="closeModal" data-arg="edit-modal">Cancel</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Import Modal -->
+    <div id="import-modal" class="modal">
+        <div class="modal-content u-narrow">
+            <div class="modal-header">
+                <h2 class="modal-title">Import Books</h2>
+                <button class="modal-close" data-action="closeModal" data-arg="import-modal">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="tabs">
+                    <button class="tab active" data-action="switchImportTab" data-arg="file">File</button>
+                    <button class="tab" data-action="switchImportTab" data-arg="url">URL</button>
+                    <button class="tab" data-action="switchImportTab" data-arg="folder">Folder</button>
+                    <button class="tab" data-action="switchImportTab" data-arg="calibre">Calibre</button>
+                    <button class="tab" data-action="switchImportTab" data-arg="opds">OPDS</button>
+                    <button class="tab" data-action="switchImportTab" data-arg="isbn">ISBN</button>
+                </div>
+
+                <!-- Single File Import -->
+                <div id="import-tab-file" class="tab-content active">
+                    <div class="import-help">
+                        Upload a single ebook file (PDF, EPUB, MOBI, AZW3, TXT)
+                    </div>
+                    <form id="import-form-file" data-submit="importSingleFile">
+                        <div class="form-group">
+                            <label class="form-label">Select File</label>
+                            <input type="file" id="import-file" class="form-control"
+                                   accept=".pdf,.epub,.mobi,.azw,.azw3,.txt" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-extract-text" checked>
+                                <span>Extract full text for search</span>
+                            </label>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-extract-cover" checked>
+                                <span>Extract cover image</span>
+                            </label>
+                        </div>
+                        <div class="btn-group">
+                            <button type="submit" class="btn btn-success">Import File</button>
+                            <button type="button" class="btn btn-secondary" data-action="closeModal" data-arg="import-modal">Cancel</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Folder Import -->
+                <div id="import-tab-folder" class="tab-content">
+                    <div class="import-help">
+                        Import all ebook files from a folder on the server. Enter the absolute path to the folder.
+                    </div>
+                    <form id="import-form-folder" data-submit="importFolder">
+                        <div class="form-group">
+                            <label class="form-label">Folder Path</label>
+                            <input type="text" id="import-folder-path" class="form-control"
+                                   placeholder="/path/to/ebooks" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">File Extensions</label>
+                            <input type="text" id="import-folder-extensions" class="form-control"
+                                   value="pdf,epub,mobi,azw3,txt" placeholder="pdf,epub,mobi">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Limit (optional)</label>
+                            <input type="number" id="import-folder-limit" class="form-control"
+                                   placeholder="No limit" min="1">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-folder-recursive" checked>
+                                <span>Search subdirectories recursively</span>
+                            </label>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-folder-extract-text" checked>
+                                <span>Extract full text for search</span>
+                            </label>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-folder-extract-cover" checked>
+                                <span>Extract cover images</span>
+                            </label>
+                        </div>
+                        <div class="btn-group">
+                            <button type="submit" class="btn btn-success">Import Folder</button>
+                            <button type="button" class="btn btn-secondary" data-action="closeModal" data-arg="import-modal">Cancel</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Calibre Import -->
+                <div id="import-tab-calibre" class="tab-content">
+                    <div class="import-help">
+                        Import books from a Calibre library. Enter the path to the Calibre library folder
+                        (the folder containing <code>metadata.db</code>).
+                    </div>
+                    <form id="import-form-calibre" data-submit="importCalibre">
+                        <div class="form-group">
+                            <label class="form-label">Calibre Library Path</label>
+                            <input type="text" id="import-calibre-path" class="form-control"
+                                   placeholder="/path/to/Calibre Library" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Limit (optional)</label>
+                            <input type="number" id="import-calibre-limit" class="form-control"
+                                   placeholder="No limit" min="1">
+                        </div>
+                        <div class="btn-group">
+                            <button type="submit" class="btn btn-success">Import from Calibre</button>
+                            <button type="button" class="btn btn-secondary" data-action="closeModal" data-arg="import-modal">Cancel</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- URL Import -->
+                <div id="import-tab-url" class="tab-content">
+                    <div class="import-help">
+                        Download and import an ebook from a direct URL. The URL must point directly to an ebook file (PDF, EPUB, MOBI, etc.).
+                    </div>
+                    <form id="import-form-url" data-submit="importFromURL">
+                        <div class="form-group">
+                            <label class="form-label">Book URL</label>
+                            <input type="url" id="import-url" class="form-control"
+                                   placeholder="https://example.com/book.epub" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-url-extract-text" checked>
+                                <span>Extract full text for search</span>
+                            </label>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-url-extract-cover" checked>
+                                <span>Extract cover image</span>
+                            </label>
+                        </div>
+                        <div class="btn-group">
+                            <button type="submit" class="btn btn-success">Download &amp; Import</button>
+                            <button type="button" class="btn btn-secondary" data-action="closeModal" data-arg="import-modal">Cancel</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- OPDS Import -->
+                <div id="import-tab-opds" class="tab-content">
+                    <div class="import-help">
+                        Import books from an OPDS catalog feed. OPDS is a standard format used by many digital libraries and ebook servers.
+                    </div>
+                    <form id="import-form-opds" data-submit="importFromOPDS">
+                        <div class="form-group">
+                            <label class="form-label">OPDS Catalog URL</label>
+                            <input type="url" id="import-opds-url" class="form-control"
+                                   placeholder="https://example.com/opds/catalog.xml" required>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Limit (optional)</label>
+                            <input type="number" id="import-opds-limit" class="form-control"
+                                   placeholder="No limit" min="1">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-opds-extract-text" checked>
+                                <span>Extract full text for search</span>
+                            </label>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-check">
+                                <input type="checkbox" id="import-opds-extract-cover" checked>
+                                <span>Extract cover images</span>
+                            </label>
+                        </div>
+                        <div class="btn-group">
+                            <button type="submit" class="btn btn-success">Import from OPDS</button>
+                            <button type="button" class="btn btn-secondary" data-action="closeModal" data-arg="import-modal">Cancel</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- ISBN Lookup Import -->
+                <div id="import-tab-isbn" class="tab-content">
+                    <div class="import-help">
+                        Create a book entry by ISBN lookup. Fetches metadata from Google Books and Open Library.
+                        <strong>Note:</strong> This creates a metadata-only entry without an actual ebook file.
+                    </div>
+                    <form id="import-form-isbn" data-submit="importFromISBN">
+                        <div class="form-group">
+                            <label class="form-label">ISBN (10 or 13 digits)</label>
+                            <input type="text" id="import-isbn" class="form-control"
+                                   placeholder="978-3-16-148410-0" required
+                                   pattern="[0-9Xx\-\s]{10,17}">
+                        </div>
+                        <div class="btn-group">
+                            <button type="submit" class="btn btn-success">Lookup &amp; Create</button>
+                            <button type="button" class="btn btn-secondary" data-action="closeModal" data-arg="import-modal">Cancel</button>
+                        </div>
+                    </form>
+                </div>
+
+                <!-- Import Progress -->
+                <div id="import-progress" class="u-hidden">
+                    <div class="loading">
+                        <div class="spinner"></div>
+                        <p id="import-progress-text">Importing books...</p>
+                    </div>
+                </div>
+
+                <!-- Import Results -->
+                <div id="import-results" class="u-hidden"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Details Modal -->
+    <div id="details-modal" class="modal">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title" id="details-title"></h2>
+                <button class="modal-close" data-action="closeModal" data-arg="details-modal">&times;</button>
+            </div>
+            <div class="modal-body" id="details-body"></div>
+        </div>
+    </div>
+
+    <div class="keyboard-hint">
+        <kbd>/</kbd> Search &nbsp; <kbd>Esc</kbd> Close &nbsp; <kbd>g</kbd> Grid &nbsp; <kbd>l</kbd> List &nbsp; <kbd>t</kbd> Table
+    </div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>

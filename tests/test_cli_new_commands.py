@@ -132,13 +132,13 @@ class TestSqlCommand:
         """Test that DELETE queries are rejected."""
         result = runner.invoke(app, ["query", "sql", "DELETE FROM books", str(populated_library)])
         assert result.exit_code == 1
-        assert "Only SELECT queries are allowed" in result.stdout
+        assert "only read statements are allowed" in result.stdout
 
     def test_sql_rejects_insert(self, populated_library):
         """Test that INSERT queries are rejected."""
         result = runner.invoke(app, ["query", "sql", "INSERT INTO books (title) VALUES ('x')", str(populated_library)])
         assert result.exit_code == 1
-        assert "Only SELECT queries are allowed" in result.stdout
+        assert "only read statements are allowed" in result.stdout
 
     def test_sql_rejects_drop_in_subquery(self, populated_library):
         """DROP in a subquery fails: the query runs read-only (no keyword denylist)."""

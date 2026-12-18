@@ -16,9 +16,7 @@ from starlette.templating import Jinja2Templates
 from starlette.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-import json as _json
 
-from sqlalchemy import text as _sqltext
 
 from .library_db import Library
 from .extract_metadata import extract_metadata
@@ -27,6 +25,8 @@ from .services.reading_session_service import ReadingSessionService
 from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
 from .exports.html_safety import json_for_script
+from .eager import preload_books
+from .request_session import RequestSessionRoute, release_thread_session
 from . import remote_import
 from .web_security import GuardConfig, LocalRequestGuard, LOOPBACK_NAMES, is_loopback_host
 from . import opds
@@ -295,17 +295,41 @@ _library_path: Optional[Path] = None
 
 
 def get_library() -> Library:
-    """Get the current library instance."""
+    """The library, with a fresh session for this request.
+
+    Every route calls this once, first, on its own thread; see
+    :mod:`book_memex.request_session` (book-B-B20).
+    """
     if _library is None:
         raise HTTPException(status_code=500, detail="Library not initialized")
+    release_thread_session()
     return _library
 
 
 def init_library(library_path: Path):
-    """Initialize the library."""
+    """Open an existing library for the server.
+
+    The server never creates a library: a path without ``library.db`` raises
+    :class:`book_memex.open_guard.NotALibraryError` (book-B-B13). It never
+    migrates one either: a pending schema migration raises
+    :class:`book_memex.open_guard.MigrationPendingError`, naming ``book-memex
+    lib migrate``, which snapshots first (book-B review B-R2).
+    """
+    from .open_guard import open_existing
+
     global _library, _library_path
-    _library_path = library_path
-    _library = Library.open(library_path)
+    _library = open_existing(Path(library_path), migrate=False)
+    _library_path = _library.library_path
+
+
+def _rest_view_service(lib: Library):
+    """ViewService for a request. ``{sql: ...}`` selectors get the contract
+    C12 deadline here, so a heavy user view cannot hold a worker thread; the
+    CLI runs them unbounded (review B-R6)."""
+    from .views import ViewService
+    from .views.dsl import ViewEvaluator
+
+    return ViewService(lib.session, sql_deadline_s=ViewEvaluator.SQL_SELECTOR_DEADLINE_S)
 
 
 def set_library(library: Library):
@@ -367,6 +391,8 @@ app = FastAPI(
     description="Web interface for managing ebook libraries",
     version="1.0.0"
 )
+# Each handler gets a fresh session and closes it on return (book-B-B20).
+app.router.route_class = RequestSessionRoute
 
 # The API is same-origin only. The web UI and the reader are served by this
 # app, OPDS clients are not browsers, and no other frontend exists, so there is
@@ -417,7 +443,7 @@ def _safe_json_for_script(obj) -> str:
 
 
 @app.get("/read/{book_id}")
-async def read_book(request: Request, book_id: int):
+def read_book(request: Request, book_id: int):
     """Serve the browser reader for a book."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -429,7 +455,7 @@ async def read_book(request: Request, book_id: int):
         return _templates.TemplateResponse(request, "reader_error.html", {
             "error_title": "No readable file",
             "error_message": "This book has no files attached. Import a file first.",
-        })
+        }, headers=_READER_HEADERS)
 
     fmt = pf.format.lower()
     if fmt not in ("epub", "pdf"):
@@ -437,7 +463,7 @@ async def read_book(request: Request, book_id: int):
             "error_title": "Format not supported",
             "error_message": f"Format \"{fmt}\" is not supported in the reader. "
                              "Only EPUB and PDF files can be opened.",
-        })
+        }, headers=_READER_HEADERS)
 
     author = ", ".join(a.name for a in book.authors) if book.authors else "Unknown"
     book_json = _safe_json_for_script({
@@ -452,11 +478,11 @@ async def read_book(request: Request, book_id: int):
         "title": book.title,
         "format": fmt,
         "book_json": book_json,
-    })
+    }, headers=_READER_HEADERS)
 
 
 @app.get("/read/{book_id}/file")
-async def reader_file(book_id: int):
+def reader_file(book_id: int):
     """Stream the book's primary file for the reader."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -475,15 +501,16 @@ async def reader_file(book_id: int):
     return FileResponse(str(file_path), media_type=mime)
 
 
-# Content-Security-Policy for the management SPA. The SPA is still one inline
-# document with inline event handlers, so scripts need 'unsafe-inline' until it
-# moves to static files (Wave 2b). The policy still blocks loading scripts,
-# frames or objects from elsewhere, sending data to other origins
-# (connect-src/img-src/form-action), <base> hijacking, and being framed.
+# Content-Security-Policy for the management SPA. The page loads its script
+# and styles from /static and carries no inline script, event handler or style
+# attribute (event delegation in app.js), so nothing inline may run or apply.
+# The policy also blocks loading scripts, frames or objects from elsewhere,
+# sending data to other origins (connect-src/img-src/form-action), <base>
+# hijacking, and being framed.
 SPA_CSP = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
+    "style-src 'self'; "
     "img-src 'self' data: blob:; "
     "connect-src 'self'; "
     "object-src 'none'; "
@@ -493,8 +520,38 @@ SPA_CSP = (
 )
 
 
+# Content-Security-Policy for the browser reader (/read/{id}). Same idea as
+# SPA_CSP: scripts only from this origin, and the book data travels in a
+# non-executed JSON block. Styles allow 'unsafe-inline' because EPUB.js renders
+# chapters (with their own style attributes and <style> elements) into
+# same-origin frames that inherit this policy, and applies reader themes the
+# same way; EPUB scripts stay blocked. Frames and images may use blob: URLs,
+# which EPUB.js creates for chapters and their images, and base-uri is 'self'
+# because EPUB.js gives each chapter a <base> at its path inside the book.
+# PDF.js runs its worker from /static/vendor.
+READER_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "frame-src 'self' blob:; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+_READER_HEADERS = {
+    "Content-Security-Policy": READER_CSP,
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
+
+
 @app.get("/", response_class=HTMLResponse)
-async def root():
+def root():
     """Serve the main web interface."""
     return HTMLResponse(
         get_web_interface(),
@@ -507,7 +564,7 @@ async def root():
 
 
 @app.get("/api/books", response_model=PaginatedBooksResponse)
-async def list_books(
+def list_books(
     limit: int = Query(50, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     search: Optional[str] = None,
@@ -557,7 +614,7 @@ async def list_books(
 
     # Apply pagination AFTER all filters and sorting
     query = query.limit(limit).offset(offset)
-    books = query.all()
+    books = preload_books(lib.session, query.all())
 
     # Convert to paginated response format
     return PaginatedBooksResponse(
@@ -569,7 +626,7 @@ async def list_books(
 
 
 @app.get("/api/books/{book_id}", response_model=BookResponse)
-async def get_book(book_id: int):
+def get_book(book_id: int):
     """Get a specific book by ID."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -581,7 +638,7 @@ async def get_book(book_id: int):
 
 
 @app.patch("/api/books/{book_id}")
-async def update_book(book_id: int, update: BookUpdateRequest):
+def update_book(book_id: int, update: BookUpdateRequest):
     """Update book metadata."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -634,7 +691,7 @@ async def update_book(book_id: int, update: BookUpdateRequest):
 
 
 @app.delete("/api/books/{book_id}")
-async def delete_book(
+def delete_book(
     book_id: int,
     hard: bool = Query(False),
     delete_files: bool = Query(False),
@@ -679,7 +736,7 @@ def restore_book(book_id: int):
 
 
 @app.post("/api/books/import")
-async def import_book(
+def import_book(
     file: UploadFile = File(...),
     extract_text: bool = Form(True),
     extract_cover: bool = Form(True)
@@ -701,11 +758,11 @@ async def import_book(
 
     if not book:
         raise HTTPException(status_code=400, detail="Failed to import book")
-    return _book_to_response(book)
+    return _imported_book_response(lib, book)
 
 
 @app.post("/api/books/import/folder")
-async def import_folder(request: FolderImportRequest):
+def import_folder(request: FolderImportRequest):
     """Import books from a folder."""
     lib = get_library()
     folder_path = Path(request.folder_path)
@@ -736,6 +793,8 @@ async def import_folder(request: FolderImportRequest):
     results = {
         "total": len(files),
         "imported": 0,
+        "duplicates": 0,
+        "archived": 0,
         "failed": 0,
         "errors": [],
         "books": []
@@ -751,8 +810,7 @@ async def import_folder(request: FolderImportRequest):
                 extract_cover=request.extract_cover
             )
             if book:
-                results["imported"] += 1
-                results["books"].append(_book_to_response(book))
+                _tally_import(results, _imported_book_response(lib, book))
             else:
                 results["failed"] += 1
                 results["errors"].append(f"Failed to import: {file_path.name}")
@@ -764,7 +822,7 @@ async def import_folder(request: FolderImportRequest):
 
 
 @app.post("/api/books/import/calibre")
-async def import_calibre(request: CalibreImportRequest):
+def import_calibre(request: CalibreImportRequest):
     """Import books from a Calibre library."""
     from .calibre_import import import_calibre_library
 
@@ -830,7 +888,7 @@ async def import_from_url(request: URLImportRequest):
 
     if not book:
         raise HTTPException(status_code=400, detail="Failed to import book from URL")
-    return _book_to_response(book)
+    return _imported_book_response(lib, book)
 
 
 @app.post("/api/books/import/opds")
@@ -848,6 +906,8 @@ async def import_from_opds(request: OPDSImportRequest):
     results = {
         "total": 0,
         "imported": 0,
+        "duplicates": 0,
+        "archived": 0,
         "failed": 0,
         "errors": [],
         "books": []
@@ -856,11 +916,10 @@ async def import_from_opds(request: OPDSImportRequest):
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
             # Fetch OPDS feed
-            response = await client.get(opds_url)
-            response.raise_for_status()
+            feed = await remote_import.afetch_feed(opds_url, client=client)
 
-            # Parse OPDS (Atom) feed
-            root = ET.fromstring(response.content)
+            # Parse the OPDS (Atom) feed; a DTD or an oversized feed is refused.
+            root = remote_import.parse_feed(feed)
 
             # OPDS uses Atom namespace
             ns = {
@@ -922,8 +981,7 @@ async def import_from_opds(request: OPDSImportRequest):
                         )
 
                     if book:
-                        results["imported"] += 1
-                        results["books"].append(_book_to_response(book))
+                        _tally_import(results, _imported_book_response(lib, book))
                     else:
                         results["failed"] += 1
 
@@ -981,7 +1039,7 @@ async def import_from_isbn(request: ISBNImportRequest):
 
 
 @app.get("/api/books/{book_id}/files/{file_format}")
-async def download_file(book_id: int, file_format: str):
+def download_file(book_id: int, file_format: str):
     """Download a book file."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -1008,7 +1066,7 @@ async def download_file(book_id: int, file_format: str):
 
 
 @app.get("/api/books/{book_id}/cover")
-async def get_cover(book_id: int):
+def get_cover(book_id: int):
     """Get the cover image for a book."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -1038,7 +1096,7 @@ async def get_cover(book_id: int):
 
 
 @app.get("/api/stats", response_model=LibraryStats)
-async def get_stats():
+def get_stats():
     """Get library statistics."""
     lib = get_library()
     stats = lib.stats()
@@ -1072,7 +1130,7 @@ async def get_stats():
 
 
 @app.get("/api/search")
-async def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
+def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
     """Full-text search across books."""
     lib = get_library()
     results = lib.search(q, limit=limit)
@@ -1088,172 +1146,48 @@ async def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
 _CONTENT_SEARCH_MAX_LIMIT = 500
 
 
-def _fragment_for(anchor: dict, segment_type: str) -> str:
-    """Build a Book URI fragment from an anchor dict."""
-    if segment_type == "chapter" and "cfi" in anchor:
-        return anchor["cfi"]
-    if segment_type == "page" and "page" in anchor:
-        return f"page={anchor['page']}"
-    if segment_type == "text" and "offset" in anchor:
-        return f"offset={anchor['offset']},length={anchor.get('length', 0)}"
-    return ""
+_MARK_SPLIT = None
 
 
-def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
-    """Build a simple keyword-in-context snippet from ``text``.
+def _safe_snippet(snippet: str) -> str:
+    """HTML-safe form of a shared-helper snippet (book-B-B24).
 
-    Because the FTS5 virtual table uses external content with column names
-    that differ from the backing table (fts ``text`` vs book_content
-    ``content``), the built-in ``snippet()`` auxiliary function is not
-    available. This helper produces a comparable result by locating the
-    first query token in the content and returning surrounding context
-    with ``<mark>`` highlighting.
+    :func:`book_memex.services.content_search.make_snippet` wraps matches in
+    ``<mark>`` but does not escape the segment text. Split on the exact
+    ``<mark>``/``</mark>`` tokens, escape everything else, and put the marks
+    back, so the only markup a REST client receives is ``<mark>``. Text is
+    unescaped first, so this stays correct (no ``&amp;amp;``) if the shared
+    helper starts escaping on its own.
     """
-    if not text:
-        return ""
-    text_lower = text.lower()
-    # Extract bare tokens from the safe_fts_query output (strip quotes).
-    tokens = [t.strip('"').lower() for t in query_tokens.split() if t.strip('"')]
-    if not tokens:
-        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
-
-    # Find earliest occurrence of any token.
-    best_pos = len(text)
-    best_token = tokens[0]
-    for tok in tokens:
-        pos = text_lower.find(tok)
-        if 0 <= pos < best_pos:
-            best_pos = pos
-            best_token = tok
-
-    if best_pos >= len(text):
-        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
-
-    # Build a window around the match.
-    words = text.split()
-    char_count = 0
-    start_word = 0
-    for i, w in enumerate(words):
-        if char_count + len(w) >= best_pos:
-            start_word = max(0, i - max_words // 4)
-            break
-        char_count += len(w) + 1
-
-    window = words[start_word:start_word + max_words]
-    snippet = " ".join(window)
-    if start_word > 0:
-        snippet = "..." + snippet
-    if start_word + max_words < len(words):
-        snippet = snippet + "..."
-
-    # Highlight matched tokens (case-insensitive). The segment text is
-    # escaped first, so the only markup in a snippet is the <mark> wrapper
-    # (book-B-B24): consumers other than the sanitizing reader get safe HTML.
-    import re
-    pattern = re.compile(
-        "|".join(re.escape(t) for t in sorted(set(tokens), key=len, reverse=True)),
-        re.IGNORECASE,
-    )
-    out = []
-    last = 0
-    for m in pattern.finditer(snippet):
-        out.append(_escape_text(snippet[last:m.start()]))
-        out.append(f"<mark>{_escape_text(m.group(0))}</mark>")
-        last = m.end()
-    out.append(_escape_text(snippet[last:]))
-    return "".join(out)
-
-
-def _escape_text(text: str) -> str:
-    """Escape segment text for an HTML text context (quotes stay literal)."""
     import html
-    return html.escape(text, quote=False)
+    import re
+
+    global _MARK_SPLIT
+    if _MARK_SPLIT is None:
+        _MARK_SPLIT = re.compile(r"(</?mark>)")
+    out = []
+    for part in _MARK_SPLIT.split(snippet or ""):
+        if part in ("<mark>", "</mark>"):
+            out.append(part)
+        else:
+            out.append(html.escape(html.unescape(part), quote=False))
+    return "".join(out)
 
 
 def _run_content_search(
     session, fts_query: str, book_id: Optional[int], limit: int,
 ):
-    """Execute an FTS5 MATCH and shape results for API consumption.
+    """REST content search through the shared service (one SQL for REST and MCP).
 
-    NOTE: snippet() is unavailable because the FTS5 external content
-    table uses column name ``text`` while the backing ``book_content``
-    table stores text in ``content``. We select ``bc.content`` directly
-    and build snippets in Python via ``_make_snippet()``.
+    :func:`book_memex.services.content_search.search_content` owns the SQL,
+    the soft-delete predicate (live segment, file and book) and the hit
+    shape; REST only makes the snippet HTML-safe.
     """
-    if book_id is not None:
-        sql = _sqltext(
-            """
-            SELECT
-                bc.id,
-                f.book_id,
-                bk.unique_id AS book_unique_id,
-                bc.segment_type,
-                bc.segment_index,
-                bc.title,
-                bc.anchor,
-                bc.content AS text_content,
-                bm25(book_content_fts) AS rank
-            FROM book_content_fts
-            JOIN book_content bc ON bc.id = book_content_fts.rowid
-            JOIN files f ON f.id = bc.file_id
-            JOIN books bk ON bk.id = f.book_id
-            WHERE book_content_fts MATCH :q
-              AND f.book_id = :book_id
-              AND bc.archived_at IS NULL
-              AND f.archived_at IS NULL
-              AND bk.archived_at IS NULL
-            ORDER BY rank
-            LIMIT :limit
-            """
-        )
-        rows = session.execute(sql, {"q": fts_query, "book_id": book_id, "limit": limit}).fetchall()
-    else:
-        sql = _sqltext(
-            """
-            SELECT
-                bc.id,
-                f.book_id,
-                bk.unique_id AS book_unique_id,
-                bc.segment_type,
-                bc.segment_index,
-                bc.title,
-                bc.anchor,
-                bc.content AS text_content,
-                bm25(book_content_fts) AS rank
-            FROM book_content_fts
-            JOIN book_content bc ON bc.id = book_content_fts.rowid
-            JOIN files f ON f.id = bc.file_id
-            JOIN books bk ON bk.id = f.book_id
-            WHERE book_content_fts MATCH :q
-              AND bc.archived_at IS NULL
-              AND f.archived_at IS NULL
-              AND bk.archived_at IS NULL
-            ORDER BY rank
-            LIMIT :limit
-            """
-        )
-        rows = session.execute(sql, {"q": fts_query, "limit": limit}).fetchall()
+    from .services.content_search import search_content
 
-    hits = []
-    for r in rows:
-        anchor = r.anchor
-        if isinstance(anchor, str):
-            try:
-                anchor = _json.loads(anchor)
-            except (TypeError, ValueError):
-                anchor = {}
-        hits.append({
-            "content_id": r.id,
-            "book_id": r.book_id,
-            "book_uri": f"book-memex://book/{r.book_unique_id}",
-            "segment_type": r.segment_type,
-            "segment_index": r.segment_index,
-            "title": r.title,
-            "anchor": anchor,
-            "fragment": _fragment_for(anchor, r.segment_type),
-            "snippet": _make_snippet(r.text_content or "", fts_query),
-            "rank": float(r.rank),
-        })
+    hits = search_content(session, fts_query, book_id=book_id, limit=limit)
+    for hit in hits:
+        hit["snippet"] = _safe_snippet(hit["snippet"])
     return hits
 
 
@@ -1288,6 +1222,34 @@ def cross_library_search(
     if not fts_query:
         raise HTTPException(400, "q is required")
     return _run_content_search(lib.session, fts_query, book_id=None, limit=limit)
+
+
+# Where each import outcome is counted in a bulk import's results.
+_OUTCOME_TALLY = {
+    "imported": "imported",
+    "added_format": "imported",
+    "duplicate": "duplicates",
+    "archived_duplicate": "archived",
+}
+
+
+def _imported_book_response(lib, book) -> dict:
+    """A book response plus what the import did (``import_outcome``).
+
+    ``Library.add_book`` returns the existing book for a duplicate, so the
+    outcome, not the book, says whether anything was imported: "imported",
+    "added_format", "duplicate" or "archived_duplicate" (the file belongs to
+    a soft-deleted book, which stays archived). The CLI prints the same.
+    """
+    data = _book_to_response(book)
+    outcome = lib.last_import_outcome
+    data["import_outcome"] = getattr(outcome, "value", outcome)
+    return data
+
+
+def _tally_import(results: dict, entry: dict) -> None:
+    results[_OUTCOME_TALLY.get(entry.get("import_outcome"), "imported")] += 1
+    results["books"].append(entry)
 
 
 def _book_to_response(book) -> dict:
@@ -1331,11 +1293,10 @@ def _book_to_response(book) -> dict:
 # =========================================================================
 
 @app.get("/api/views", response_model=List[ViewResponse])
-async def list_views():
+def list_views():
     """List all views (builtin and user-defined)."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
     views = svc.list(include_builtin=True)
 
     return [
@@ -1352,12 +1313,11 @@ async def list_views():
 
 
 @app.get("/api/views/{view_name}", response_model=ViewDetailResponse)
-async def get_view(view_name: str):
+def get_view(view_name: str):
     """Get view details including definition."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view, get_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         defn = get_builtin_view(view_name)
@@ -1384,23 +1344,20 @@ async def get_view(view_name: str):
 
 
 @app.get("/api/views/{view_name}/books", response_model=PaginatedBooksResponse)
-async def get_view_books(
+def get_view_books(
     view_name: str,
     limit: int = Query(50, ge=1, le=1000),
     offset: int = Query(0, ge=0)
 ):
-    """Get books in a view with pagination."""
-    from .views import ViewService
+    """Get books in a view with pagination (LIMIT/OFFSET run in SQL, book-B-P2)."""
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
-        transformed = svc.evaluate(view_name)
+        page, total = svc.evaluate_page(view_name, limit=limit, offset=offset)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    total = len(transformed)
-    page = transformed[offset:offset + limit]
     books = [tb.book for tb in page]
 
     return PaginatedBooksResponse(
@@ -1412,11 +1369,10 @@ async def get_view_books(
 
 
 @app.post("/api/views", response_model=ViewDetailResponse)
-async def create_view(request: ViewCreateRequest):
+def create_view(request: ViewCreateRequest):
     """Create a new view."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
         # Build filter kwargs from shorthand options
@@ -1449,12 +1405,11 @@ async def create_view(request: ViewCreateRequest):
 
 
 @app.patch("/api/views/{view_name}", response_model=ViewDetailResponse)
-async def update_view(view_name: str, request: ViewUpdateRequest):
+def update_view(view_name: str, request: ViewUpdateRequest):
     """Update a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1478,12 +1433,11 @@ async def update_view(view_name: str, request: ViewUpdateRequest):
 
 
 @app.delete("/api/views/{view_name}")
-async def delete_view(view_name: str):
+def delete_view(view_name: str):
     """Delete a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot delete builtin views")
@@ -1495,12 +1449,11 @@ async def delete_view(view_name: str):
 
 
 @app.post("/api/views/{view_name}/books/{book_id}")
-async def add_book_to_view(view_name: str, book_id: int):
+def add_book_to_view(view_name: str, book_id: int):
     """Add a book to a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1513,12 +1466,11 @@ async def add_book_to_view(view_name: str, book_id: int):
 
 
 @app.delete("/api/views/{view_name}/books/{book_id}")
-async def remove_book_from_view(view_name: str, book_id: int):
+def remove_book_from_view(view_name: str, book_id: int):
     """Remove a book from a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1531,12 +1483,11 @@ async def remove_book_from_view(view_name: str, book_id: int):
 
 
 @app.put("/api/views/{view_name}/overrides/{book_id}")
-async def set_view_override(view_name: str, book_id: int, request: ViewOverrideRequest):
+def set_view_override(view_name: str, book_id: int, request: ViewOverrideRequest):
     """Set metadata overrides for a book within a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1555,12 +1506,11 @@ async def set_view_override(view_name: str, book_id: int, request: ViewOverrideR
 
 
 @app.delete("/api/views/{view_name}/overrides/{book_id}")
-async def remove_view_override(view_name: str, book_id: int, field: Optional[str] = None):
+def remove_view_override(view_name: str, book_id: int, field: Optional[str] = None):
     """Remove overrides for a book within a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1575,11 +1525,10 @@ async def remove_view_override(view_name: str, book_id: int, field: Optional[str
 
 
 @app.get("/api/views/{view_name}/yaml")
-async def export_view_yaml(view_name: str):
+def export_view_yaml(view_name: str):
     """Export a view definition as YAML."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
         yaml_content = svc.export_yaml(view_name)
@@ -1592,11 +1541,10 @@ async def export_view_yaml(view_name: str):
 
 
 @app.post("/api/views/import")
-async def import_view_yaml(yaml_content: str = Form(...), overwrite: bool = Form(False)):
+def import_view_yaml(yaml_content: str = Form(...), overwrite: bool = Form(False)):
     """Import a view from YAML."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
         view = svc.import_yaml(yaml_content, overwrite=overwrite)
@@ -1861,2409 +1809,11 @@ def patch_reading_progress(payload: ProgressIn):
 
 
 def get_web_interface() -> str:
-    """Generate the web interface HTML."""
-    return '''<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>book-memex Library Manager</title>
-    <style>
-        *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
-        :root {
-            --bg-primary: #f8fafc;
-            --bg-secondary: #ffffff;
-            --bg-tertiary: #f1f5f9;
-            --bg-hover: #e2e8f0;
-            --text-primary: #0f172a;
-            --text-secondary: #475569;
-            --text-muted: #94a3b8;
-            --border: #e2e8f0;
-            --accent: #6366f1;
-            --accent-hover: #4f46e5;
-            --accent-light: #eef2ff;
-            --success: #10b981;
-            --success-light: #d1fae5;
-            --warning: #f59e0b;
-            --warning-light: #fef3c7;
-            --danger: #ef4444;
-            --danger-light: #fee2e2;
-            --shadow-sm: 0 1px 2px rgba(0,0,0,0.05);
-            --shadow: 0 1px 3px rgba(0,0,0,0.1), 0 1px 2px rgba(0,0,0,0.06);
-            --shadow-md: 0 4px 6px -1px rgba(0,0,0,0.1), 0 2px 4px -1px rgba(0,0,0,0.06);
-            --shadow-lg: 0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -2px rgba(0,0,0,0.05);
-            --radius: 8px;
-            --radius-lg: 12px;
-            --radius-xl: 16px;
-            --transition: 0.15s ease;
-        }
-
-        [data-theme="dark"] {
-            --bg-primary: #0f172a;
-            --bg-secondary: #1e293b;
-            --bg-tertiary: #334155;
-            --bg-hover: #475569;
-            --text-primary: #f1f5f9;
-            --text-secondary: #cbd5e1;
-            --text-muted: #64748b;
-            --border: #334155;
-            --accent-light: #312e81;
-            --success-light: #064e3b;
-            --warning-light: #78350f;
-            --danger-light: #7f1d1d;
-        }
-
-        html { font-size: 16px; }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            line-height: 1.6;
-            min-height: 100vh;
-        }
-
-        /* Layout */
-        .app { display: flex; min-height: 100vh; }
-
-        /* Sidebar */
-        .sidebar {
-            width: 280px;
-            background: var(--bg-secondary);
-            border-right: 1px solid var(--border);
-            display: flex;
-            flex-direction: column;
-            position: fixed;
-            top: 0;
-            left: 0;
-            bottom: 0;
-            z-index: 100;
-            transform: translateX(-100%);
-            transition: transform 0.3s ease;
-        }
-
-        .sidebar.open { transform: translateX(0); }
-
-        @media (min-width: 1024px) {
-            .sidebar {
-                transform: translateX(0);
-                position: sticky;
-                height: 100vh;
-            }
-        }
-
-        .sidebar-header {
-            padding: 24px;
-            border-bottom: 1px solid var(--border);
-        }
-
-        .logo {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            font-size: 1.25rem;
-            font-weight: 700;
-            color: var(--accent);
-        }
-
-        .logo-icon {
-            width: 40px;
-            height: 40px;
-            background: linear-gradient(135deg, var(--accent), #8b5cf6);
-            border-radius: var(--radius);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 1.25rem;
-            color: white;
-        }
-
-        .sidebar-nav {
-            flex: 1;
-            overflow-y: auto;
-            padding: 16px;
-        }
-
-        .nav-section { margin-bottom: 24px; }
-
-        .nav-section-title {
-            font-size: 0.7rem;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.08em;
-            color: var(--text-muted);
-            padding: 8px 12px;
-            margin-bottom: 4px;
-        }
-
-        .nav-item {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 10px 12px;
-            border-radius: var(--radius);
-            color: var(--text-secondary);
-            cursor: pointer;
-            transition: all var(--transition);
-            font-size: 0.9rem;
-            font-weight: 500;
-        }
-
-        .nav-item:hover {
-            background: var(--bg-tertiary);
-            color: var(--text-primary);
-        }
-
-        .nav-item.active {
-            background: var(--accent);
-            color: white;
-        }
-
-        .nav-item-icon { font-size: 1.1rem; opacity: 0.9; }
-
-        .nav-item-count {
-            margin-left: auto;
-            font-size: 0.75rem;
-            font-weight: 600;
-            background: var(--bg-tertiary);
-            padding: 2px 8px;
-            border-radius: 10px;
-            color: var(--text-muted);
-        }
-
-        .nav-item.active .nav-item-count {
-            background: rgba(255,255,255,0.2);
-            color: white;
-        }
-
-        .sidebar-footer {
-            padding: 16px 24px;
-            border-top: 1px solid var(--border);
-        }
-
-        .sidebar-overlay {
-            display: none;
-            position: fixed;
-            inset: 0;
-            background: rgba(0,0,0,0.5);
-            z-index: 99;
-        }
-
-        .sidebar-overlay.active { display: block; }
-
-        /* Main Content */
-        .main {
-            flex: 1;
-            display: flex;
-            flex-direction: column;
-            min-width: 0;
-        }
-
-        /* Header */
-        .header {
-            background: var(--bg-secondary);
-            border-bottom: 1px solid var(--border);
-            padding: 16px 24px;
-            display: flex;
-            align-items: center;
-            gap: 16px;
-            position: sticky;
-            top: 0;
-            z-index: 50;
-        }
-
-        .menu-btn {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            width: 40px;
-            height: 40px;
-            border: none;
-            background: var(--bg-tertiary);
-            border-radius: var(--radius);
-            cursor: pointer;
-            color: var(--text-primary);
-            font-size: 1.25rem;
-            transition: all var(--transition);
-        }
-
-        .menu-btn:hover { background: var(--bg-hover); }
-
-        @media (min-width: 1024px) { .menu-btn { display: none; } }
-
-        .search-box {
-            flex: 1;
-            max-width: 600px;
-            position: relative;
-        }
-
-        .search-input {
-            width: 100%;
-            padding: 12px 16px 12px 48px;
-            border: 2px solid var(--border);
-            border-radius: var(--radius-lg);
-            font-size: 0.95rem;
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            transition: all var(--transition);
-        }
-
-        .search-input:focus {
-            outline: none;
-            border-color: var(--accent);
-            box-shadow: 0 0 0 3px var(--accent-light);
-        }
-
-        .search-input::placeholder { color: var(--text-muted); }
-
-        .search-icon {
-            position: absolute;
-            left: 16px;
-            top: 50%;
-            transform: translateY(-50%);
-            color: var(--text-muted);
-            font-size: 1.1rem;
-        }
-
-        .header-actions {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-
-        .icon-btn {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            width: 40px;
-            height: 40px;
-            border: none;
-            background: var(--bg-tertiary);
-            border-radius: var(--radius);
-            cursor: pointer;
-            color: var(--text-secondary);
-            font-size: 1.1rem;
-            transition: all var(--transition);
-        }
-
-        .icon-btn:hover {
-            background: var(--accent);
-            color: white;
-        }
-
-        .icon-btn.active {
-            background: var(--accent);
-            color: white;
-        }
-
-        /* Toolbar */
-        .toolbar {
-            background: var(--bg-secondary);
-            border-bottom: 1px solid var(--border);
-            padding: 12px 24px;
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            flex-wrap: wrap;
-        }
-
-        .toolbar-group {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-
-        .toolbar-label {
-            font-size: 0.8rem;
-            color: var(--text-muted);
-            font-weight: 500;
-        }
-
-        .toolbar-select {
-            padding: 8px 12px;
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            font-size: 0.85rem;
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            cursor: pointer;
-            transition: all var(--transition);
-        }
-
-        .toolbar-select:focus {
-            outline: none;
-            border-color: var(--accent);
-        }
-
-        .toolbar-divider {
-            width: 1px;
-            height: 24px;
-            background: var(--border);
-            margin: 0 8px;
-        }
-
-        .results-info {
-            margin-left: auto;
-            font-size: 0.85rem;
-            color: var(--text-muted);
-        }
-
-        /* Stats Bar */
-        .stats-bar {
-            display: flex;
-            gap: 24px;
-            padding: 16px 24px;
-            background: var(--bg-secondary);
-            border-bottom: 1px solid var(--border);
-            overflow-x: auto;
-        }
-
-        .stat-item {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 12px 16px;
-            background: var(--bg-tertiary);
-            border-radius: var(--radius);
-            min-width: fit-content;
-        }
-
-        .stat-icon {
-            width: 40px;
-            height: 40px;
-            border-radius: var(--radius);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 1.2rem;
-        }
-
-        .stat-icon.books { background: var(--accent-light); color: var(--accent); }
-        .stat-icon.authors { background: var(--success-light); color: var(--success); }
-        .stat-icon.files { background: var(--warning-light); color: var(--warning); }
-        .stat-icon.storage { background: var(--danger-light); color: var(--danger); }
-
-        .stat-content { display: flex; flex-direction: column; }
-        .stat-value { font-size: 1.25rem; font-weight: 700; color: var(--text-primary); line-height: 1.2; }
-        .stat-label { font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; }
-
-        /* Content Area */
-        .content {
-            flex: 1;
-            padding: 24px;
-            overflow-y: auto;
-        }
-
-        /* Grid View */
-        .book-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-            gap: 20px;
-        }
-
-        .book-card {
-            background: var(--bg-secondary);
-            border-radius: var(--radius-lg);
-            overflow: hidden;
-            box-shadow: var(--shadow);
-            transition: all var(--transition);
-            cursor: pointer;
-        }
-
-        .book-card:hover {
-            transform: translateY(-4px);
-            box-shadow: var(--shadow-lg);
-        }
-
-        .book-cover {
-            aspect-ratio: 2/3;
-            background: var(--bg-tertiary);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            overflow: hidden;
-            position: relative;
-        }
-
-        .book-cover img {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-        }
-
-        .book-cover-placeholder {
-            font-size: 3rem;
-            color: var(--text-muted);
-        }
-
-        .book-favorite {
-            position: absolute;
-            top: 8px;
-            right: 8px;
-            background: rgba(0,0,0,0.5);
-            color: var(--warning);
-            padding: 4px 8px;
-            border-radius: var(--radius);
-            font-size: 0.9rem;
-        }
-
-        .book-info { padding: 16px; }
-
-        .book-title {
-            font-size: 0.95rem;
-            font-weight: 600;
-            color: var(--text-primary);
-            line-height: 1.4;
-            display: -webkit-box;
-            -webkit-line-clamp: 2;
-            -webkit-box-orient: vertical;
-            overflow: hidden;
-            margin-bottom: 4px;
-        }
-
-        .book-author {
-            font-size: 0.85rem;
-            color: var(--text-secondary);
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-
-        .book-meta {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin-top: 12px;
-            flex-wrap: wrap;
-        }
-
-        .badge {
-            font-size: 0.7rem;
-            padding: 3px 8px;
-            border-radius: 4px;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.02em;
-        }
-
-        .badge-format { background: var(--bg-tertiary); color: var(--text-secondary); }
-        .badge-language { background: var(--warning-light); color: #92400e; }
-        .badge-rating { background: var(--accent-light); color: var(--accent); }
-
-        .book-rating {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            color: var(--warning);
-            font-size: 0.85rem;
-        }
-
-        /* List View */
-        .book-list { display: flex; flex-direction: column; gap: 12px; }
-
-        .book-list-item {
-            background: var(--bg-secondary);
-            border-radius: var(--radius);
-            padding: 16px;
-            display: flex;
-            gap: 16px;
-            align-items: flex-start;
-            box-shadow: var(--shadow);
-            cursor: pointer;
-            transition: all var(--transition);
-        }
-
-        .book-list-item:hover { box-shadow: var(--shadow-md); }
-
-        .book-list-cover {
-            width: 60px;
-            height: 90px;
-            background: var(--bg-tertiary);
-            border-radius: 4px;
-            overflow: hidden;
-            flex-shrink: 0;
-        }
-
-        .book-list-cover img { width: 100%; height: 100%; object-fit: cover; }
-
-        .book-list-info { flex: 1; min-width: 0; }
-
-        .book-list-title { font-weight: 600; color: var(--text-primary); margin-bottom: 4px; }
-        .book-list-author { font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 8px; }
-
-        .book-list-meta {
-            display: flex;
-            gap: 16px;
-            font-size: 0.8rem;
-            color: var(--text-muted);
-            flex-wrap: wrap;
-        }
-
-        /* Table View */
-        .book-table {
-            width: 100%;
-            border-collapse: collapse;
-            font-size: 0.9rem;
-        }
-
-        .book-table th {
-            text-align: left;
-            padding: 12px 16px;
-            background: var(--bg-tertiary);
-            font-weight: 600;
-            color: var(--text-secondary);
-            border-bottom: 2px solid var(--border);
-            cursor: pointer;
-            user-select: none;
-            transition: background var(--transition);
-        }
-
-        .book-table th:hover { background: var(--bg-hover); }
-
-        .book-table td {
-            padding: 12px 16px;
-            border-bottom: 1px solid var(--border);
-            color: var(--text-primary);
-        }
-
-        .book-table tr:hover td { background: var(--bg-tertiary); }
-
-        .table-title { font-weight: 500; cursor: pointer; }
-        .table-title:hover { color: var(--accent); }
-
-        /* Pagination */
-        .pagination {
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            gap: 8px;
-            margin-top: 32px;
-            flex-wrap: wrap;
-        }
-
-        .page-btn {
-            padding: 10px 16px;
-            border: 1px solid var(--border);
-            background: var(--bg-secondary);
-            color: var(--text-primary);
-            border-radius: var(--radius);
-            cursor: pointer;
-            font-size: 0.9rem;
-            font-weight: 500;
-            transition: all var(--transition);
-        }
-
-        .page-btn:hover:not(:disabled) {
-            border-color: var(--accent);
-            color: var(--accent);
-        }
-
-        .page-btn.active {
-            background: var(--accent);
-            border-color: var(--accent);
-            color: white;
-        }
-
-        .page-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-
-        .page-info {
-            padding: 0 16px;
-            color: var(--text-muted);
-            font-size: 0.9rem;
-        }
-
-        /* Empty State */
-        .empty-state {
-            text-align: center;
-            padding: 80px 20px;
-            color: var(--text-muted);
-        }
-
-        .empty-state-icon { font-size: 4rem; margin-bottom: 16px; opacity: 0.5; }
-        .empty-state h3 { color: var(--text-secondary); margin-bottom: 8px; font-size: 1.25rem; }
-
-        /* Loading */
-        .loading {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            padding: 60px 20px;
-            color: var(--text-muted);
-        }
-
-        .spinner {
-            width: 40px;
-            height: 40px;
-            border: 3px solid var(--border);
-            border-top-color: var(--accent);
-            border-radius: 50%;
-            animation: spin 0.8s linear infinite;
-            margin-bottom: 16px;
-        }
-
-        @keyframes spin { to { transform: rotate(360deg); } }
-
-        /* Modal */
-        .modal {
-            display: none;
-            position: fixed;
-            inset: 0;
-            background: rgba(0,0,0,0.6);
-            z-index: 200;
-            padding: 20px;
-            overflow-y: auto;
-            backdrop-filter: blur(4px);
-        }
-
-        .modal.active {
-            display: flex;
-            align-items: flex-start;
-            justify-content: center;
-        }
-
-        .modal-content {
-            background: var(--bg-secondary);
-            border-radius: var(--radius-xl);
-            max-width: 700px;
-            width: 100%;
-            margin-top: 40px;
-            box-shadow: var(--shadow-lg);
-            animation: modalIn 0.2s ease;
-        }
-
-        @keyframes modalIn {
-            from { opacity: 0; transform: translateY(-20px); }
-            to { opacity: 1; transform: translateY(0); }
-        }
-
-        .modal-header {
-            padding: 24px;
-            border-bottom: 1px solid var(--border);
-            display: flex;
-            align-items: flex-start;
-            justify-content: space-between;
-            gap: 16px;
-        }
-
-        .modal-title {
-            font-size: 1.25rem;
-            font-weight: 700;
-            color: var(--text-primary);
-            line-height: 1.3;
-        }
-
-        .modal-close {
-            width: 36px;
-            height: 36px;
-            border: none;
-            background: var(--bg-tertiary);
-            border-radius: var(--radius);
-            cursor: pointer;
-            font-size: 1.5rem;
-            color: var(--text-secondary);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            flex-shrink: 0;
-            transition: all var(--transition);
-        }
-
-        .modal-close:hover { background: var(--danger); color: white; }
-
-        .modal-body {
-            padding: 24px;
-            max-height: 70vh;
-            overflow-y: auto;
-        }
-
-        /* Form Elements */
-        .form-group { margin-bottom: 20px; }
-
-        .form-label {
-            display: block;
-            font-weight: 600;
-            margin-bottom: 8px;
-            color: var(--text-primary);
-            font-size: 0.9rem;
-        }
-
-        .form-control {
-            width: 100%;
-            padding: 12px 16px;
-            border: 2px solid var(--border);
-            border-radius: var(--radius);
-            font-size: 0.95rem;
-            background: var(--bg-primary);
-            color: var(--text-primary);
-            transition: all var(--transition);
-        }
-
-        .form-control:focus {
-            outline: none;
-            border-color: var(--accent);
-            box-shadow: 0 0 0 3px var(--accent-light);
-        }
-
-        textarea.form-control { min-height: 120px; resize: vertical; }
-
-        .form-check {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            cursor: pointer;
-        }
-
-        .form-check input[type="checkbox"] {
-            width: 18px;
-            height: 18px;
-            accent-color: var(--accent);
-        }
-
-        /* Buttons */
-        .btn {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            gap: 8px;
-            padding: 12px 20px;
-            border: none;
-            border-radius: var(--radius);
-            font-size: 0.9rem;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all var(--transition);
-        }
-
-        .btn-primary { background: var(--accent); color: white; }
-        .btn-primary:hover { background: var(--accent-hover); }
-
-        .btn-secondary { background: var(--bg-tertiary); color: var(--text-primary); }
-        .btn-secondary:hover { background: var(--bg-hover); }
-
-        .btn-success { background: var(--success); color: white; }
-        .btn-success:hover { background: #059669; }
-
-        .btn-danger { background: var(--danger); color: white; }
-        .btn-danger:hover { background: #dc2626; }
-
-        .btn-outline {
-            background: transparent;
-            border: 2px solid var(--border);
-            color: var(--text-primary);
-        }
-        .btn-outline:hover { border-color: var(--accent); color: var(--accent); }
-
-        .btn-group { display: flex; gap: 12px; flex-wrap: wrap; }
-
-        /* Alerts */
-        .alert {
-            padding: 16px 20px;
-            border-radius: var(--radius);
-            margin-bottom: 20px;
-            font-size: 0.9rem;
-            display: flex;
-            align-items: center;
-            gap: 12px;
-        }
-
-        .alert-success { background: var(--success-light); color: #065f46; }
-        .alert-error { background: var(--danger-light); color: #991b1b; }
-
-        /* Detail Section */
-        .detail-section { margin-bottom: 24px; }
-
-        .detail-label {
-            font-size: 0.75rem;
-            font-weight: 600;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            color: var(--text-muted);
-            margin-bottom: 8px;
-        }
-
-        .detail-value { color: var(--text-primary); line-height: 1.6; }
-
-        .detail-tags {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-        }
-
-        .tag {
-            background: var(--bg-tertiary);
-            color: var(--text-secondary);
-            padding: 6px 12px;
-            border-radius: 20px;
-            font-size: 0.8rem;
-        }
-
-        /* File List */
-        .file-list { list-style: none; }
-
-        .file-item {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            padding: 12px 0;
-            border-bottom: 1px solid var(--border);
-        }
-
-        .file-item:last-child { border-bottom: none; }
-
-        .file-btn {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 10px 16px;
-            background: var(--accent);
-            color: white;
-            border-radius: var(--radius);
-            text-decoration: none;
-            font-weight: 600;
-            font-size: 0.85rem;
-            transition: all var(--transition);
-        }
-
-        .file-btn:hover { background: var(--accent-hover); }
-
-        .file-size { color: var(--text-muted); font-size: 0.85rem; }
-
-        /* Modal Cover */
-        .modal-cover {
-            text-align: center;
-            margin-bottom: 24px;
-        }
-
-        .modal-cover img {
-            max-width: 200px;
-            max-height: 300px;
-            border-radius: var(--radius);
-            box-shadow: var(--shadow-lg);
-        }
-
-        /* Tabs */
-        .tabs {
-            display: flex;
-            border-bottom: 2px solid var(--border);
-            margin-bottom: 20px;
-        }
-
-        .tab {
-            padding: 12px 20px;
-            border: none;
-            background: none;
-            color: var(--text-secondary);
-            font-size: 0.9rem;
-            font-weight: 500;
-            cursor: pointer;
-            border-bottom: 2px solid transparent;
-            margin-bottom: -2px;
-            transition: all var(--transition);
-        }
-
-        .tab:hover {
-            color: var(--text-primary);
-            background: var(--bg-tertiary);
-        }
-
-        .tab.active {
-            color: var(--accent);
-            border-bottom-color: var(--accent);
-        }
-
-        .tab-content {
-            display: none;
-        }
-
-        .tab-content.active {
-            display: block;
-        }
-
-        .import-help {
-            background: var(--bg-tertiary);
-            border-radius: var(--radius);
-            padding: 12px 16px;
-            margin-bottom: 16px;
-            font-size: 0.85rem;
-            color: var(--text-secondary);
-        }
-
-        .import-help code {
-            background: var(--bg-secondary);
-            padding: 2px 6px;
-            border-radius: 4px;
-            font-family: monospace;
-        }
-
-        /* Keyboard Shortcuts Hint */
-        .keyboard-hint {
-            position: fixed;
-            bottom: 20px;
-            right: 20px;
-            background: var(--bg-secondary);
-            border: 1px solid var(--border);
-            border-radius: var(--radius);
-            padding: 12px 16px;
-            font-size: 0.8rem;
-            color: var(--text-muted);
-            box-shadow: var(--shadow-lg);
-            z-index: 50;
-            display: none;
-        }
-
-        @media (min-width: 1024px) { .keyboard-hint { display: block; } }
-
-        .kbd {
-            display: inline-block;
-            background: var(--bg-tertiary);
-            border: 1px solid var(--border);
-            border-radius: 4px;
-            padding: 2px 6px;
-            font-family: monospace;
-            font-size: 0.75rem;
-            margin: 0 2px;
-        }
-
-        /* Print Styles */
-        @media print {
-            .sidebar, .header, .toolbar, .pagination, .keyboard-hint { display: none !important; }
-            .main { margin-left: 0 !important; }
-            .book-card, .book-list-item { break-inside: avoid; }
-        }
-
-        /* Scrollbar */
-        ::-webkit-scrollbar { width: 8px; height: 8px; }
-        ::-webkit-scrollbar-track { background: var(--bg-primary); }
-        ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
-        ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
-    </style>
-</head>
-<body>
-    <div class="sidebar-overlay" onclick="toggleSidebar()"></div>
-
-    <div class="app">
-        <aside class="sidebar" id="sidebar">
-            <div class="sidebar-header">
-                <div class="logo">
-                    <div class="logo-icon">&#128218;</div>
-                    <span>book-memex Library</span>
-                </div>
-            </div>
-            <nav class="sidebar-nav">
-                <div class="nav-section">
-                    <div class="nav-section-title">Library</div>
-                    <div class="nav-item active" data-filter="all" onclick="setFilter('all')">
-                        <span class="nav-item-icon">&#128214;</span>
-                        All Books
-                        <span class="nav-item-count" id="count-all">0</span>
-                    </div>
-                    <div class="nav-item" data-filter="favorites" onclick="setFilter('favorites')">
-                        <span class="nav-item-icon">&#11088;</span>
-                        Favorites
-                        <span class="nav-item-count" id="count-favorites">0</span>
-                    </div>
-                    <div class="nav-item" data-filter="reading" onclick="setFilter('reading')">
-                        <span class="nav-item-icon">&#128196;</span>
-                        Currently Reading
-                        <span class="nav-item-count" id="count-reading">0</span>
-                    </div>
-                    <div class="nav-item" data-filter="completed" onclick="setFilter('completed')">
-                        <span class="nav-item-icon">&#9989;</span>
-                        Completed
-                        <span class="nav-item-count" id="count-completed">0</span>
-                    </div>
-                </div>
-                <div class="nav-section">
-                    <div class="nav-section-title">Actions</div>
-                    <div class="nav-item" onclick="showImportModal()">
-                        <span class="nav-item-icon">&#10133;</span>
-                        Import Book
-                    </div>
-                    <div class="nav-item" onclick="refreshBooks()">
-                        <span class="nav-item-icon">&#128260;</span>
-                        Refresh
-                    </div>
-                </div>
-                <div class="nav-section" id="views-section">
-                    <div class="nav-section-title">Views</div>
-                    <div id="views-list">
-                        <div class="nav-item" style="color: var(--text-muted); font-style: italic;">
-                            Loading views...
-                        </div>
-                    </div>
-                </div>
-            </nav>
-            <div class="sidebar-footer">
-                <div style="font-size: 0.75rem; color: var(--text-muted);">
-                    book-memex Library Manager
-                </div>
-            </div>
-        </aside>
-
-        <main class="main">
-            <header class="header">
-                <button class="menu-btn" onclick="toggleSidebar()">&#9776;</button>
-                <div class="search-box">
-                    <span class="search-icon">&#128269;</span>
-                    <input type="text" class="search-input" id="search-input"
-                           placeholder="Search books by title, author, description..." autocomplete="off">
-                </div>
-                <div class="header-actions">
-                    <button class="icon-btn active" id="view-grid" onclick="setView('grid')" title="Grid View">&#9638;</button>
-                    <button class="icon-btn" id="view-list" onclick="setView('list')" title="List View">&#9776;</button>
-                    <button class="icon-btn" id="view-table" onclick="setView('table')" title="Table View">&#9636;</button>
-                    <button class="icon-btn" id="theme-toggle" onclick="toggleTheme()" title="Toggle Dark Mode">&#127769;</button>
-                </div>
-            </header>
-
-            <div class="stats-bar" id="stats-bar">
-                <div class="stat-item">
-                    <div class="stat-icon books">&#128218;</div>
-                    <div class="stat-content">
-                        <div class="stat-value" id="stat-books">0</div>
-                        <div class="stat-label">Books</div>
-                    </div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-icon authors">&#128100;</div>
-                    <div class="stat-content">
-                        <div class="stat-value" id="stat-authors">0</div>
-                        <div class="stat-label">Authors</div>
-                    </div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-icon files">&#128196;</div>
-                    <div class="stat-content">
-                        <div class="stat-value" id="stat-files">0</div>
-                        <div class="stat-label">Files</div>
-                    </div>
-                </div>
-                <div class="stat-item">
-                    <div class="stat-icon storage">&#128190;</div>
-                    <div class="stat-content">
-                        <div class="stat-value" id="stat-storage">0 MB</div>
-                        <div class="stat-label">Storage</div>
-                    </div>
-                </div>
-            </div>
-
-            <div class="toolbar">
-                <div class="toolbar-group">
-                    <span class="toolbar-label">Sort:</span>
-                    <select class="toolbar-select" id="sort-field" onchange="applyFilters()">
-                        <option value="title">Title</option>
-                        <option value="created_at">Date Added</option>
-                        <option value="publication_date">Published</option>
-                        <option value="rating">Rating</option>
-                    </select>
-                    <select class="toolbar-select" id="sort-order" onchange="applyFilters()">
-                        <option value="asc">A-Z</option>
-                        <option value="desc">Z-A</option>
-                    </select>
-                </div>
-                <div class="toolbar-divider"></div>
-                <div class="toolbar-group">
-                    <span class="toolbar-label">Language:</span>
-                    <select class="toolbar-select" id="filter-language" onchange="applyFilters()">
-                        <option value="">All</option>
-                    </select>
-                </div>
-                <div class="toolbar-group">
-                    <span class="toolbar-label">Format:</span>
-                    <select class="toolbar-select" id="filter-format" onchange="applyFilters()">
-                        <option value="">All</option>
-                    </select>
-                </div>
-                <div class="toolbar-group">
-                    <span class="toolbar-label">Rating:</span>
-                    <select class="toolbar-select" id="filter-rating" onchange="applyFilters()">
-                        <option value="">Any</option>
-                        <option value="4">4+ Stars</option>
-                        <option value="3">3+ Stars</option>
-                        <option value="2">2+ Stars</option>
-                        <option value="1">1+ Stars</option>
-                    </select>
-                </div>
-                <button class="btn btn-outline" onclick="clearFilters()" style="padding: 8px 12px; font-size: 0.8rem;">
-                    Clear Filters
-                </button>
-                <div class="results-info" id="results-info"></div>
-            </div>
-
-            <div id="message-container"></div>
-
-            <div class="content">
-                <div id="loading" class="loading" style="display: none;">
-                    <div class="spinner"></div>
-                    <p>Loading books...</p>
-                </div>
-                <div id="book-container"></div>
-                <div id="empty-state" class="empty-state" style="display: none;">
-                    <div class="empty-state-icon">&#128366;</div>
-                    <h3>No books found</h3>
-                    <p>Try adjusting your search or filters</p>
-                </div>
-                <div class="pagination" id="pagination"></div>
-            </div>
-        </main>
-    </div>
-
-    <!-- Edit Modal -->
-    <div id="edit-modal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h2 class="modal-title">Edit Book</h2>
-                <button class="modal-close" onclick="closeModal('edit-modal')">&times;</button>
-            </div>
-            <div class="modal-body">
-                <form id="edit-form" onsubmit="saveBook(event)">
-                    <input type="hidden" id="edit-book-id">
-                    <div class="form-group">
-                        <label class="form-label">Title</label>
-                        <input type="text" id="edit-title" class="form-control">
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">Subtitle</label>
-                        <input type="text" id="edit-subtitle" class="form-control">
-                    </div>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-                        <div class="form-group">
-                            <label class="form-label">Language</label>
-                            <input type="text" id="edit-language" class="form-control">
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">Publisher</label>
-                            <input type="text" id="edit-publisher" class="form-control">
-                        </div>
-                    </div>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-                        <div class="form-group">
-                            <label class="form-label">Publication Date</label>
-                            <input type="text" id="edit-publication-date" class="form-control" placeholder="YYYY-MM-DD">
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">Rating (1-5)</label>
-                            <input type="number" id="edit-rating" class="form-control" min="1" max="5" step="0.5">
-                        </div>
-                    </div>
-                    <div class="form-group">
-                        <label class="form-label">Description</label>
-                        <textarea id="edit-description" class="form-control"></textarea>
-                    </div>
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 16px;">
-                        <div class="form-group">
-                            <label class="form-label">Reading Status</label>
-                            <select id="edit-status" class="form-control">
-                                <option value="unread">Unread</option>
-                                <option value="reading">Reading</option>
-                                <option value="completed">Completed</option>
-                            </select>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">Tags (comma-separated)</label>
-                            <input type="text" id="edit-tags" class="form-control">
-                        </div>
-                    </div>
-                    <div class="form-group">
-                        <label class="form-check">
-                            <input type="checkbox" id="edit-favorite">
-                            <span>Mark as Favorite</span>
-                        </label>
-                    </div>
-                    <div class="btn-group">
-                        <button type="submit" class="btn btn-primary">Save Changes</button>
-                        <button type="button" class="btn btn-danger" onclick="deleteBook()">Delete Book</button>
-                        <button type="button" class="btn btn-secondary" onclick="closeModal('edit-modal')">Cancel</button>
-                    </div>
-                </form>
-            </div>
-        </div>
-    </div>
-
-    <!-- Import Modal -->
-    <div id="import-modal" class="modal">
-        <div class="modal-content" style="max-width: 600px;">
-            <div class="modal-header">
-                <h2 class="modal-title">Import Books</h2>
-                <button class="modal-close" onclick="closeModal('import-modal')">&times;</button>
-            </div>
-            <div class="modal-body">
-                <div class="tabs">
-                    <button class="tab active" onclick="switchImportTab('file')">File</button>
-                    <button class="tab" onclick="switchImportTab('url')">URL</button>
-                    <button class="tab" onclick="switchImportTab('folder')">Folder</button>
-                    <button class="tab" onclick="switchImportTab('calibre')">Calibre</button>
-                    <button class="tab" onclick="switchImportTab('opds')">OPDS</button>
-                    <button class="tab" onclick="switchImportTab('isbn')">ISBN</button>
-                </div>
-
-                <!-- Single File Import -->
-                <div id="import-tab-file" class="tab-content active">
-                    <div class="import-help">
-                        Upload a single ebook file (PDF, EPUB, MOBI, AZW3, TXT)
-                    </div>
-                    <form id="import-form-file" onsubmit="importSingleFile(event)">
-                        <div class="form-group">
-                            <label class="form-label">Select File</label>
-                            <input type="file" id="import-file" class="form-control"
-                                   accept=".pdf,.epub,.mobi,.azw,.azw3,.txt" required>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-extract-text" checked>
-                                <span>Extract full text for search</span>
-                            </label>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-extract-cover" checked>
-                                <span>Extract cover image</span>
-                            </label>
-                        </div>
-                        <div class="btn-group">
-                            <button type="submit" class="btn btn-success">Import File</button>
-                            <button type="button" class="btn btn-secondary" onclick="closeModal('import-modal')">Cancel</button>
-                        </div>
-                    </form>
-                </div>
-
-                <!-- Folder Import -->
-                <div id="import-tab-folder" class="tab-content">
-                    <div class="import-help">
-                        Import all ebook files from a folder on the server. Enter the absolute path to the folder.
-                    </div>
-                    <form id="import-form-folder" onsubmit="importFolder(event)">
-                        <div class="form-group">
-                            <label class="form-label">Folder Path</label>
-                            <input type="text" id="import-folder-path" class="form-control"
-                                   placeholder="/path/to/ebooks" required>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">File Extensions</label>
-                            <input type="text" id="import-folder-extensions" class="form-control"
-                                   value="pdf,epub,mobi,azw3,txt" placeholder="pdf,epub,mobi">
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">Limit (optional)</label>
-                            <input type="number" id="import-folder-limit" class="form-control"
-                                   placeholder="No limit" min="1">
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-folder-recursive" checked>
-                                <span>Search subdirectories recursively</span>
-                            </label>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-folder-extract-text" checked>
-                                <span>Extract full text for search</span>
-                            </label>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-folder-extract-cover" checked>
-                                <span>Extract cover images</span>
-                            </label>
-                        </div>
-                        <div class="btn-group">
-                            <button type="submit" class="btn btn-success">Import Folder</button>
-                            <button type="button" class="btn btn-secondary" onclick="closeModal('import-modal')">Cancel</button>
-                        </div>
-                    </form>
-                </div>
-
-                <!-- Calibre Import -->
-                <div id="import-tab-calibre" class="tab-content">
-                    <div class="import-help">
-                        Import books from a Calibre library. Enter the path to the Calibre library folder
-                        (the folder containing <code>metadata.db</code>).
-                    </div>
-                    <form id="import-form-calibre" onsubmit="importCalibre(event)">
-                        <div class="form-group">
-                            <label class="form-label">Calibre Library Path</label>
-                            <input type="text" id="import-calibre-path" class="form-control"
-                                   placeholder="/path/to/Calibre Library" required>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">Limit (optional)</label>
-                            <input type="number" id="import-calibre-limit" class="form-control"
-                                   placeholder="No limit" min="1">
-                        </div>
-                        <div class="btn-group">
-                            <button type="submit" class="btn btn-success">Import from Calibre</button>
-                            <button type="button" class="btn btn-secondary" onclick="closeModal('import-modal')">Cancel</button>
-                        </div>
-                    </form>
-                </div>
-
-                <!-- URL Import -->
-                <div id="import-tab-url" class="tab-content">
-                    <div class="import-help">
-                        Download and import an ebook from a direct URL. The URL must point directly to an ebook file (PDF, EPUB, MOBI, etc.).
-                    </div>
-                    <form id="import-form-url" onsubmit="importFromURL(event)">
-                        <div class="form-group">
-                            <label class="form-label">Book URL</label>
-                            <input type="url" id="import-url" class="form-control"
-                                   placeholder="https://example.com/book.epub" required>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-url-extract-text" checked>
-                                <span>Extract full text for search</span>
-                            </label>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-url-extract-cover" checked>
-                                <span>Extract cover image</span>
-                            </label>
-                        </div>
-                        <div class="btn-group">
-                            <button type="submit" class="btn btn-success">Download &amp; Import</button>
-                            <button type="button" class="btn btn-secondary" onclick="closeModal('import-modal')">Cancel</button>
-                        </div>
-                    </form>
-                </div>
-
-                <!-- OPDS Import -->
-                <div id="import-tab-opds" class="tab-content">
-                    <div class="import-help">
-                        Import books from an OPDS catalog feed. OPDS is a standard format used by many digital libraries and ebook servers.
-                    </div>
-                    <form id="import-form-opds" onsubmit="importFromOPDS(event)">
-                        <div class="form-group">
-                            <label class="form-label">OPDS Catalog URL</label>
-                            <input type="url" id="import-opds-url" class="form-control"
-                                   placeholder="https://example.com/opds/catalog.xml" required>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-label">Limit (optional)</label>
-                            <input type="number" id="import-opds-limit" class="form-control"
-                                   placeholder="No limit" min="1">
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-opds-extract-text" checked>
-                                <span>Extract full text for search</span>
-                            </label>
-                        </div>
-                        <div class="form-group">
-                            <label class="form-check">
-                                <input type="checkbox" id="import-opds-extract-cover" checked>
-                                <span>Extract cover images</span>
-                            </label>
-                        </div>
-                        <div class="btn-group">
-                            <button type="submit" class="btn btn-success">Import from OPDS</button>
-                            <button type="button" class="btn btn-secondary" onclick="closeModal('import-modal')">Cancel</button>
-                        </div>
-                    </form>
-                </div>
-
-                <!-- ISBN Lookup Import -->
-                <div id="import-tab-isbn" class="tab-content">
-                    <div class="import-help">
-                        Create a book entry by ISBN lookup. Fetches metadata from Google Books and Open Library.
-                        <strong>Note:</strong> This creates a metadata-only entry without an actual ebook file.
-                    </div>
-                    <form id="import-form-isbn" onsubmit="importFromISBN(event)">
-                        <div class="form-group">
-                            <label class="form-label">ISBN (10 or 13 digits)</label>
-                            <input type="text" id="import-isbn" class="form-control"
-                                   placeholder="978-3-16-148410-0" required
-                                   pattern="[0-9Xx\\-\\s]{10,17}">
-                        </div>
-                        <div class="btn-group">
-                            <button type="submit" class="btn btn-success">Lookup &amp; Create</button>
-                            <button type="button" class="btn btn-secondary" onclick="closeModal('import-modal')">Cancel</button>
-                        </div>
-                    </form>
-                </div>
-
-                <!-- Import Progress -->
-                <div id="import-progress" style="display: none;">
-                    <div class="loading">
-                        <div class="spinner"></div>
-                        <p id="import-progress-text">Importing books...</p>
-                    </div>
-                </div>
-
-                <!-- Import Results -->
-                <div id="import-results" style="display: none;"></div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Details Modal -->
-    <div id="details-modal" class="modal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h2 class="modal-title" id="details-title"></h2>
-                <button class="modal-close" onclick="closeModal('details-modal')">&times;</button>
-            </div>
-            <div class="modal-body" id="details-body"></div>
-        </div>
-    </div>
-
-    <div class="keyboard-hint">
-        <kbd>/</kbd> Search &nbsp; <kbd>Esc</kbd> Close &nbsp; <kbd>g</kbd> Grid &nbsp; <kbd>l</kbd> List &nbsp; <kbd>t</kbd> Table
-    </div>
-
-    <script>
-        // State
-        let books = [];
-        let currentBookId = null;
-        let currentPage = 1;
-        let booksPerPage = 48;
-        let totalBooks = 0;
-        let currentView = 'grid';
-        let currentFilter = 'all';
-        let currentViewName = null;  // Name of the view when filtering by view
-        let isSearching = false;
-        let availableViews = [];  // Cached list of views
-
-        // Initialize
-        document.addEventListener('DOMContentLoaded', () => {
-            initTheme();
-            loadStats();
-            loadViews();
-            restoreStateFromURL();
-            loadBooks();
-            setupEventListeners();
-        });
-
-        function initTheme() {
-            const saved = localStorage.getItem('ebk_theme');
-            if (saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
-                document.documentElement.setAttribute('data-theme', 'dark');
-            }
-        }
-
-        function toggleTheme() {
-            const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-            document.documentElement.setAttribute('data-theme', isDark ? 'light' : 'dark');
-            localStorage.setItem('ebk_theme', isDark ? 'light' : 'dark');
-        }
-
-        function toggleSidebar() {
-            document.getElementById('sidebar').classList.toggle('open');
-            document.querySelector('.sidebar-overlay').classList.toggle('active');
-        }
-
-        function setupEventListeners() {
-            // Search debouncing
-            let searchTimeout;
-            document.getElementById('search-input').addEventListener('input', (e) => {
-                clearTimeout(searchTimeout);
-                searchTimeout = setTimeout(() => {
-                    if (e.target.value.length >= 2) {
-                        isSearching = true;
-                        currentPage = 1;
-                        updateURL();
-                        searchBooks(e.target.value);
-                    } else if (e.target.value.length === 0) {
-                        isSearching = false;
-                        currentPage = 1;
-                        updateURL();
-                        loadBooks();
-                    }
-                }, 300);
-            });
-
-            // Keyboard shortcuts
-            document.addEventListener('keydown', (e) => {
-                if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
-                    if (e.key === 'Escape') e.target.blur();
-                    return;
-                }
-                if (e.key === '/') { e.preventDefault(); document.getElementById('search-input').focus(); }
-                else if (e.key === 'Escape') { closeAllModals(); }
-                else if (e.key === 'g') { setView('grid'); }
-                else if (e.key === 'l') { setView('list'); }
-                else if (e.key === 't') { setView('table'); }
-            });
-
-            // Browser back/forward
-            window.addEventListener('popstate', () => {
-                restoreStateFromURL();
-                loadBooks();
-            });
-        }
-
-        function updateURL() {
-            const params = new URLSearchParams();
-            if (currentPage > 1) params.set('page', currentPage);
-            const searchQuery = document.getElementById('search-input').value;
-            if (searchQuery) params.set('q', searchQuery);
-            if (currentFilter !== 'all') params.set('filter', currentFilter);
-            const language = document.getElementById('filter-language').value;
-            const format = document.getElementById('filter-format').value;
-            const rating = document.getElementById('filter-rating').value;
-            if (language) params.set('language', language);
-            if (format) params.set('format', format);
-            if (rating) params.set('rating', rating);
-            const sortField = document.getElementById('sort-field').value;
-            const sortOrder = document.getElementById('sort-order').value;
-            if (sortField !== 'title') params.set('sort', sortField);
-            if (sortOrder !== 'asc') params.set('order', sortOrder);
-            const newURL = params.toString() ? '?' + params.toString() : window.location.pathname;
-            window.history.pushState({}, '', newURL);
-        }
-
-        function restoreStateFromURL() {
-            const params = new URLSearchParams(window.location.search);
-            currentPage = parseInt(params.get('page')) || 1;
-            const searchQuery = params.get('q') || '';
-            document.getElementById('search-input').value = searchQuery;
-            isSearching = searchQuery.length >= 2;
-            currentFilter = params.get('filter') || 'all';
-            document.getElementById('filter-language').value = params.get('language') || '';
-            document.getElementById('filter-format').value = params.get('format') || '';
-            document.getElementById('filter-rating').value = params.get('rating') || '';
-            document.getElementById('sort-field').value = params.get('sort') || 'title';
-            document.getElementById('sort-order').value = params.get('order') || 'asc';
-            updateNavItems();
-        }
-
-        let libraryStats = null;
-
-        async function loadStats() {
-            try {
-                const response = await fetch('/api/stats');
-                libraryStats = await response.json();
-
-                document.getElementById('stat-books').textContent = libraryStats.total_books;
-                document.getElementById('stat-authors').textContent = libraryStats.total_authors;
-                document.getElementById('stat-files').textContent = libraryStats.total_files;
-                document.getElementById('stat-storage').textContent = libraryStats.total_size_mb.toFixed(1) + ' MB';
-
-                // Update sidebar counts
-                document.getElementById('count-all').textContent = libraryStats.total_books;
-                document.getElementById('count-favorites').textContent = libraryStats.favorites_count;
-                document.getElementById('count-reading').textContent = libraryStats.reading_count;
-                document.getElementById('count-completed').textContent = libraryStats.completed_count;
-
-                // Populate dropdowns
-                const langSelect = document.getElementById('filter-language');
-                libraryStats.languages.forEach(lang => {
-                    const opt = document.createElement('option');
-                    opt.value = lang;
-                    opt.textContent = lang.toUpperCase();
-                    langSelect.appendChild(opt);
-                });
-
-                const formatSelect = document.getElementById('filter-format');
-                libraryStats.formats.forEach(fmt => {
-                    const opt = document.createElement('option');
-                    opt.value = fmt;
-                    opt.textContent = fmt.toUpperCase();
-                    formatSelect.appendChild(opt);
-                });
-            } catch (error) {
-                console.error('Error loading stats:', error);
-            }
-        }
-
-        function buildQueryParams() {
-            const params = new URLSearchParams();
-            const offset = (currentPage - 1) * booksPerPage;
-            params.append('limit', booksPerPage);
-            params.append('offset', offset);
-
-            // Sidebar filter
-            if (currentFilter === 'favorites') params.append('favorite', 'true');
-            if (currentFilter === 'reading') params.append('reading_status', 'reading');
-            if (currentFilter === 'completed') params.append('reading_status', 'completed');
-
-            const language = document.getElementById('filter-language').value;
-            const format = document.getElementById('filter-format').value;
-            const rating = document.getElementById('filter-rating').value;
-            if (language) params.append('language', language);
-            if (format) params.append('format_filter', format);
-            if (rating) params.append('rating', rating);
-
-            const sortField = document.getElementById('sort-field').value;
-            const sortOrder = document.getElementById('sort-order').value;
-            params.append('sort', sortField);
-            params.append('order', sortOrder);
-
-            return params.toString();
-        }
-
-        async function loadBooks() {
-            const loading = document.getElementById('loading');
-            const container = document.getElementById('book-container');
-            const emptyState = document.getElementById('empty-state');
-
-            loading.style.display = 'flex';
-            container.innerHTML = '';
-            emptyState.style.display = 'none';
-
-            try {
-                const queryParams = buildQueryParams();
-                const response = await fetch('/api/books?' + queryParams);
-                const data = await response.json();
-
-                books = data.items;
-                totalBooks = data.total;
-
-                if (books.length === 0) {
-                    emptyState.style.display = 'block';
-                } else {
-                    renderBooks();
-                }
-                updatePagination();
-                updateResultsInfo();
-                updateNavCounts();
-            } catch (error) {
-                showError('Failed to load books: ' + error.message);
-            } finally {
-                loading.style.display = 'none';
-            }
-        }
-
-        async function searchBooks(query) {
-            const loading = document.getElementById('loading');
-            const container = document.getElementById('book-container');
-            const emptyState = document.getElementById('empty-state');
-
-            loading.style.display = 'flex';
-            container.innerHTML = '';
-            emptyState.style.display = 'none';
-
-            try {
-                const response = await fetch('/api/search?q=' + encodeURIComponent(query));
-                books = await response.json();
-                totalBooks = books.length;
-
-                if (books.length === 0) {
-                    emptyState.style.display = 'block';
-                } else {
-                    renderBooks();
-                }
-                updateResultsInfo();
-                document.getElementById('pagination').innerHTML = '';
-            } catch (error) {
-                showError('Search failed: ' + error.message);
-            } finally {
-                loading.style.display = 'none';
-            }
-        }
-
-        function renderBooks() {
-            const container = document.getElementById('book-container');
-            if (currentView === 'grid') {
-                container.innerHTML = '<div class="book-grid">' + books.map(renderGridCard).join('') + '</div>';
-            } else if (currentView === 'list') {
-                container.innerHTML = '<div class="book-list">' + books.map(renderListItem).join('') + '</div>';
-            } else {
-                container.innerHTML = renderTable();
-            }
-        }
-
-        function renderGridCard(book) {
-            const author = book.authors.join(', ') || 'Unknown Author';
-            const rating = book.rating ? '&#9733;'.repeat(Math.round(book.rating)) : '';
-            return '<div class="book-card" onclick="showBookDetails(' + book.id + ')">' +
-                '<div class="book-cover">' +
-                    (book.cover_path ?
-                        '<img src="/api/books/' + book.id + '/cover" alt="" loading="lazy" onerror="this.parentElement.innerHTML=\\'<div class=book-cover-placeholder>&#128214;</div>\\'">' :
-                        '<div class="book-cover-placeholder">&#128214;</div>') +
-                    (book.favorite ? '<span class="book-favorite">&#11088;</span>' : '') +
-                '</div>' +
-                '<div class="book-info">' +
-                    '<div class="book-title">' + escapeHtml(book.title) + '</div>' +
-                    '<div class="book-author">' + escapeHtml(author) + '</div>' +
-                    '<div class="book-meta">' +
-                        book.files.map(f => '<span class="badge badge-format">' + escapeHtml(f.format.toUpperCase()) + '</span>').join('') +
-                        (book.language ? '<span class="badge badge-language">' + escapeHtml(book.language.toUpperCase()) + '</span>' : '') +
-                    '</div>' +
-                    (rating ? '<div class="book-rating">' + rating + '</div>' : '') +
-                '</div>' +
-            '</div>';
-        }
-
-        function renderListItem(book) {
-            const author = book.authors.join(', ') || 'Unknown Author';
-            return '<div class="book-list-item" onclick="showBookDetails(' + book.id + ')">' +
-                '<div class="book-list-cover">' +
-                    (book.cover_path ? '<img src="/api/books/' + book.id + '/cover" alt="" loading="lazy">' : '') +
-                '</div>' +
-                '<div class="book-list-info">' +
-                    '<div class="book-list-title">' + (book.favorite ? '&#11088; ' : '') + escapeHtml(book.title) + '</div>' +
-                    '<div class="book-list-author">' + escapeHtml(author) + '</div>' +
-                    '<div class="book-list-meta">' +
-                        (book.publication_date ? '<span>&#128197; ' + escapeHtml(book.publication_date) + '</span>' : '') +
-                        (book.language ? '<span>&#127760; ' + escapeHtml(book.language.toUpperCase()) + '</span>' : '') +
-                        book.files.map(f => '<span>&#128196; ' + escapeHtml(f.format.toUpperCase()) + '</span>').join('') +
-                        (book.rating ? '<span>&#11088; ' + escapeHtml(book.rating) + '</span>' : '') +
-                    '</div>' +
-                '</div>' +
-            '</div>';
-        }
-
-        function renderTable() {
-            return '<table class="book-table">' +
-                '<thead><tr>' +
-                    '<th>Title</th>' +
-                    '<th>Author</th>' +
-                    '<th>Year</th>' +
-                    '<th>Format</th>' +
-                    '<th>Rating</th>' +
-                '</tr></thead>' +
-                '<tbody>' +
-                books.map(book => '<tr>' +
-                    '<td><span class="table-title" onclick="showBookDetails(' + book.id + ')">' +
-                        (book.favorite ? '&#11088; ' : '') + escapeHtml(book.title) + '</span></td>' +
-                    '<td>' + escapeHtml(book.authors.join(', ') || '-') + '</td>' +
-                    '<td>' + escapeHtml(book.publication_date ? book.publication_date.substring(0,4) : '-') + '</td>' +
-                    '<td>' + escapeHtml(book.files.map(f => f.format.toUpperCase()).join(', ')) + '</td>' +
-                    '<td>' + (book.rating ? '&#9733;'.repeat(Math.round(book.rating)) : '-') + '</td>' +
-                '</tr>').join('') +
-                '</tbody></table>';
-        }
-
-        function setView(view) {
-            currentView = view;
-            document.querySelectorAll('.header-actions .icon-btn').forEach(b => b.classList.remove('active'));
-            document.getElementById('view-' + view).classList.add('active');
-            renderBooks();
-        }
-
-        function setFilter(filter) {
-            currentFilter = filter;
-            currentViewName = null;  // Clear view selection
-            currentPage = 1;
-            updateNavItems();
-            updateViewNavItems();
-            updateURL();
-            loadBooks();
-            if (window.innerWidth < 1024) toggleSidebar();
-        }
-
-        function updateNavItems() {
-            document.querySelectorAll('.nav-item[data-filter]').forEach(item => {
-                item.classList.toggle('active', item.dataset.filter === currentFilter);
-            });
-        }
-
-        function updateNavCounts() {
-            // Update counts from cached stats
-            if (libraryStats) {
-                document.getElementById('count-all').textContent = libraryStats.total_books;
-                document.getElementById('count-favorites').textContent = libraryStats.favorites_count;
-                document.getElementById('count-reading').textContent = libraryStats.reading_count;
-                document.getElementById('count-completed').textContent = libraryStats.completed_count;
-            }
-        }
-
-        // Views management
-        async function loadViews() {
-            try {
-                const response = await fetch('/api/views');
-                if (response.ok) {
-                    availableViews = await response.json();
-                    renderViewsList();
-                }
-            } catch (error) {
-                console.error('Failed to load views:', error);
-                document.getElementById('views-list').innerHTML =
-                    '<div class="nav-item" style="color: var(--text-muted);">Failed to load views</div>';
-            }
-        }
-
-        function renderViewsList() {
-            const container = document.getElementById('views-list');
-
-            // Filter to only show user-defined views (not built-ins which are in Library section)
-            const userViews = availableViews.filter(v => !v.builtin);
-
-            if (userViews.length === 0) {
-                container.innerHTML = '<div class="nav-item" style="color: var(--text-muted); font-style: italic;">No custom views</div>';
-                return;
-            }
-
-            container.innerHTML = userViews.map(view => `
-                <div class="nav-item ${currentFilter === 'view' && currentViewName === view.name ? 'active' : ''}"
-                     data-view="${escapeHtml(view.name)}"
-                     onclick="setViewFilter(this.dataset.view)"
-                     title="${escapeHtml(view.description || '')}">
-                    <span class="nav-item-icon">&#128209;</span>
-                    ${escapeHtml(view.name)}
-                    ${view.count !== null ? `<span class="nav-item-count">${escapeHtml(view.count)}</span>` : ''}
-                </div>
-            `).join('');
-        }
-
-        async function setViewFilter(viewName) {
-            currentFilter = 'view';
-            currentViewName = viewName;
-            currentPage = 1;
-            updateNavItems();
-            updateViewNavItems();
-            updateURL();
-
-            // Load books from the view
-            try {
-                const response = await fetch(`/api/views/${encodeURIComponent(viewName)}/books?limit=${booksPerPage}&offset=${(currentPage-1)*booksPerPage}`);
-                if (response.ok) {
-                    const data = await response.json();
-                    books = data.items;
-                    totalBooks = data.total;
-                    renderBooks();
-                    updateResultsInfo();
-                } else {
-                    showNotification('Failed to load view', 'error');
-                }
-            } catch (error) {
-                console.error('Failed to load view:', error);
-                showNotification('Failed to load view', 'error');
-            }
-
-            if (window.innerWidth < 1024) toggleSidebar();
-        }
-
-        function updateViewNavItems() {
-            document.querySelectorAll('.nav-item[data-view]').forEach(item => {
-                item.classList.toggle('active', currentFilter === 'view' && item.dataset.view === currentViewName);
-            });
-        }
-
-        function updateResultsInfo() {
-            const info = document.getElementById('results-info');
-            if (isSearching) {
-                info.textContent = totalBooks + ' results found';
-            } else if (currentFilter === 'view' && currentViewName) {
-                const start = (currentPage - 1) * booksPerPage + 1;
-                const end = Math.min(currentPage * booksPerPage, totalBooks);
-                info.textContent = `View: ${currentViewName} - Showing ${start}-${end} of ${totalBooks} books`;
-            } else {
-                const start = (currentPage - 1) * booksPerPage + 1;
-                const end = Math.min(currentPage * booksPerPage, totalBooks);
-                info.textContent = 'Showing ' + start + '-' + end + ' of ' + totalBooks + ' books';
-            }
-        }
-
-        function updatePagination() {
-            const pagination = document.getElementById('pagination');
-            const totalPages = Math.ceil(totalBooks / booksPerPage);
-
-            if (totalPages <= 1) {
-                pagination.innerHTML = '';
-                return;
-            }
-
-            let html = '<button class="page-btn" onclick="goToPage(' + (currentPage - 1) + ')" ' +
-                       (currentPage === 1 ? 'disabled' : '') + '>&#8592; Prev</button>';
-
-            const start = Math.max(1, currentPage - 2);
-            const end = Math.min(totalPages, currentPage + 2);
-
-            if (start > 1) html += '<button class="page-btn" onclick="goToPage(1)">1</button>';
-            if (start > 2) html += '<span class="page-info">...</span>';
-
-            for (let i = start; i <= end; i++) {
-                html += '<button class="page-btn' + (i === currentPage ? ' active' : '') + '" onclick="goToPage(' + i + ')">' + i + '</button>';
-            }
-
-            if (end < totalPages - 1) html += '<span class="page-info">...</span>';
-            if (end < totalPages) html += '<button class="page-btn" onclick="goToPage(' + totalPages + ')">' + totalPages + '</button>';
-
-            html += '<button class="page-btn" onclick="goToPage(' + (currentPage + 1) + ')" ' +
-                    (currentPage === totalPages ? 'disabled' : '') + '>Next &#8594;</button>';
-
-            pagination.innerHTML = html;
-        }
-
-        function goToPage(page) {
-            const totalPages = Math.ceil(totalBooks / booksPerPage);
-            if (page < 1 || page > totalPages) return;
-            currentPage = page;
-            updateURL();
-            loadBooks();
-            window.scrollTo({ top: 0, behavior: 'smooth' });
-        }
-
-        function applyFilters() {
-            currentPage = 1;
-            updateURL();
-            loadBooks();
-        }
-
-        function clearFilters() {
-            document.getElementById('sort-field').value = 'title';
-            document.getElementById('sort-order').value = 'asc';
-            document.getElementById('filter-language').value = '';
-            document.getElementById('filter-format').value = '';
-            document.getElementById('filter-rating').value = '';
-            document.getElementById('search-input').value = '';
-            currentFilter = 'all';
-            isSearching = false;
-            currentPage = 1;
-            updateNavItems();
-            updateURL();
-            loadBooks();
-        }
-
-        async function showBookDetails(bookId) {
-            try {
-                const response = await fetch('/api/books/' + bookId);
-                const book = await response.json();
-
-                document.getElementById('details-title').textContent = book.title;
-
-                let html = '';
-
-                if (book.cover_path) {
-                    html += '<div class="modal-cover"><img src="/api/books/' + book.id + '/cover" alt="" onerror="this.style.display=\\'none\\'"></div>';
-                }
-
-                if (book.files && book.files.length > 0) {
-                    // If the primary file is a readable format (epub/pdf),
-                    // surface a prominent "Read in browser" link that opens
-                    // the Phase 3 reader at /read/{book_id}.
-                    const readable = book.files.find(f => ['epub', 'pdf'].includes(f.format.toLowerCase()));
-                    if (readable) {
-                        html += '<div class="detail-section"><div class="detail-label">Read</div><div class="detail-tags">' +
-                            '<a href="/read/' + book.id + '" class="file-btn" style="background:#6366f1;color:white;">' +
-                            '&#128214; Open in reader</a></div></div>';
-                    }
-                    html += '<div class="detail-section"><div class="detail-label">Download</div><div class="detail-tags">' +
-                        book.files.map(f =>
-                            '<a href="/api/books/' + book.id + '/files/' + encodeURIComponent(f.format.toLowerCase()) + '" target="_blank" class="file-btn">' +
-                            '&#128196; ' + escapeHtml(f.format.toUpperCase()) + ' <span style="opacity:0.7">(' + formatBytes(f.size_bytes) + ')</span></a>'
-                        ).join('') + '</div></div>';
-                }
-
-                if (book.authors && book.authors.length > 0) {
-                    html += '<div class="detail-section"><div class="detail-label">Authors</div><div class="detail-value">' + escapeHtml(book.authors.join(', ')) + '</div></div>';
-                }
-
-                if (book.subtitle) {
-                    html += '<div class="detail-section"><div class="detail-label">Subtitle</div><div class="detail-value">' + escapeHtml(book.subtitle) + '</div></div>';
-                }
-
-                if (book.description) {
-                    html += '<div class="detail-section"><div class="detail-label">Description</div><div class="detail-value">' + sanitizeDescription(book.description) + '</div></div>';
-                }
-
-                const meta = [];
-                if (book.publisher) meta.push('Publisher: ' + escapeHtml(book.publisher));
-                if (book.publication_date) meta.push('Published: ' + escapeHtml(book.publication_date));
-                if (book.language) meta.push('Language: ' + escapeHtml(book.language.toUpperCase()));
-                if (book.rating) meta.push('Rating: ' + '&#9733;'.repeat(Math.round(book.rating)) + ' (' + escapeHtml(book.rating) + '/5)');
-                if (book.reading_status) meta.push('Status: ' + escapeHtml(book.reading_status));
-
-                if (meta.length > 0) {
-                    html += '<div class="detail-section"><div class="detail-label">Details</div><div class="detail-value">' + meta.join(' &bull; ') + '</div></div>';
-                }
-
-                if (book.subjects && book.subjects.length > 0) {
-                    html += '<div class="detail-section"><div class="detail-label">Subjects</div><div class="detail-tags">' +
-                        book.subjects.map(s => '<span class="tag">' + escapeHtml(s) + '</span>').join('') + '</div></div>';
-                }
-
-                if (book.tags && book.tags.length > 0) {
-                    html += '<div class="detail-section"><div class="detail-label">Tags</div><div class="detail-tags">' +
-                        book.tags.map(t => '<span class="tag">' + escapeHtml(t) + '</span>').join('') + '</div></div>';
-                }
-
-                html += '<div style="margin-top: 24px;"><button class="btn btn-primary" onclick="closeModal(\\'details-modal\\'); editBook(' + book.id + ');">&#9998; Edit Metadata</button></div>';
-
-                document.getElementById('details-body').innerHTML = html;
-                document.getElementById('details-modal').classList.add('active');
-            } catch (error) {
-                showError('Failed to load book details: ' + error.message);
-            }
-        }
-
-        async function editBook(bookId) {
-            currentBookId = bookId;
-            try {
-                const response = await fetch('/api/books/' + bookId);
-                const book = await response.json();
-
-                document.getElementById('edit-book-id').value = book.id;
-                document.getElementById('edit-title').value = book.title || '';
-                document.getElementById('edit-subtitle').value = book.subtitle || '';
-                document.getElementById('edit-language').value = book.language || '';
-                document.getElementById('edit-publisher').value = book.publisher || '';
-                document.getElementById('edit-publication-date').value = book.publication_date || '';
-                document.getElementById('edit-description').value = book.description || '';
-                document.getElementById('edit-rating').value = book.rating || '';
-                document.getElementById('edit-status').value = book.reading_status || 'unread';
-                document.getElementById('edit-favorite').checked = book.favorite || false;
-                document.getElementById('edit-tags').value = (book.tags || []).join(', ');
-
-                document.getElementById('edit-modal').classList.add('active');
-            } catch (error) {
-                showError('Failed to load book: ' + error.message);
-            }
-        }
-
-        async function saveBook(event) {
-            event.preventDefault();
-            const bookId = document.getElementById('edit-book-id').value;
-            const tags = document.getElementById('edit-tags').value.split(',').map(t => t.trim()).filter(t => t);
-
-            const update = {
-                title: document.getElementById('edit-title').value,
-                subtitle: document.getElementById('edit-subtitle').value,
-                language: document.getElementById('edit-language').value,
-                publisher: document.getElementById('edit-publisher').value,
-                publication_date: document.getElementById('edit-publication-date').value,
-                description: document.getElementById('edit-description').value,
-                rating: parseFloat(document.getElementById('edit-rating').value) || null,
-                reading_status: document.getElementById('edit-status').value,
-                favorite: document.getElementById('edit-favorite').checked,
-                tags: tags
-            };
-
-            try {
-                const response = await fetch('/api/books/' + bookId, {
-                    method: 'PATCH',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(update)
-                });
-                if (!response.ok) throw new Error('Failed to update book');
-                closeModal('edit-modal');
-                showSuccess('Book updated successfully');
-                refreshBooks();
-            } catch (error) {
-                showError('Failed to save changes: ' + error.message);
-            }
-        }
-
-        async function deleteBook() {
-            if (!confirm('Are you sure you want to delete this book?')) return;
-            const bookId = currentBookId;
-            const deleteFiles = confirm('Also delete files from disk?');
-
-            try {
-                const response = await fetch('/api/books/' + bookId + '?delete_files=' + deleteFiles, { method: 'DELETE' });
-                if (!response.ok) throw new Error('Failed to delete book');
-                closeModal('edit-modal');
-                showSuccess('Book deleted successfully');
-                refreshBooks();
-            } catch (error) {
-                showError('Failed to delete book: ' + error.message);
-            }
-        }
-
-        function showImportModal() {
-            // Reset modal state
-            document.getElementById('import-progress').style.display = 'none';
-            document.getElementById('import-results').style.display = 'none';
-            document.querySelectorAll('.tab-content').forEach(t => t.style.display = '');
-            document.querySelectorAll('.tabs').forEach(t => t.style.display = '');
-            switchImportTab('file');
-            document.getElementById('import-modal').classList.add('active');
-            if (window.innerWidth < 1024) toggleSidebar();
-        }
-
-        function switchImportTab(tabName) {
-            // Update tab buttons
-            document.querySelectorAll('.tabs .tab').forEach(t => t.classList.remove('active'));
-            document.querySelector(`.tabs .tab[onclick*="${tabName}"]`).classList.add('active');
-
-            // Update tab content
-            document.querySelectorAll('.tab-content').forEach(t => t.classList.remove('active'));
-            document.getElementById('import-tab-' + tabName).classList.add('active');
-        }
-
-        function showImportProgress(text) {
-            document.querySelectorAll('.tab-content').forEach(t => t.style.display = 'none');
-            document.querySelectorAll('.tabs').forEach(t => t.style.display = 'none');
-            document.getElementById('import-progress-text').textContent = text;
-            document.getElementById('import-progress').style.display = 'block';
-            document.getElementById('import-results').style.display = 'none';
-        }
-
-        function showImportResults(results, type) {
-            document.getElementById('import-progress').style.display = 'none';
-            const resultsDiv = document.getElementById('import-results');
-
-            let html = '<div class="detail-section">';
-            if (results.imported > 0) {
-                html += `<div class="alert alert-success">Successfully imported ${results.imported} of ${results.total} books</div>`;
-            }
-            if (results.failed > 0) {
-                html += `<div class="alert alert-error">${results.failed} books failed to import</div>`;
-            }
-            if (results.errors && results.errors.length > 0) {
-                html += '<div class="detail-label">Errors</div>';
-                html += '<ul style="color: var(--danger); font-size: 0.85rem; margin-left: 20px;">';
-                results.errors.slice(0, 10).forEach(err => {
-                    html += `<li>${escapeHtml(err)}</li>`;
-                });
-                if (results.errors.length > 10) {
-                    html += `<li>...and ${results.errors.length - 10} more errors</li>`;
-                }
-                html += '</ul>';
-            }
-            html += '</div>';
-            html += '<div class="btn-group">';
-            html += '<button class="btn btn-primary" onclick="closeModal(&apos;import-modal&apos;); refreshBooks();">Done</button>';
-            html += '</div>';
-
-            resultsDiv.innerHTML = html;
-            resultsDiv.style.display = 'block';
-        }
-
-        async function importSingleFile(event) {
-            event.preventDefault();
-            const fileInput = document.getElementById('import-file');
-            const file = fileInput.files[0];
-            if (!file) { showError('Please select a file'); return; }
-
-            showImportProgress('Importing ' + file.name + '...');
-
-            const formData = new FormData();
-            formData.append('file', file);
-            formData.append('extract_text', document.getElementById('import-extract-text').checked);
-            formData.append('extract_cover', document.getElementById('import-extract-cover').checked);
-
-            try {
-                const response = await fetch('/api/books/import', { method: 'POST', body: formData });
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.detail || 'Import failed');
-                }
-                showImportResults({ total: 1, imported: 1, failed: 0, errors: [] }, 'file');
-                document.getElementById('import-form-file').reset();
-            } catch (error) {
-                showImportResults({ total: 1, imported: 0, failed: 1, errors: [error.message] }, 'file');
-            }
-        }
-
-        async function importFolder(event) {
-            event.preventDefault();
-            const folderPath = document.getElementById('import-folder-path').value.trim();
-            if (!folderPath) { showError('Please enter a folder path'); return; }
-
-            showImportProgress('Scanning folder for ebooks...');
-
-            const data = {
-                folder_path: folderPath,
-                recursive: document.getElementById('import-folder-recursive').checked,
-                extensions: document.getElementById('import-folder-extensions').value.trim() || 'pdf,epub,mobi,azw3,txt',
-                limit: document.getElementById('import-folder-limit').value || null,
-                extract_text: document.getElementById('import-folder-extract-text').checked,
-                extract_cover: document.getElementById('import-folder-extract-cover').checked
-            };
-
-            try {
-                const response = await fetch('/api/books/import/folder', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                });
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.detail || 'Folder import failed');
-                }
-                const results = await response.json();
-                showImportResults(results, 'folder');
-                document.getElementById('import-form-folder').reset();
-            } catch (error) {
-                showImportResults({ total: 0, imported: 0, failed: 0, errors: [error.message] }, 'folder');
-            }
-        }
-
-        async function importCalibre(event) {
-            event.preventDefault();
-            const calibrePath = document.getElementById('import-calibre-path').value.trim();
-            if (!calibrePath) { showError('Please enter a Calibre library path'); return; }
-
-            showImportProgress('Importing from Calibre library...');
-
-            const data = {
-                calibre_path: calibrePath,
-                limit: document.getElementById('import-calibre-limit').value || null
-            };
-
-            try {
-                const response = await fetch('/api/books/import/calibre', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                });
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.detail || 'Calibre import failed');
-                }
-                const results = await response.json();
-                showImportResults(results, 'calibre');
-                document.getElementById('import-form-calibre').reset();
-            } catch (error) {
-                showImportResults({ total: 0, imported: 0, failed: 0, errors: [error.message] }, 'calibre');
-            }
-        }
-
-        async function importFromURL(event) {
-            event.preventDefault();
-            const url = document.getElementById('import-url').value.trim();
-            if (!url) { showError('Please enter a URL'); return; }
-
-            showImportProgress('Downloading and importing from URL...');
-
-            const data = {
-                url: url,
-                extract_text: document.getElementById('import-url-extract-text').checked,
-                extract_cover: document.getElementById('import-url-extract-cover').checked
-            };
-
-            try {
-                const response = await fetch('/api/books/import/url', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                });
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.detail || 'URL import failed');
-                }
-                showImportResults({ total: 1, imported: 1, failed: 0, errors: [] }, 'url');
-                document.getElementById('import-form-url').reset();
-            } catch (error) {
-                showImportResults({ total: 1, imported: 0, failed: 1, errors: [error.message] }, 'url');
-            }
-        }
-
-        async function importFromOPDS(event) {
-            event.preventDefault();
-            const opdsUrl = document.getElementById('import-opds-url').value.trim();
-            if (!opdsUrl) { showError('Please enter an OPDS catalog URL'); return; }
-
-            showImportProgress('Fetching OPDS catalog...');
-
-            const data = {
-                opds_url: opdsUrl,
-                limit: document.getElementById('import-opds-limit').value || null,
-                extract_text: document.getElementById('import-opds-extract-text').checked,
-                extract_cover: document.getElementById('import-opds-extract-cover').checked
-            };
-
-            try {
-                const response = await fetch('/api/books/import/opds', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                });
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.detail || 'OPDS import failed');
-                }
-                const results = await response.json();
-                showImportResults(results, 'opds');
-                document.getElementById('import-form-opds').reset();
-            } catch (error) {
-                showImportResults({ total: 0, imported: 0, failed: 0, errors: [error.message] }, 'opds');
-            }
-        }
-
-        async function importFromISBN(event) {
-            event.preventDefault();
-            const isbn = document.getElementById('import-isbn').value.trim();
-            if (!isbn) { showError('Please enter an ISBN'); return; }
-
-            showImportProgress('Looking up ISBN...');
-
-            const data = { isbn: isbn };
-
-            try {
-                const response = await fetch('/api/books/import/isbn', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(data)
-                });
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.detail || 'ISBN lookup failed');
-                }
-                showImportResults({ total: 1, imported: 1, failed: 0, errors: [] }, 'isbn');
-                document.getElementById('import-form-isbn').reset();
-            } catch (error) {
-                showImportResults({ total: 1, imported: 0, failed: 1, errors: [error.message] }, 'isbn');
-            }
-        }
-
-        function closeModal(modalId) {
-            document.getElementById(modalId).classList.remove('active');
-        }
-
-        function closeAllModals() {
-            document.querySelectorAll('.modal.active').forEach(m => m.classList.remove('active'));
-        }
-
-        function refreshBooks() {
-            loadBooks();
-            loadStats();
-        }
-
-        function showError(message) {
-            const container = document.getElementById('message-container');
-            container.innerHTML = '<div class="alert alert-error">&#9888; ' + escapeHtml(message) + '</div>';
-            setTimeout(() => container.innerHTML = '', 5000);
-        }
-
-        function showSuccess(message) {
-            const container = document.getElementById('message-container');
-            container.innerHTML = '<div class="alert alert-success">&#9989; ' + escapeHtml(message) + '</div>';
-            setTimeout(() => container.innerHTML = '', 3000);
-        }
-
-        function escapeHtml(text) {
-            // Safe for text nodes and quoted attribute values. Book metadata
-            // comes from EPUB/PDF files and remote feeds, so every value that
-            // reaches innerHTML goes through here (book-B-B3).
-            if (text === null || text === undefined) return '';
-            return String(text)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#39;');
-        }
-
-        // Book descriptions often carry simple HTML (paragraphs, emphasis).
-        // Keep a small allowlist of formatting tags with no attributes and
-        // turn everything else into text. DOMParser builds an inert document:
-        // nothing in it runs or loads while it is being parsed.
-        const DESCRIPTION_TAGS = new Set(['P', 'BR', 'B', 'I', 'EM', 'STRONG', 'UL', 'OL', 'LI', 'BLOCKQUOTE']);
-        const DESCRIPTION_DROP = new Set(['SCRIPT', 'STYLE', 'TEMPLATE', 'IFRAME', 'OBJECT', 'EMBED', 'NOSCRIPT', 'SVG', 'MATH']);
-        function sanitizeDescription(raw) {
-            const doc = new DOMParser().parseFromString(String(raw), 'text/html');
-            const out = document.createElement('div');
-            (function copy(src, dest) {
-                for (const node of Array.from(src.childNodes)) {
-                    if (node.nodeType === Node.TEXT_NODE) {
-                        dest.appendChild(document.createTextNode(node.textContent));
-                    } else if (node.nodeType === Node.ELEMENT_NODE) {
-                        if (DESCRIPTION_TAGS.has(node.tagName)) {
-                            const el = document.createElement(node.tagName.toLowerCase());
-                            copy(node, el);
-                            dest.appendChild(el);
-                        } else if (!DESCRIPTION_DROP.has(node.tagName)) {
-                            copy(node, dest);
-                        }
-                    }
-                }
-            })(doc.body, out);
-            return out.innerHTML;
-        }
-
-        function formatBytes(bytes) {
-            if (!bytes) return '0 B';
-            const k = 1024;
-            const sizes = ['B', 'KB', 'MB', 'GB'];
-            const i = Math.floor(Math.log(bytes) / Math.log(k));
-            return (bytes / Math.pow(k, i)).toFixed(1) + ' ' + sizes[i];
-        }
-    </script>
-</body>
-</html>'''
+    """The management web UI page, ``server/templates/index.html``.
+
+    Its script and styles are static files, ``/static/app.js`` and
+    ``/static/app.css`` (from ``server/static/``), and the page has no inline
+    script, event handler or style attribute, so :data:`SPA_CSP` can forbid
+    all inline code. Until Wave 2 this was a 2,400-line string in this module.
+    """
+    return (_SERVER_DIR / "templates" / "index.html").read_text(encoding="utf-8")

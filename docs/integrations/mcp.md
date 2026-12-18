@@ -12,12 +12,22 @@ It requires the `mcp` extra: `pip install -e ".[mcp]"`.
 ## Starting the server
 
 ```bash
-book-memex mcp-serve /path/to/library
-book-memex mcp-serve          # uses library.default_path from the config
+book-memex mcp /path/to/library
+book-memex mcp                # uses library.default_path from the config
 ```
+
+`mcp-serve` is the older name of the same command and still works.
 
 The server speaks MCP over **stdio**. Log output goes to stderr so stdout stays a
 clean JSON-RPC channel.
+
+The path must be an existing library: the command refuses any other path
+rather than creating an empty library there. If the library needs a schema
+migration, the server refuses to start and says so on stderr. Run
+`book-memex lib migrate <library>` after an upgrade, before any client starts
+the server: it copies `library.db` to `<library>/backups/` and then migrates.
+Copying a multi-GB library takes minutes, longer than an MCP client waits for
+a server to start.
 
 ## Client configuration
 
@@ -28,7 +38,7 @@ Claude Code (`~/.claude.json` or a project-level `.mcp.json`):
   "mcpServers": {
     "book-memex": {
       "command": "book-memex",
-      "args": ["mcp-serve", "/path/to/library"]
+      "args": ["mcp", "/path/to/library"]
     }
   }
 }

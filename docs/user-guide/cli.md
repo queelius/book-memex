@@ -29,7 +29,7 @@ book-memex --install-completion
 | `book-memex about` | Show a summary of features and commands. |
 | `book-memex config [OPTIONS]` | View or edit configuration (see [Configuration](../getting-started/configuration.md)). |
 | `book-memex serve [LIBRARY_PATH]` | Start the web server and browser reader (see [Web Server](server.md)). |
-| `book-memex mcp-serve [LIBRARY_PATH]` | Start the MCP server over stdio (see [MCP Server](../integrations/mcp.md)). |
+| `book-memex mcp [LIBRARY_PATH]` | Start the MCP server over stdio (see [MCP Server](../integrations/mcp.md)). `mcp-serve` is the old name and still works. |
 | `book-memex extract BOOK_ID -L LIB` | Run the per-segment content extractor on one book's primary file. |
 | `book-memex reindex-content (--book ID or --all) -L LIB` | Re-extract segment content (`book_content` / `book_content_fts`). |
 | `book-memex reindex-metadata (--book ID or --all) -L LIB` | Rebuild the `books_fts` metadata index (title/description). |
@@ -41,7 +41,7 @@ book-memex --install-completion
 | Command | Purpose |
 |---------|---------|
 | `lib init LIBRARY_PATH` | Create a new library (`library.db`, `files/`, `covers/`). |
-| `lib migrate [LIBRARY_PATH]` | Apply pending schema migrations. `--check` lists pending ones, `--version` shows the schema version. |
+| `lib migrate [LIBRARY_PATH]` | Snapshot `library.db` to `<library>/backups/`, then apply pending schema migrations. `--check` lists pending ones, `--version` shows the schema version, `--no-backup` skips the snapshot. |
 | `lib backup [LIBRARY_PATH] -o FILE` | Write a `.tar.gz` or `.zip` backup. `--db-only` skips book files, `--no-covers` skips covers. |
 | `lib restore BACKUP_FILE LIBRARY_PATH` | Restore a backup. The archive is extracted next to the target and its database checked before anything changes. `--force` replaces an existing library, which is kept as `<name>.bak-<timestamp>`. |
 | `lib check [LIBRARY_PATH]` | Report missing files, orphan files, and books without files. `--verify-hashes` re-hashes every file and reports mismatches; `--fix` removes orphan DB entries; `--identity` reports books whose stored `unique_id` no longer matches the canonical generator and books that older imports may have merged. |
@@ -56,7 +56,7 @@ book-memex lib check ~/my-library --identity
 
 | Command | Purpose |
 |---------|---------|
-| `import add FILE_PATH [LIBRARY_PATH]` | Import one ebook. `--title`, `--authors` (comma-separated), `--subjects`, `--language`, `--no-text`, `--no-cover`, `--no-auto-metadata`. |
+| `import add FILE_PATH [LIBRARY_PATH]` | Import one ebook. `--title`, `--authors` (comma-separated), `--subjects`, `--language` (overrides the language read from the file; `en` only when the file has none), `--no-text`, `--no-cover`, `--no-auto-metadata`. |
 | `import folder FOLDER_PATH [LIBRARY_PATH]` | Batch import. `--no-recursive`, `--extensions pdf,epub,...`, `--limit`, `--dry-run`, `--no-resume`, `--log-failures FILE`, `--no-text`, `--no-cover`. |
 | `import calibre CALIBRE_PATH LIBRARY_PATH` | Import a Calibre library (reads `metadata.opf`). `--limit`. |
 | `import opds OPDS_URL [LIBRARY_PATH]` | Import from an OPDS catalog feed. `--limit/-n`. |
@@ -80,7 +80,7 @@ All export commands take `LIBRARY_PATH OUTPUT` (both required).
 | `export csv LIB OUT` | CSV metadata. `--view`. |
 | `export goodreads LIB OUT` | Goodreads-importable CSV. `--view`. |
 | `export calibre LIB OUT` | Calibre-compatible CSV. `--view`. |
-| `export echo LIB OUT_DIR` | ECHO-style durable archive directory. `--view` (never includes `library.db`), `--no-db`, `--owner`. |
+| `export echo LIB OUT_DIR` | ECHO-style durable archive directory; a publication by default. `--db` adds `library.db` as a private recovery snapshot (never with `--view`), `--owner`. |
 
 See [Import/Export](import-export.md) for details.
 
@@ -174,7 +174,7 @@ Views take the library with `--library` / `-L` (or the configured default).
 | `query search QUERY [LIB]` | Full-text + field search (see [Search](search.md)). `--limit/-n`, `--offset`. |
 | `query list [LIB]` | List books. `--author`, `--subject`, `--language`, `--favorite`, `--status`, `--view`, `--limit`, `--offset`; `--archived` lists only archived books. |
 | `query stats [LIB]` | Book, author, language, format, and reading-progress counts. |
-| `query sql QUERY [LIB]` | Run a `SELECT` on a read-only connection (FTS tables such as `books_fts` included). `--format table/json/csv`; `--limit` caps the rows (default 1000) and warns on stderr when rows are cut off. |
+| `query sql QUERY [LIB]` | Run a read-only query (`SELECT`, `WITH` including `WITH RECURSIVE`, `VALUES`, or a read `PRAGMA` such as `table_info`) on a read-only connection; FTS tables such as `books_fts` included. `--format table/json/csv`; `--limit` caps the rows (default 1000) and `--timeout` the seconds (default 30); either warns on stderr when it cuts the output short. |
 
 ```bash
 book-memex query search "title:Python rating:>=4" ~/my-library

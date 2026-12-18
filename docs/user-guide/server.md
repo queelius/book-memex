@@ -55,6 +55,15 @@ The server also guards against other web pages in your browser:
   `localhost:3000`. Requests without `Origin` (curl, scripts, e-reader apps)
   and every GET, including the OPDS feeds, pass.
 - There is no CORS: pages from other origins cannot read API responses.
+- The web UI (`/`) and the reader (`/read/...`) send a Content-Security-Policy
+  that runs scripts only from the server itself and never inline script, so
+  markup smuggled into a title or description cannot run. The web UI also
+  forbids inline styles; the reader allows them, because EPUB chapters carry
+  their own. The pages' code lives in `book_memex/server/static/`.
+
+Blocking work (imports, text extraction, exports) runs in worker threads, so
+one long upload no longer stalls the rest of the server, and each request gets
+its own database session, released when the request ends.
 
 ## Browser reader
 
@@ -112,6 +121,14 @@ curl -X PATCH http://127.0.0.1:8000/api/books/42 \
 ```bash
 curl -X POST http://127.0.0.1:8000/api/books/import -F "file=@book.pdf"
 ```
+
+A single-book import returns the book with an `import_outcome`: `imported`
+(a new book), `added_format` (a new file for a book already in the library),
+`duplicate` (the same file was already there; nothing changed) or
+`archived_duplicate` (it matches an archived book, which stays archived). The
+folder and OPDS imports return counts of `imported`, `duplicates`, `archived`
+and `failed`, plus one entry per book. The web UI reports these outcomes
+instead of calling every result an import.
 
 ### Content search
 

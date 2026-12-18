@@ -27,7 +27,7 @@ opens in 2050.
 from __future__ import annotations
 
 import io
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator
 
@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 
 from ..db.models import Book, Marginalia, ReadingSession
 from .projection import active_books_of, scope_for, session_is_active
+from .timestamps import utc_z
 
 
 __all__ = ["export_arkiv", "ArkivExporter", "SCHEMA", "MEMBER"]
@@ -122,10 +123,8 @@ SCHEMA: Dict[str, Any] = {
 
 
 def _iso(dt: datetime | None) -> str | None:
-    """Return ISO 8601 string or None."""
-    if dt is None:
-        return None
-    return dt.isoformat()
+    """Canonical UTC form (C17): ``YYYY-MM-DDTHH:MM:SS.ffffffZ``, or None."""
+    return utc_z(dt)
 
 
 # ---------------------------------------------------------------------------
@@ -148,7 +147,7 @@ def _schema_yaml_bytes(counts: Dict[str, int]) -> bytes:
     """Render schema.yaml with field docs + live counts."""
     doc = {
         "scheme": SCHEMA["scheme"],
-        "exported_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(),
+        "exported_at": utc_z(datetime.now(timezone.utc)),
         "counts": counts,
         "kinds": SCHEMA["kinds"],
     }
@@ -168,7 +167,7 @@ def _readme_bytes(counts: Dict[str, int]) -> bytes:
     except PackageNotFoundError:
         version = "unknown"
 
-    today = date.today().isoformat()
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     n_book = counts.get("book", 0)
     n_marg = counts.get("marginalia", 0)
     n_read = counts.get("reading", 0)

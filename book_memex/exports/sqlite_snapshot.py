@@ -9,6 +9,7 @@ backup``, ``export echo``) goes through :func:`snapshot_sqlite`.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
@@ -20,6 +21,13 @@ def snapshot_sqlite(src: Path, dest: Path, *, timeout: float = 30.0) -> Path:
 
     ``dest`` must not exist. The copy uses ``journal_mode=DELETE`` so it is a
     single self-contained file with no ``-wal``/``-shm`` sidecars.
+
+    The copy is written to ``<dest>.partial`` and renamed to ``dest`` only
+    when it is complete, so ``dest`` never names a half-written file. On any
+    failure, including ``KeyboardInterrupt``, the partial file and its journal
+    are removed. A process killed outright (SIGKILL) can still leave a
+    ``.partial`` file, which no reader mistakes for a snapshot (book-B
+    review B-R2).
     """
     src = Path(src)
     dest = Path(dest)
@@ -28,17 +36,29 @@ def snapshot_sqlite(src: Path, dest: Path, *, timeout: float = 30.0) -> Path:
     if dest.exists():
         raise FileExistsError(f"snapshot target already exists: {dest}")
     dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_name(dest.name + ".partial")
+    leftovers = (partial, partial.with_name(partial.name + "-journal"))
+    for stale in leftovers:
+        stale.unlink(missing_ok=True)
 
-    source = sqlite3.connect(str(src), timeout=timeout)
     try:
-        target = sqlite3.connect(str(dest))
+        source = sqlite3.connect(str(src), timeout=timeout)
         try:
-            source.backup(target)
-            target.execute("PRAGMA journal_mode=DELETE")
+            target = sqlite3.connect(str(partial))
+            try:
+                source.backup(target)
+                target.execute("PRAGMA journal_mode=DELETE")
+            finally:
+                target.close()
         finally:
-            target.close()
-    finally:
-        source.close()
+            source.close()
+        if dest.exists():
+            raise FileExistsError(f"snapshot target already exists: {dest}")
+        os.replace(partial, dest)
+    except BaseException:
+        for stale in leftovers:
+            stale.unlink(missing_ok=True)
+        raise
     return dest
 
 

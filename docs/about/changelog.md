@@ -32,6 +32,70 @@ many of those commands have since been renamed or removed (see the
   marginalia, reading, and content-search tools.
 - `serve` binds loopback by default and requires `--allow-remote` otherwise.
 
+### December 2026 audit (structure and performance)
+
+- `book-memex mcp` starts the MCP server; `mcp-serve` stays as an alias.
+- Commands other than `lib init` and the imports refuse a path that is not a
+  library instead of creating one. Before any migration, `library.db` is
+  copied to `<library>/backups/` (`lib migrate --no-backup` skips it); the
+  copy is atomic. `serve` and `mcp` refuse a library with a pending migration
+  and name `lib migrate`, instead of copying and migrating inside a client's
+  startup. A library left with a hot journal by a crash opens normally.
+- A `--sql` view gets 5 seconds through the web API; the CLI runs it to
+  completion. `export html` reports a view it leaves out on stderr.
+- `export echo` no longer includes `library.db` by default; `--db` adds it
+  as a private recovery snapshot, and the bundle README names its profile.
+- Views compile to one SQL query, and listings and exports load books in
+  batches. On 5,000 synthetic books: `/api/books` 55 to 30 ms warm (156 to
+  16 statements), the top-rated view 634 to 40 ms (1,783 to 11 statements),
+  `export html` 8.9 to 2.6 s (25,727 to 675).
+- `book-memex --help` starts in about a quarter of a second (was about one
+  second), because the package no longer imports SQLAlchemy at import time.
+- `query sql` accepts `WITH` (including `RECURSIVE`), `VALUES` and read
+  `PRAGMA`s, and has `--timeout`.
+- The web UI moved out of `server.py` into `server/templates` and
+  `server/static`. The web UI and the reader send a Content-Security-Policy
+  with no inline script.
+- Blocking REST and OPDS handlers run in worker threads with one database
+  session per request (30 concurrent requests used to exhaust the connection
+  pool for 30 seconds).
+- REST imports report whether each file was imported, added a format, or was
+  a duplicate. `import add` keeps the language read from the file unless
+  `--language` is given.
+- Remote OPDS feeds that declare a DTD, or exceed 16 MiB, are refused.
+- Exported times are UTC in one form, `YYYY-MM-DDTHH:MM:SS.ffffffZ`.
+- `pyproject.toml` is the only packaging file (`setup.py`,
+  `requirements-core.txt` and `environment.yml` were removed). Core
+  dependencies gain `arkiv>=0.4.2` and `httpx`; `jinja2` moved to the
+  `server` extra.
+
+### Removed
+
+Seven exporter modules and their templates had no caller (no CLI command,
+REST route, service or test reached them). They were deleted in December 2026.
+To recover one, read it from the last commit that had it:
+
+```bash
+git show 87221429fd8b22119bbd99c2b190c099eff265c0:book_memex/exports/<file>
+```
+
+| File | What it was |
+|------|-------------|
+| `exports/hugo.py` | Hugo content export (wrapper over `jinja_export`) |
+| `exports/jinja_export.py` | Jinja2 Hugo exporter |
+| `exports/templates/hugo/{book,index,library}.md` | its templates |
+| `exports/multi_facet_export.py` | multi-facet HTML browser |
+| `exports/templates/multi_facet_index.html` | its template |
+| `exports/symlink_dag.py` | tag-hierarchy symlink tree with an HTML index |
+| `exports/templates/advanced_index.html` | its template |
+| `exports/base_exporter.py` | shared ABC for the multi-facet exporter |
+| `exports/html_utils.py` | sanitizers used only by the two above |
+| `exports/zip.py` | zip of a legacy JSON library directory |
+
+`lib backup` (`.tar.gz` / `.zip`) and `export arkiv` (directory, `.zip`,
+`.tar.gz`) cover the archive use; `export html` and `export html-app` cover the
+browsable one.
+
 ## v0.5.1 (2026-03-13)
 
 - Code quality fixes for the MCP module.

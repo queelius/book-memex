@@ -14,6 +14,7 @@ Grammar:
               | {union: [selector, ...]}
               | {intersect: [selector, ...]}
               | {difference: [selector, selector]}
+              | {sql: "SELECT id FROM books WHERE ..."}
 
     predicate := {field: value}
                | {field: {op: value}}
@@ -29,21 +30,34 @@ Grammar:
               | {by: field, desc: bool}
               | {custom: [int, ...]}
               | {then: [ordering, ...]}
+
+Evaluation compiles a definition to SQL (book-B-P2): the selector becomes one
+boolean expression over ``books`` (set operations as ``OR`` / ``AND`` /
+``AND NOT`` of never-NULL terms), the ordering becomes ``ORDER BY`` keys, and
+``LIMIT``/``OFFSET`` and ``COUNT(*)`` run in SQLite. Only the books on the
+requested page are loaded, with their relationships fetched in a few
+``selectin`` queries. Transform overrides are folded into a per-book dict and
+applied to the loaded page (and into ``CASE`` keys when they affect order).
+Ties in any ordering are broken by book id, so results are deterministic.
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 from datetime import datetime, timezone
+import json
 import logging
-import operator as _op
-import sqlite3
 from pathlib import Path
 
 from sqlalchemy.orm import Session
-from sqlalchemy import and_, or_
+from sqlalchemy import (
+    and_, or_, not_, true, false, select, exists, func, case,
+)
 
-from ..db.models import Book, Author, Subject, Tag, File, PersonalMetadata, View
-from ..mcp.sql_executor import readonly_uri
+from ..eager import BOOK_LOAD_OPTIONS
+from ..db.models import (
+    Book, Author, Subject, Tag, File, PersonalMetadata, View,
+    book_authors, book_subjects, book_tags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -105,400 +119,243 @@ class ViewEvaluator:
     """
     Evaluates view definitions against a library.
 
-    The evaluator implements a small interpreter for the Views DSL,
-    following the structure:
-        evaluate(view) = order(transform(select(library)))
-
-    Each stage is a pure function operating on sets of books.
+    ``evaluate(view) = order(transform(select(library)))``, compiled to SQL:
+    see the module docstring. ``evaluate`` returns the whole ordered list;
+    ``evaluate_page`` returns one page plus the total, which is what the REST
+    API and the exporters need.
     """
 
     # Maximum depth for view references to prevent stack overflow
     MAX_VIEW_DEPTH = 20
 
-    # Operator map: DSL key → Python operator function
+    # Comparison operators: DSL key -> SQL operator method name.
     _COMPARISON_OPS = {
-        'gte': _op.ge,
-        'gt': _op.gt,
-        'lte': _op.le,
-        'lt': _op.lt,
-        'eq': _op.eq,
-        'ne': _op.ne,
+        'gte': '__ge__',
+        'gt': '__gt__',
+        'lte': '__le__',
+        'lt': '__lt__',
+        'eq': '__eq__',
+        'ne': '__ne__',
     }
 
-    def __init__(self, session: Session):
+    # Row cap for the {sql: ...} selector, which must return every matching
+    # id (the result is a set of books, not a page).
+    SQL_SELECTOR_MAX_ROWS = 10_000_000
+    # Wall-clock bound for the {sql: ...} selector where a caller asks for one:
+    # the REST API passes this (contract C12 default). Local CLI commands and
+    # exports run without a deadline, as before (review B-R6).
+    SQL_SELECTOR_DEADLINE_S = 5.0
+
+    # Eager loads for the books a caller receives (REST rows, exporters).
+    EAGER_OPTIONS = BOOK_LOAD_OPTIONS
+
+    def __init__(self, session: Session, *, sql_deadline_s: Optional[float] = None):
+        """``sql_deadline_s`` bounds each ``{sql: ...}`` selector's wall-clock
+        time; ``None`` (the default) runs it to completion."""
         self.session = session
-        self._view_cache: Dict[str, View] = {}
+        self.sql_deadline_s = sql_deadline_s
+        self._view_cache: Dict[str, Optional[View]] = {}
         self._evaluating_views: Set[str] = set()  # Cycle detection
+
+    # =========================================================================
+    # Public API
+    # =========================================================================
 
     def evaluate(
         self,
         definition: Dict[str, Any],
         view_name: Optional[str] = None
     ) -> List[TransformedBook]:
-        """
-        Evaluate a view definition and return transformed books.
+        """Evaluate a view definition and return every transformed book, in order."""
+        books, _total = self.evaluate_page(definition, view_name=view_name)
+        return books
 
-        Args:
-            definition: View definition dict with select/transform/order
-            view_name: Optional name for error messages
+    def evaluate_page(
+        self,
+        definition: Dict[str, Any],
+        *,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        view_name: Optional[str] = None,
+    ) -> Tuple[List[TransformedBook], int]:
+        """One page of a view: ``(transformed books, total matching)``.
 
-        Returns:
-            List of TransformedBook in order
+        ``limit=None`` returns everything from ``offset`` on.
         """
+        compiled = self._compile(definition, view_name)
+        total = self._count_compiled(compiled)
+        return self._page_compiled(compiled, limit=limit, offset=offset), total
+
+    def _compile(self, definition: Dict[str, Any], view_name: Optional[str]):
+        """``(where, overrides, order)`` for a definition. A ``{sql: ...}``
+        selector runs here, once, so count and page share its result."""
         context = view_name or '<anonymous>'
+        where = self._where(definition, context)
+        overrides = self._collect_overrides(definition.get('transform', 'identity'), context, 0)
+        order = self._order_keys(definition.get('order', {'by': 'title'}), overrides, context)
+        return where, overrides, order
 
-        # Stage 1: Select - determine which books
-        selector = definition.get('select', 'all')
-        book_set = self._evaluate_selector(selector, context)
+    def _count_compiled(self, compiled) -> int:
+        where, _overrides, _order = compiled
+        return self.session.execute(
+            select(func.count()).select_from(Book).where(where)
+        ).scalar_one()
 
-        # Stage 2: Transform - apply overrides
-        transform = definition.get('transform', 'identity')
-        transformed = self._evaluate_transform(transform, book_set, context)
+    def _page_compiled(
+        self, compiled, *, limit: Optional[int], offset: int,
+    ) -> List[TransformedBook]:
+        where, overrides, order = compiled
+        self._ensure_functions()
+        stmt = select(Book).where(where).order_by(*order, Book.id).options(*self.EAGER_OPTIONS)
+        if offset:
+            stmt = stmt.offset(offset)
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        elif offset:
+            stmt = stmt.limit(-1)
+        books = self.session.execute(stmt).scalars().all()
+        return [self._transformed(book, overrides) for book in books]
 
-        # Stage 3: Order - sort the results
-        ordering = definition.get('order', {'by': 'title'})
-        ordered = self._evaluate_ordering(ordering, transformed, context)
-
-        return ordered
+    def evaluate_ids(
+        self,
+        definition: Dict[str, Any],
+        view_name: Optional[str] = None,
+    ) -> List[int]:
+        """The ordered book ids of a view, without loading any book."""
+        context = view_name or '<anonymous>'
+        where = self._where(definition, context)
+        overrides = self._collect_overrides(definition.get('transform', 'identity'), context, 0)
+        order = self._order_keys(definition.get('order', {'by': 'title'}), overrides, context)
+        self._ensure_functions()
+        rows = self.session.execute(select(Book.id).where(where).order_by(*order, Book.id))
+        return [r[0] for r in rows]
 
     def evaluate_view(self, view_name: str) -> List[TransformedBook]:
-        """
-        Evaluate a named view from the database.
+        """Evaluate a named view from the database (refreshes its cached count)."""
+        books, _total = self.evaluate_view_page(view_name)
+        return books
 
-        Args:
-            view_name: Name of the view
-
-        Returns:
-            List of TransformedBook in order
-
-        Raises:
-            ValueError: If view not found
-        """
+    def evaluate_view_page(
+        self, view_name: str, *, limit: Optional[int] = None, offset: int = 0,
+    ) -> Tuple[List[TransformedBook], int]:
+        """One page of a named view; refreshes the view's cached count."""
         view = self._get_view(view_name)
         if not view:
             raise ValueError(f"View '{view_name}' not found")
 
-        result = self.evaluate(view.definition, view_name)
-
-        # Update cached count
-        view.cached_count = len(result)
+        compiled = self._compile(view.definition, view_name)
+        total = self._count_compiled(compiled)
+        # Store the count and commit *before* loading the page: a commit
+        # expires every loaded object, and the eager-loaded books would then
+        # reload one by one in the serializer (about 10 statements per row;
+        # review B-R4).
+        view.cached_count = total
         view.cached_at = datetime.now(timezone.utc)
         self.session.commit()
-
-        return result
+        return self._page_compiled(compiled, limit=limit, offset=offset), total
 
     def count(self, definition: Dict[str, Any]) -> int:
-        """Count books matching a view definition without full evaluation."""
-        selector = definition.get('select', 'all')
-        book_set = self._evaluate_selector(selector, '<count>')
-        return len(book_set)
+        """Count books matching a view definition (one ``COUNT(*)`` query)."""
+        where = self._where(definition, '<count>')
+        return self.session.execute(
+            select(func.count()).select_from(Book).where(where)
+        ).scalar_one()
+
+    def _ensure_functions(self) -> None:
+        """Register ``bm_casefold`` (used by ORDER BY keys) on this session's
+        connection, and on every future connection of its engine."""
+        _install_functions(self.session.get_bind())
+        _register_sql_functions(self.session.connection().connection.driver_connection)
 
     # =========================================================================
-    # Selector Evaluation
+    # Selector compilation
     # =========================================================================
 
-    def _books(self):
-        """Base query over active books.
+    def _where(self, definition: Dict[str, Any], context: str):
+        """WHERE clause for the books a definition selects (active books only).
 
         Soft-deleted (archived) books never appear in a view (workspace C1):
         views drive `--view` exports, `/api/views/*/books` and the HTML export
-        sidebar, so every selector starts from this query (book-B-B6).
+        sidebar (book-B-B6).
         """
-        return self.session.query(Book).filter(Book.archived_at.is_(None))
+        if not isinstance(definition, dict):
+            raise ValueError(f"Invalid view definition in {context}: {definition!r}")
+        selector = definition.get('select', 'all')
+        return and_(Book.archived_at.is_(None), self._selector_clause(selector, context))
 
-    def _evaluate_selector(
-        self,
-        selector: Union[str, Dict[str, Any]],
-        context: str
-    ) -> Set[Book]:
-        """Evaluate a selector and return a set of books."""
-
-        # Primitive: all
+    def _selector_clause(self, selector: Union[str, Dict[str, Any]], context: str):
+        """A boolean expression over ``books`` that is never NULL."""
         if selector == 'all':
-            return set(self._books().all())
-
-        # Primitive: none
+            return true()
         if selector == 'none':
-            return set()
-
+            return false()
         if not isinstance(selector, dict):
             raise ValueError(f"Invalid selector in {context}: {selector}")
 
-        # Primitive: filter
         if 'filter' in selector:
-            return self._evaluate_filter(selector['filter'], context)
+            return self._predicate_clause(selector['filter'], context)
 
-        # Primitive: ids
         if 'ids' in selector:
             ids = selector['ids']
             if not isinstance(ids, list):
                 raise ValueError(f"'ids' must be a list in {context}")
-            books = self._books().filter(Book.id.in_(ids)).all()
-            return set(books)
+            return self._id_in(ids)
 
-        # Primitive: single id
         if 'id' in selector:
-            book = self.session.get(Book, selector['id'])
-            return {book} if book is not None and book.archived_at is None else set()
+            return Book.id == selector['id']
 
-        # Abstraction: view reference
         if 'view' in selector:
-            view_name = selector['view']
-            return self._evaluate_view_reference(view_name, context)
+            return self._view_reference_clause(selector['view'], context)
 
-        # Combination: union
         if 'union' in selector:
             selectors = selector['union']
             if not isinstance(selectors, list):
                 raise ValueError(f"'union' must be a list in {context}")
-            result = set()
-            for sel in selectors:
-                result = result.union(self._evaluate_selector(sel, context))
-            return result
+            if not selectors:
+                return false()
+            return or_(*(self._selector_clause(sel, context) for sel in selectors))
 
-        # Combination: intersect
         if 'intersect' in selector:
             selectors = selector['intersect']
             if not isinstance(selectors, list) or len(selectors) < 2:
                 raise ValueError(f"'intersect' must be a list of 2+ selectors in {context}")
-            result = self._evaluate_selector(selectors[0], context)
-            for sel in selectors[1:]:
-                result = result.intersection(self._evaluate_selector(sel, context))
-            return result
+            return and_(*(self._selector_clause(sel, context) for sel in selectors))
 
-        # Combination: difference
         if 'difference' in selector:
             selectors = selector['difference']
             if not isinstance(selectors, list) or len(selectors) != 2:
                 raise ValueError(f"'difference' must be a list of exactly 2 selectors in {context}")
-            a = self._evaluate_selector(selectors[0], context)
-            b = self._evaluate_selector(selectors[1], context)
-            return a - b
+            a = self._selector_clause(selectors[0], context)
+            b = self._selector_clause(selectors[1], context)
+            return and_(a, not_(b))
 
-        # Primitive: sql - execute raw SQL to get book IDs
         if 'sql' in selector:
-            return self._evaluate_sql_selector(selector['sql'], context)
+            return self._id_in(self._sql_selector_ids(selector['sql'], context))
 
         raise ValueError(f"Unknown selector type in {context}: {list(selector.keys())}")
 
-    # Authorizer constants — resolved once at class load, not per callback invocation.
-    _AUTHORIZER_ALLOWED = frozenset({
-        sqlite3.SQLITE_SELECT,
-        sqlite3.SQLITE_READ,
-        sqlite3.SQLITE_FUNCTION,
-    })
-
     @staticmethod
-    def _sqlite_authorizer(action, arg1, arg2, db_name, trigger_name):
-        """SQLite authorizer callback that only allows read operations."""
-        if action in ViewEvaluator._AUTHORIZER_ALLOWED:
-            return sqlite3.SQLITE_OK
-        return sqlite3.SQLITE_DENY
+    def _id_in(ids: List[Any]):
+        """``books.id IN (...)`` for any number of ids, as one JSON parameter.
 
-    def _evaluate_sql_selector(self, sql_query: str, context: str) -> Set[Book]:
+        A plain ``IN`` would bind one SQLite variable per id; ``json_each``
+        keeps the statement the same size however many ids there are.
         """
-        Evaluate a raw SQL selector to get book IDs.
-
-        The SQL query must return book IDs in the first column. Only SELECT
-        queries are allowed, enforced via three layers of defense:
-        1. Prefix check (must start with SELECT)
-        2. Read-only connection mode (SQLite URI)
-        3. SQLite authorizer callback (whitelist of allowed operations)
-
-        Args:
-            sql_query: SQL query that returns book IDs
-            context: Context for error messages
-
-        Returns:
-            Set of Book objects matching the IDs
-
-        Examples:
-            {sql: "SELECT id FROM books WHERE language = 'en'"}
-            {sql: "SELECT book_id FROM book_subjects WHERE subject_id = 1"}
-        """
-        # Layer 1: Basic prefix check
-        query_stripped = sql_query.strip().upper()
-        if not query_stripped.startswith('SELECT'):
-            raise ValueError(f"SQL selector must be a SELECT query in {context}")
-
-        # Reject multiple statements (naive check — does not parse string literals,
-        # but the authorizer in Layer 3 provides the real defense)
-        stripped = sql_query.strip().rstrip(';').strip()
-        if ';' in stripped:
-            raise ValueError(f"SQL selector must be a single statement in {context}")
-
-        # Get the database path from the session
-        engine = self.session.get_bind()
-        db_path = engine.url.database
-
-        try:
-            # Layer 2: Open connection in read-only mode. The URI is built
-            # from the path, never formatted into a string: '#', '?' or '%'
-            # in the library path would otherwise drop ?mode=ro or open a
-            # different file (audit 2026-12-17, book-A-M1).
-            conn = sqlite3.connect(readonly_uri(Path(db_path)), uri=True)
-            # Layer 3: Set authorizer to only allow SELECT/READ operations
-            conn.set_authorizer(self._sqlite_authorizer)
+        clean = []
+        for value in ids:
+            if isinstance(value, bool) or value is None:
+                continue
             try:
-                cursor = conn.cursor()
-                cursor.execute(sql_query)
-                rows = cursor.fetchall()
-            finally:
-                conn.close()
+                clean.append(int(value))
+            except (TypeError, ValueError):
+                continue
+        if not clean:
+            return false()
+        rows = func.json_each(json.dumps(clean)).table_valued('value')
+        return Book.id.in_(select(rows.c.value))
 
-            # Extract book IDs from the first column
-            book_ids = [row[0] for row in rows if row[0] is not None]
-
-            if not book_ids:
-                return set()
-
-            # Fetch books by ID (active books only)
-            books = self._books().filter(Book.id.in_(book_ids)).all()
-            return set(books)
-
-        except sqlite3.Error as e:
-            raise ValueError(f"SQL error in {context}: {e}")
-
-    def _evaluate_filter(
-        self,
-        predicate: Dict[str, Any],
-        context: str
-    ) -> Set[Book]:
-        """Evaluate a filter predicate and return matching books."""
-
-        # Boolean combinators
-        if 'and' in predicate:
-            predicates = predicate['and']
-            result = self._evaluate_filter(predicates[0], context)
-            for pred in predicates[1:]:
-                result = result.intersection(self._evaluate_filter(pred, context))
-            return result
-
-        if 'or' in predicate:
-            predicates = predicate['or']
-            result = set()
-            for pred in predicates:
-                result = result.union(self._evaluate_filter(pred, context))
-            return result
-
-        if 'not' in predicate:
-            all_books = set(self._books().all())
-            excluded = self._evaluate_filter(predicate['not'], context)
-            return all_books - excluded
-
-        # Field predicates
-        query = self._books()
-        query = self._apply_field_predicates(query, predicate, context)
-        return set(query.all())
-
-    def _apply_field_predicates(
-        self,
-        query,
-        predicate: Dict[str, Any],
-        context: str
-    ):
-        """Apply field predicates to a query."""
-
-        for field, value in predicate.items():
-            query = self._apply_single_predicate(query, field, value, context)
-
-        return query
-
-    def _apply_single_predicate(self, query, field: str, value: Any, context: str):
-        """Apply a single field predicate to a query."""
-
-        # Handle comparison operators
-        if isinstance(value, dict):
-            return self._apply_comparison(query, field, value, context)
-
-        # Simple equality checks
-        if field == 'subject':
-            query = query.join(Book.subjects).filter(Subject.name.ilike(f"%{value}%"))
-        elif field == 'author':
-            query = query.join(Book.authors).filter(Author.name.ilike(f"%{value}%"))
-        elif field == 'tag':
-            query = query.join(Book.tags).filter(Tag.path.ilike(f"%{value}%"))
-        elif field == 'language':
-            query = query.filter(Book.language == value)
-        elif field == 'title':
-            query = query.filter(Book.title.ilike(f"%{value}%"))
-        elif field == 'publisher':
-            query = query.filter(Book.publisher.ilike(f"%{value}%"))
-        elif field == 'series':
-            query = query.filter(Book.series.ilike(f"%{value}%"))
-        elif field == 'format':
-            query = query.join(Book.files).filter(File.format.ilike(f"%{value}%"))
-        elif field == 'favorite':
-            if value:
-                query = query.join(Book.personal).filter(PersonalMetadata.favorite == True)
-            else:
-                query = query.outerjoin(Book.personal).filter(
-                    or_(PersonalMetadata.favorite == False, PersonalMetadata.favorite.is_(None))
-                )
-        elif field == 'reading_status' or field == 'status':
-            query = query.join(Book.personal).filter(PersonalMetadata.reading_status == value)
-        elif field == 'rating':
-            query = query.join(Book.personal).filter(PersonalMetadata.rating == value)
-        elif field == 'year':
-            year_str = str(value)
-            query = query.filter(Book.publication_date.like(f"{year_str}%"))
-        else:
-            logger.warning(f"Unknown filter field '{field}' in {context}")
-
-        return query
-
-    def _apply_comparison(self, query, field: str, comparison: Dict[str, Any], context: str):
-        """Apply a comparison operator to a query."""
-
-        # Special-case operators that don't fit the generic column-op-value pattern
-        if 'contains' in comparison:
-            return self._apply_single_predicate(query, field, comparison['contains'], context)
-
-        if 'in' in comparison:
-            vals = comparison['in']
-            if field == 'language':
-                query = query.filter(Book.language.in_(vals))
-            elif field == 'id':
-                query = query.filter(Book.id.in_(vals))
-            return query
-
-        if 'between' in comparison:
-            low, high = comparison['between']
-            if field == 'rating':
-                query = query.join(Book.personal).filter(
-                    and_(PersonalMetadata.rating >= low, PersonalMetadata.rating <= high)
-                )
-            elif field == 'year':
-                query = query.filter(
-                    and_(Book.publication_date >= str(low), Book.publication_date <= str(high))
-                )
-            return query
-
-        # Generic comparison: look up the operator key and its function
-        op_key = next((k for k in self._COMPARISON_OPS if k in comparison), None)
-        if op_key is None:
-            raise ValueError(f"Unknown comparison operator in {context}: {comparison}")
-
-        op_fn = self._COMPARISON_OPS[op_key]
-        val = comparison[op_key]
-
-        # Field → (column, needs_join, value_transform)
-        if field == 'rating':
-            query = query.join(Book.personal)
-            column = PersonalMetadata.rating
-        elif field == 'year':
-            column = Book.publication_date
-            val = str(val)
-        elif field == 'pages':
-            column = Book.page_count
-        else:
-            return query
-
-        query = query.filter(op_fn(column, val))
-        return query
-
-    def _evaluate_view_reference(self, view_name: str, context: str) -> Set[Book]:
-        """Evaluate a view reference by name, with cycle detection."""
+    def _view_reference_clause(self, view_name: str, context: str):
+        """Selector of a named view, with cycle detection."""
         if view_name in self._evaluating_views:
             chain = context + f"→{view_name}"
             raise ValueError(f"Circular view reference detected: {chain}")
@@ -512,11 +369,10 @@ class ViewEvaluator:
         if not view:
             raise ValueError(f"Referenced view '{view_name}' not found in {context}")
 
-        # Track this view as being evaluated, then clean up when done
         self._evaluating_views.add(view_name)
         try:
             selector = view.definition.get('select', 'all')
-            return self._evaluate_selector(selector, f"{context}→{view_name}")
+            return self._selector_clause(selector, f"{context}→{view_name}")
         finally:
             self._evaluating_views.discard(view_name)
 
@@ -527,137 +383,406 @@ class ViewEvaluator:
             self._view_cache[name] = view
         return self._view_cache[name]
 
+    # -------------------------------------------------------------------------
+    # {sql: ...} selector
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _first_keyword(sql_query: str) -> str:
+        """The first SQL keyword, after whitespace and ``--``/``/* */`` comments."""
+        i, n = 0, len(sql_query)
+        while i < n:
+            if sql_query[i].isspace():
+                i += 1
+            elif sql_query.startswith('--', i):
+                end = sql_query.find('\n', i + 2)
+                i = n if end < 0 else end + 1
+            elif sql_query.startswith('/*', i):
+                end = sql_query.find('*/', i + 2)
+                i = n if end < 0 else end + 2
+            else:
+                break
+        j = i
+        while j < n and (sql_query[j].isalnum() or sql_query[j] == '_'):
+            j += 1
+        return sql_query[i:j].upper()
+
+    def _sql_selector_ids(self, sql_query: str, context: str) -> List[Any]:
+        """Run a ``{sql: ...}`` selector and return the ids in its first column.
+
+        The statement must be a ``SELECT`` or a ``WITH`` query (common table
+        expressions, including ``RECURSIVE``). It runs through the shared
+        bounded runner, :func:`arkiv.kit.sql.run_readonly`: a separate
+        ``mode=ro`` connection built with ``Path.as_uri()`` (so ``#``, ``?``
+        and ``%`` in the library path are safe), ``query_only``, an
+        authorizer that admits only reads, one statement, and the
+        evaluator's wall-clock deadline (``sql_deadline_s``; the REST API sets
+        one, local commands do not).
+
+        Examples:
+            {sql: "SELECT id FROM books WHERE language = 'en'"}
+            {sql: "WITH r AS (SELECT book_id FROM personal_metadata WHERE rating >= 4) SELECT book_id FROM r"}
+        """
+        from arkiv.kit.sql import ReadOnlyQueryError, run_readonly
+
+        if not isinstance(sql_query, str) or self._first_keyword(sql_query) not in ('SELECT', 'WITH'):
+            raise ValueError(f"SQL selector must be a SELECT query in {context}")
+
+        db_path = Path(self.session.get_bind().url.database)
+        try:
+            result = run_readonly(
+                db_path,
+                sql_query,
+                limit=self.SQL_SELECTOR_MAX_ROWS,
+                default_limit=self.SQL_SELECTOR_MAX_ROWS,
+                max_limit=self.SQL_SELECTOR_MAX_ROWS,
+                max_bytes=None,
+                deadline_s=self.sql_deadline_s,
+            )
+        except ReadOnlyQueryError as e:
+            if e.code == 'multiple_statements':
+                raise ValueError(f"SQL selector must be a single statement in {context}") from None
+            if e.code == 'not_a_query':
+                raise ValueError(f"SQL selector must be a SELECT query in {context}") from None
+            raise ValueError(f"SQL error in {context}: {e}") from None
+
+        if result.get('truncated'):
+            raise ValueError(
+                f"SQL selector in {context} stopped early ({result.get('reason')}); "
+                "narrow the query"
+            )
+        if not result['columns']:
+            return []
+        first = result['columns'][0]
+        return [row[first] for row in result['rows'] if row[first] is not None]
+
     # =========================================================================
-    # Transform Evaluation
+    # Predicate compilation
     # =========================================================================
+
+    def _predicate_clause(self, predicate: Dict[str, Any], context: str):
+        """Compile a filter predicate to a never-NULL boolean expression."""
+        if not isinstance(predicate, dict):
+            raise ValueError(f"Invalid filter predicate in {context}: {predicate!r}")
+
+        if 'and' in predicate:
+            predicates = predicate['and']
+            if not isinstance(predicates, list) or not predicates:
+                raise ValueError(f"'and' must be a non-empty list in {context}")
+            return and_(*(self._predicate_clause(p, context) for p in predicates))
+
+        if 'or' in predicate:
+            predicates = predicate['or']
+            if not isinstance(predicates, list):
+                raise ValueError(f"'or' must be a list in {context}")
+            if not predicates:
+                return false()
+            return or_(*(self._predicate_clause(p, context) for p in predicates))
+
+        if 'not' in predicate:
+            return not_(self._predicate_clause(predicate['not'], context))
+
+        terms = [
+            self._field_clause(field, value, context)
+            for field, value in predicate.items()
+        ]
+        return and_(true(), *terms)
+
+    @staticmethod
+    def _nonnull(column, condition):
+        """``column IS NOT NULL AND condition``: never NULL, so ``NOT`` and
+        set difference keep their set meaning for books with an empty field."""
+        return and_(column.isnot(None), condition)
+
+    @staticmethod
+    def _personal(condition):
+        """EXISTS a personal_metadata row for the book matching ``condition``."""
+        return exists().where(PersonalMetadata.book_id == Book.id, condition)
+
+    def _field_clause(self, field: str, value: Any, context: str):
+        """One ``field: value`` predicate (or ``field: {op: value}``)."""
+        if isinstance(value, dict):
+            return self._comparison_clause(field, value, context)
+
+        if field == 'subject':
+            return exists().where(
+                book_subjects.c.book_id == Book.id,
+                book_subjects.c.subject_id == Subject.id,
+                Subject.name.ilike(f"%{value}%"),
+            )
+        if field == 'author':
+            return exists().where(
+                book_authors.c.book_id == Book.id,
+                book_authors.c.author_id == Author.id,
+                Author.name.ilike(f"%{value}%"),
+            )
+        if field == 'tag':
+            return exists().where(
+                book_tags.c.book_id == Book.id,
+                book_tags.c.tag_id == Tag.id,
+                Tag.path.ilike(f"%{value}%"),
+            )
+        if field == 'format':
+            return exists().where(File.book_id == Book.id, File.format.ilike(f"%{value}%"))
+        if field == 'language':
+            return self._nonnull(Book.language, Book.language == value)
+        if field == 'title':
+            return self._nonnull(Book.title, Book.title.ilike(f"%{value}%"))
+        if field == 'publisher':
+            return self._nonnull(Book.publisher, Book.publisher.ilike(f"%{value}%"))
+        if field == 'series':
+            return self._nonnull(Book.series, Book.series.ilike(f"%{value}%"))
+        if field == 'favorite':
+            liked = self._personal(PersonalMetadata.favorite == True)  # noqa: E712
+            return liked if value else not_(liked)
+        if field in ('reading_status', 'status'):
+            return self._personal(PersonalMetadata.reading_status == value)
+        if field == 'rating':
+            return self._personal(PersonalMetadata.rating == value)
+        if field == 'year':
+            return self._nonnull(
+                Book.publication_date, Book.publication_date.like(f"{value}%")
+            )
+
+        logger.warning(f"Unknown filter field '{field}' in {context}")
+        return true()
+
+    def _comparison_clause(self, field: str, comparison: Dict[str, Any], context: str):
+        """``field: {op: value}``. Unsupported field/operator pairs match all books
+        (as before); an unknown operator is an error."""
+        if 'contains' in comparison:
+            return self._field_clause(field, comparison['contains'], context)
+
+        if 'in' in comparison:
+            vals = comparison['in']
+            if field == 'language':
+                if not vals:
+                    return false()
+                return self._nonnull(Book.language, Book.language.in_(list(vals)))
+            if field == 'id':
+                return self._id_in(list(vals))
+            return true()
+
+        if 'between' in comparison:
+            low, high = comparison['between']
+            if field == 'rating':
+                return self._personal(and_(
+                    PersonalMetadata.rating >= low, PersonalMetadata.rating <= high,
+                ))
+            if field == 'year':
+                return self._nonnull(Book.publication_date, and_(
+                    Book.publication_date >= str(low), Book.publication_date <= str(high),
+                ))
+            return true()
+
+        op_key = next((k for k in self._COMPARISON_OPS if k in comparison), None)
+        if op_key is None:
+            raise ValueError(f"Unknown comparison operator in {context}: {comparison}")
+        op = self._COMPARISON_OPS[op_key]
+        val = comparison[op_key]
+
+        if field == 'rating':
+            return self._personal(getattr(PersonalMetadata.rating, op)(val))
+        if field == 'year':
+            return self._nonnull(
+                Book.publication_date, getattr(Book.publication_date, op)(str(val))
+            )
+        if field == 'pages':
+            return self._nonnull(Book.page_count, getattr(Book.page_count, op)(val))
+        return true()
+
+    # =========================================================================
+    # Transforms
+    # =========================================================================
+
+    def _collect_overrides(
+        self, transform: Union[str, Dict[str, Any]], context: str, depth: int,
+    ) -> Dict[int, Dict[str, Any]]:
+        """Fold a transform into ``{book_id: {field: value}}``.
+
+        Same precedence as the original interpreter: a dict's own
+        ``override`` first, then its ``compose`` chain in order (later wins);
+        a ``view`` reference is followed only when there is no ``compose``.
+        """
+        overrides: Dict[int, Dict[str, Any]] = {}
+        self._fold_transform(transform, overrides, context, depth)
+        return overrides
+
+    def _fold_transform(self, transform, overrides, context: str, depth: int) -> None:
+        if transform == 'identity':
+            return
+        if not isinstance(transform, dict):
+            raise ValueError(f"Invalid transform in {context}: {transform}")
+        if depth > self.MAX_VIEW_DEPTH:
+            raise ValueError(
+                f"Transform depth limit ({self.MAX_VIEW_DEPTH}) exceeded in {context}"
+            )
+
+        if 'override' in transform:
+            for book_id_key, fields in (transform['override'] or {}).items():
+                try:
+                    book_id = int(book_id_key)
+                except (TypeError, ValueError):
+                    continue
+                entry = overrides.setdefault(book_id, {})
+                for key in ('title', 'description', 'position'):
+                    if isinstance(fields, dict) and key in fields:
+                        entry[key] = fields[key]
+
+        if 'compose' in transform:
+            for t in transform['compose']:
+                self._fold_transform(t, overrides, context, depth + 1)
+            return
+
+        if 'view' in transform:
+            view_name = transform['view']
+            view = self._get_view(view_name)
+            if view and 'transform' in view.definition:
+                self._fold_transform(
+                    view.definition['transform'], overrides,
+                    f"{context}→{view_name}", depth + 1,
+                )
 
     def _evaluate_transform(
         self,
         transform: Union[str, Dict[str, Any]],
         books: Union[Set[Book], List[TransformedBook]],
-        context: str
+        context: str,
     ) -> List[TransformedBook]:
-        """Apply transforms to books.
+        """Apply a transform to already-selected books (in-memory form).
 
-        Args:
-            transform: The transform specification to apply.
-            books: Either a Set[Book] (initial call) or List[TransformedBook]
-                   (compose chain, preserving existing overrides).
-            context: Description of calling context for error messages.
+        Kept for callers that hold book objects; evaluation itself folds the
+        transform with :meth:`_collect_overrides`. Existing overrides on
+        ``TransformedBook`` inputs are preserved unless the transform sets
+        the same field.
         """
+        overrides = self._collect_overrides(transform, context, 0)
+        out: List[TransformedBook] = []
+        for item in books:
+            tb = item if isinstance(item, TransformedBook) else TransformedBook(book=item)
+            entry = overrides.get(tb.book.id)
+            if entry:
+                if 'title' in entry:
+                    tb.title_override = entry['title']
+                if 'description' in entry:
+                    tb.description_override = entry['description']
+                if 'position' in entry:
+                    tb.position = entry['position']
+            out.append(tb)
+        return out
 
-        # Normalize input: build TransformedBook dict preserving any existing overrides
-        if books and isinstance(next(iter(books)), TransformedBook):
-            transformed = {tb.book.id: tb for tb in books}
-        else:
-            transformed = {book.id: TransformedBook(book=book) for book in books}
-
-        # Identity transform: pass through existing TransformedBooks as-is
-        if transform == 'identity':
-            return list(transformed.values())
-
-        if not isinstance(transform, dict):
-            raise ValueError(f"Invalid transform in {context}: {transform}")
-
-        # Apply overrides (merging onto any existing overrides)
-        if 'override' in transform:
-            overrides = transform['override']
-            for book_id_str, fields in overrides.items():
-                book_id = int(book_id_str) if isinstance(book_id_str, str) else book_id_str
-                if book_id in transformed:
-                    tb = transformed[book_id]
-                    if 'title' in fields:
-                        tb.title_override = fields['title']
-                    if 'description' in fields:
-                        tb.description_override = fields['description']
-                    if 'position' in fields:
-                        tb.position = fields['position']
-
-        # Handle compose (chain of transforms, preserving overrides)
-        if 'compose' in transform:
-            transforms = transform['compose']
-            result = list(transformed.values())
-            for t in transforms:
-                result = self._evaluate_transform(t, result, context)
-            return result
-
-        # Handle view reference (inherit transforms from another view)
-        if 'view' in transform:
-            view_name = transform['view']
-            view = self._get_view(view_name)
-            if view and 'transform' in view.definition:
-                return self._evaluate_transform(
-                    view.definition['transform'],
-                    list(transformed.values()),
-                    f"{context}→{view_name}"
-                )
-
-        return list(transformed.values())
+    @staticmethod
+    def _transformed(book: Book, overrides: Dict[int, Dict[str, Any]]) -> TransformedBook:
+        tb = TransformedBook(book=book)
+        entry = overrides.get(book.id)
+        if entry:
+            tb.title_override = entry.get('title')
+            tb.description_override = entry.get('description')
+            tb.position = entry.get('position')
+        return tb
 
     # =========================================================================
-    # Ordering Evaluation
+    # Ordering
     # =========================================================================
 
-    def _evaluate_ordering(
-        self,
-        ordering: Union[str, Dict[str, Any]],
-        books: List[TransformedBook],
-        context: str
-    ) -> List[TransformedBook]:
-        """Apply ordering to transformed books."""
-
+    def _order_keys(self, ordering, overrides: Dict[int, Dict[str, Any]], context: str) -> list:
+        """ORDER BY expressions for an ordering (most significant first)."""
         if isinstance(ordering, str):
             ordering = {'by': ordering}
-
         if not isinstance(ordering, dict):
             raise ValueError(f"Invalid ordering in {context}: {ordering}")
 
-        # Custom order by IDs
         if 'custom' in ordering:
-            custom_order = ordering['custom']
-            id_to_book = {tb.id: tb for tb in books}
-            ordered = []
-            for book_id in custom_order:
-                if book_id in id_to_book:
-                    ordered.append(id_to_book.pop(book_id))
-            # Append remaining books not in custom order
-            ordered.extend(id_to_book.values())
-            return ordered
+            custom = ordering['custom'] or []
+            whens = {}
+            for index, book_id in enumerate(custom):
+                if isinstance(book_id, int) and not isinstance(book_id, bool) and book_id not in whens:
+                    whens[book_id] = index
+            if not whens:
+                return []
+            return [case(whens, value=Book.id, else_=len(custom))]
 
-        # Compound ordering (then)
         if 'then' in ordering:
-            orderings = ordering['then']
-            result = books
-            # Apply orderings in reverse (most significant last)
-            for ord_spec in reversed(orderings):
-                result = self._evaluate_ordering(ord_spec, result, context)
-            return result
+            keys: list = []
+            for spec in ordering['then']:
+                keys.extend(self._order_keys(spec, overrides, context))
+            return keys
 
-        # Simple field ordering
         field = ordering.get('by', 'title')
-        desc = ordering.get('desc', False)
+        desc = bool(ordering.get('desc', False))
 
-        def get_sort_key(tb: TransformedBook):
-            if field == 'title':
-                return (tb.title or '').lower()
-            elif field == 'author':
-                authors = tb.book.authors
-                return authors[0].name.lower() if authors else ''
-            elif field == 'date' or field == 'publication_date':
-                return tb.book.publication_date or ''
-            elif field == 'rating':
-                pm = tb.book.personal
-                return pm.rating if pm and pm.rating else 0
-            elif field == 'created_at':
-                return tb.book.created_at or datetime.min
-            elif field == 'position':
-                return tb.position if tb.position is not None else float('inf')
-            elif field == 'id':
-                return tb.id
-            else:
-                return (tb.title or '').lower()
+        if field == 'position':
+            positions = {
+                book_id: entry['position'] for book_id, entry in overrides.items()
+                if entry.get('position') is not None
+            }
+            if not positions:
+                return []
+            pos = case(positions, value=Book.id, else_=None)
+            # Books without a position sort after the others (before them
+            # when descending), as the old float('inf') key did.
+            missing = pos.is_(None)
+            return [missing.desc(), pos.desc()] if desc else [missing, pos]
 
-        return sorted(books, key=get_sort_key, reverse=desc)
+        key = self._sort_key(field, overrides)
+        return [key.desc() if desc else key]
+
+    def _sort_key(self, field: str, overrides: Dict[int, Dict[str, Any]]):
+        if field == 'author':
+            first_author = (
+                select(Author.name)
+                .join(book_authors, book_authors.c.author_id == Author.id)
+                .where(book_authors.c.book_id == Book.id)
+                .order_by(book_authors.c.position, Author.id)
+                .limit(1)
+                .scalar_subquery()
+            )
+            return func.bm_casefold(func.coalesce(first_author, ''))
+        if field in ('date', 'publication_date'):
+            return func.coalesce(Book.publication_date, '')
+        if field == 'rating':
+            rating = (
+                select(PersonalMetadata.rating)
+                .where(PersonalMetadata.book_id == Book.id)
+                .limit(1)
+                .scalar_subquery()
+            )
+            return func.coalesce(rating, 0)
+        if field == 'created_at':
+            return Book.created_at
+        if field == 'id':
+            return Book.id
+        # 'title' and any unknown field: the title, view overrides first.
+        titles = {
+            book_id: entry['title'] for book_id, entry in overrides.items()
+            if entry.get('title')
+        }
+        title = Book.title
+        if titles:
+            title = case(titles, value=Book.id, else_=Book.title)
+        return func.bm_casefold(func.coalesce(title, ''))
+
+
+def _casefold(value):
+    """Python ``str.lower`` for ORDER BY (SQLite's ``lower`` is ASCII-only)."""
+    return value.lower() if isinstance(value, str) else value
+
+
+def _register_sql_functions(dbapi_connection) -> None:
+    try:
+        dbapi_connection.create_function('bm_casefold', 1, _casefold, deterministic=True)
+    except (TypeError, NotImplementedError):  # pragma: no cover - very old sqlite
+        dbapi_connection.create_function('bm_casefold', 1, _casefold)
+
+
+def _install_functions(engine) -> None:
+    """Make ``bm_casefold`` available on every connection of ``engine``."""
+    from sqlalchemy import event
+
+    if getattr(engine, '_book_memex_view_functions', False):
+        return
+    event.listen(engine, 'connect', lambda conn, _rec: _register_sql_functions(conn))
+    engine._book_memex_view_functions = True
 
 
 # ============================================================================

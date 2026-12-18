@@ -224,12 +224,23 @@ def test_echo_view_never_ships_database(lib_with_secret, tmp_path):
     assert not (out2 / "library.db").exists()
 
 
-def test_echo_full_export_ships_consistent_snapshot(lib_with_secret, tmp_path):
+def test_echo_db_is_an_opt_in_recovery_snapshot(lib_with_secret, tmp_path):
+    """The default echo bundle is a publication with no database; --db adds
+    a consistent full snapshot and the README calls the bundle private
+    (contract C20, review B-R3)."""
     lib, ids, uids = lib_with_secret
-    out = tmp_path / "echo-full"
+    out = tmp_path / "echo-default"
     r = runner.invoke(app, ["export", "echo", str(lib.library_path), str(out)])
     assert r.exit_code == 0, r.output
-    snap = out / "library.db"
+    assert not (out / "library.db").exists()
+    readme = (out / "README.md").read_text()
+    assert "Profile: publication" in readme and "recovery" not in readme
+
+    out2 = tmp_path / "echo-db"
+    r = runner.invoke(app, ["export", "echo", str(lib.library_path), str(out2), "--db"])
+    assert r.exit_code == 0, r.output
+    assert "do not publish" in r.stderr
+    snap = out2 / "library.db"
     assert snap.exists()
     conn = sqlite3.connect(snap)
     try:
@@ -237,8 +248,11 @@ def test_echo_full_export_ships_consistent_snapshot(lib_with_secret, tmp_path):
         assert conn.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 2
     finally:
         conn.close()
+    readme = (out2 / "README.md").read_text()
+    assert "Profile: recovery (private)" in readme
+    assert not list(out2.glob("*.partial*"))
 
-    out2 = tmp_path / "echo-nodb"
-    r = runner.invoke(app, ["export", "echo", str(lib.library_path), str(out2), "--no-db"])
+    out3 = tmp_path / "echo-nodb"
+    r = runner.invoke(app, ["export", "echo", str(lib.library_path), str(out3), "--no-db"])
     assert r.exit_code == 0, r.output
-    assert not (out2 / "library.db").exists()
+    assert not (out3 / "library.db").exists()

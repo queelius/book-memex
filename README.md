@@ -8,7 +8,7 @@
 reading marginalia (highlights and notes), and reading sessions in a SQLAlchemy +
 SQLite database with FTS5 full-text search. It ships a Typer CLI, a fluent Python
 API, a FastAPI web server with a browser-based EPUB/PDF reader, an MCP server for
-LLM access, and exporters (arkiv JSONL, HTML, Hugo, OPDS, and more).
+LLM access, and exporters (arkiv JSONL, HTML, OPDS, and more).
 
 It is a thin domain archive by design: it stores and exposes books and reading
 data. It does **not** compute embeddings or run semantic search; that belongs to
@@ -54,7 +54,8 @@ consumes.
 - **Marginalia and reading sessions**: URI-addressable highlights, notes, and
   reading-progress tracking, over both REST and MCP.
 - **Exporters**: arkiv JSONL (the ecosystem interchange format), self-contained
-  HTML catalog and single-file HTML app, Hugo Markdown, OPDS, CSV/JSON, and more.
+  HTML catalog and single-file HTML app, OPDS, CSV/JSON, Goodreads, Calibre,
+  and an echo/longecho directory.
 - **MCP server** following the memex archive contract v2: bounded read-only
   `execute_sql`, `get_schema`, `get_record` (with text at a page, EPUB CFI or
   byte offset), book and passage search, notes, reading sessions and
@@ -80,7 +81,7 @@ pip install .
 
 ```bash
 pip install book-memex[mcp]    # MCP server (FastMCP)
-pip install book-memex[server] # `serve` web UI + reader; also needed by import url|opds|isbn
+pip install book-memex[server] # `serve` web UI, REST API, OPDS catalog and reader
 pip install book-memex[docs]   # documentation tooling
 pip install book-memex[dev]    # development + test dependencies
 pip install book-memex[all]    # everything
@@ -169,13 +170,27 @@ book-memex config --server-host 127.0.0.1 --server-port 8080 --library-path ~/bo
 
 # Servers
 book-memex serve [LIBRARY]          # FastAPI web UI + reader (needs the server extra)
-book-memex mcp-serve [LIBRARY_PATH] # MCP server over stdio
+book-memex mcp [LIBRARY_PATH]       # MCP server over stdio (alias: mcp-serve)
 ```
 
 The configuration file is `$XDG_CONFIG_HOME/book-memex/config.json`
 (default `~/.config/book-memex/config.json`). An existing pre-rename
 `~/.config/ebk/config.json` or `~/.ebk/config.json` is still used when the new
 file does not exist; nothing is moved.
+
+### Opening a library and upgrading
+
+Only `lib init` and the `import` commands create a library; every other
+command (including `serve` and `mcp`) refuses a path without a `library.db`.
+After an upgrade, run `book-memex lib migrate <library>`: it first copies
+`library.db` to `<library>/backups/library.pre-migrate-<UTC time>.db` with the
+SQLite backup API (after a free-space check), then applies pending
+migrations. Other CLI commands that find a pending migration take the same
+copy before they migrate. `serve` and `mcp` refuse to start until
+`lib migrate` has run, because the copy can take minutes on a large library.
+`--no-backup` skips the copy for `lib migrate`. A copy is written under a
+`.partial` name and renamed when complete, so an interrupted one is never
+mistaken for a backup.
 
 ### Deleting, restoring and backing up
 
@@ -188,7 +203,7 @@ file does not exist; nothing is moved.
   `--unread`, `--max-rating`, ...). It is a dry run by default; `--execute`
   archives the matches, `--execute --hard` deletes them.
 - `lib backup` snapshots `library.db` through the SQLite backup API, so a
-  backup taken while `serve` or `mcp-serve` is writing is still consistent.
+  backup taken while `serve` or `mcp` is writing is still consistent.
 - `lib restore <backup> <target>` extracts into a temporary directory next
   to the target and checks the database before touching anything. An
   existing target needs `--force` and is renamed to
@@ -215,8 +230,11 @@ file does not exist; nothing is moved.
 
 ### Exports and privacy
 
-`export echo --view <name>` writes only the view's books and never includes
-`library.db` (the database holds every book). Archived books and notes that
+`export echo` is a publication by default: archived books are left out and
+`library.db` is not included. `--db` adds the database as a private recovery
+snapshot, and the bundle README says which profile it is. `export echo --view
+<name>` writes only the view's books and never includes `library.db`. Exported times are UTC in one
+form, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. Archived books and notes that
 only point at archived books are left out of `html-app`, `html`, `json`,
 views and OPDS. `export arkiv` is the interchange format: it keeps every
 live note, with links to archived books removed.
@@ -230,7 +248,8 @@ and PDF, with highlight capture, reading-progress sync, and three themes (light,
 dark, sepia). The reader libraries (EPUB.js, JSZip, PDF.js and its worker) are
 vendored under `book_memex/server/static/vendor/` and served locally, so the
 running instance needs no CDN or internet access. DRM-protected books cannot be
-rendered.
+rendered. The web UI and the reader send a Content-Security-Policy that allows
+no inline script, so markup smuggled into book metadata cannot run.
 
 ---
 
@@ -249,13 +268,13 @@ through other archives.
 ## MCP Server
 
 ```bash
-book-memex mcp-serve ~/books
+book-memex mcp ~/books
 ```
 
 Configure in `.mcp.json`:
 
 ```json
-{"mcpServers": {"book-memex": {"command": "book-memex", "args": ["mcp-serve", "/path/to/library"]}}}
+{"mcpServers": {"book-memex": {"command": "book-memex", "args": ["mcp", "/path/to/library"]}}}
 ```
 
 The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`):

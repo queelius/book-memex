@@ -25,7 +25,7 @@ and `book_content_fts` (segments).
 ```bash
 book-memex lib init ~/my-library               # create
 book-memex lib migrate ~/my-library --check    # list pending schema migrations
-book-memex lib migrate ~/my-library            # apply them (also done on open)
+book-memex lib migrate ~/my-library            # snapshot library.db, then apply them
 book-memex lib check ~/my-library              # missing/orphan files, books without files
 book-memex lib check ~/my-library --verify-hashes  # also re-hash every file
 book-memex lib check ~/my-library --fix        # remove orphan DB entries
@@ -36,7 +36,7 @@ book-memex lib restore backup.tar.gz ~/my-library --force   # old library kept a
 ```
 
 `lib backup` snapshots the database through the SQLite backup API, so a backup
-taken while `serve` or `mcp-serve` is writing is still consistent. `lib
+taken while `serve` or `mcp` is writing is still consistent. `lib
 restore` extracts into a temporary directory next to the target and checks the
 database with `PRAGMA integrity_check` before it touches anything. With
 `--force`, an existing library is renamed to `<name>.bak-<timestamp>`, never
@@ -48,8 +48,35 @@ longer matches the generator, and books that older imports may have merged:
 two files of one format, or an author or title such as `home` or `tmp` that
 was taken from a file path.
 
-Migrations run automatically whenever a library is opened, so `lib migrate` is
-mostly useful for checking the schema version.
+### Opening a library, and migrations
+
+Only `lib init` and the `import` commands create a library. Every other
+command, `serve` and `mcp` included, refuses a path that holds no
+`library.db` (or whose `library.db` has no `books` table), so a mistyped path
+no longer turns a directory into an empty library.
+
+After an upgrade that adds a schema migration, run `lib migrate` yourself:
+
+```bash
+book-memex lib migrate ~/my-library --check   # what is pending
+book-memex lib migrate ~/my-library           # snapshot, then apply
+```
+
+Before it applies anything, `lib migrate` copies `library.db` with the SQLite
+backup API to `<library>/backups/library.pre-migrate-<UTC time>.db`, after
+checking that the disk has room for it (the database size plus 64 MiB).
+`--no-backup` skips the copy. Other CLI commands that open a library with a
+pending migration take the same snapshot first and then migrate. `serve` and
+`mcp` do not: they refuse to start and tell you to run `lib migrate`, because
+the copy can take minutes on a large library and an MCP client gives up on a
+server that is slow to start. If there is not enough space, the command stops
+and changes nothing. The copy is written as `<name>.db.partial` and renamed
+when complete; an interrupted copy is removed, or (after a hard kill) cleared
+by the next snapshot.
+
+Snapshots are never deleted automatically, and `lib backup` does not include
+the `backups/` directory. To go back, stop `serve` and `mcp`, then copy the
+snapshot over `library.db`.
 
 ### Rebuilding indexes
 
@@ -149,6 +176,12 @@ Built-in views are always available and their names are reserved: `all`,
 `favorites`, `reading`, `completed`, `unread`, `recent`, `top-rated`.
 Use `--view NAME` on `query list` and on most `export` commands to work with one
 view.
+
+A `--sql` view runs its query on a read-only connection, one `SELECT` or
+`WITH` statement. Through the web API (`serve`) each such query gets 5 seconds;
+a slower one is an error there, so narrow it or use it from the CLI, which runs
+it to completion. `export html` leaves a view that fails out of the sidebar and
+says so on stderr.
 
 ## Personal metadata and the reading queue
 

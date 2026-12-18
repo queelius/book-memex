@@ -12,6 +12,7 @@ from rich.progress import Progress
 from rich.prompt import Confirm
 from rich.traceback import install
 from rich.table import Table
+from rich.markup import escape as escape_markup
 
 # Initialize Rich Traceback for better error messages
 install(show_locals=True)
@@ -57,7 +58,7 @@ def _import_headline(outcome, book) -> str:
     return f"[green]✓ Imported: {title}[/green]"
 
 
-def resolve_library_path(library_path: Optional[Path]) -> Path:
+def resolve_library_path(library_path: Optional[Path], *, out: Optional[Console] = None) -> Path:
     """
     Resolve library path with config fallback.
 
@@ -66,6 +67,8 @@ def resolve_library_path(library_path: Optional[Path]) -> Path:
 
     Args:
         library_path: Optional path provided by user
+        out: Console for the error messages (default: stdout). ``mcp``
+            passes ``err_console``: its stdout is the JSON-RPC channel.
 
     Returns:
         Resolved Path to library
@@ -76,24 +79,57 @@ def resolve_library_path(library_path: Optional[Path]) -> Path:
     """
     from .config import load_config
 
+    out = console if out is None else out
     if library_path is None:
         config = load_config()
         if config.library.default_path:
             library_path = Path(config.library.default_path)
         else:
-            console.print("[red]Error: No library path specified[/red]")
-            console.print("[yellow]Either provide a path or set default with:[/yellow]")
-            console.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
+            out.print("[red]Error: No library path specified[/red]")
+            out.print("[yellow]Either provide a path or set default with:[/yellow]")
+            out.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
             raise typer.Exit(code=1)
 
     # A config value or a quoted argument can carry a literal "~" (book-B-B26).
     library_path = Path(library_path).expanduser()
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        out.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
     return library_path
+
+
+def preload_books(session, books):
+    """Batch-load the relationships serializers touch (book-B-P1)."""
+    from .eager import preload_books as _preload
+
+    return _preload(session, books)
+
+
+def open_library(library_path: Path, *, create: bool = False, echo: bool = False):
+    """Open a library for a command (book-B-B13).
+
+    Without ``create`` the path must already hold a book-memex
+    ``library.db``; nothing is created. When a schema migration is pending, a
+    backup-API snapshot goes to ``<library>/backups/`` before the open applies
+    it. Errors and notices go to stderr, so ``mcp`` keeps a clean stdout.
+    """
+    from .open_guard import (
+        InsufficientSpaceError, NotALibraryError, describe_snapshot, open_existing,
+    )
+
+    def _notice(snapshot, pending):
+        err_console.print(f"[yellow]{describe_snapshot(snapshot, pending)}[/yellow]")
+
+    try:
+        return open_existing(library_path, create=create, echo=echo, on_snapshot=_notice)
+    except NotALibraryError as exc:
+        err_console.print(f"[red]Error: {exc}[/red]")
+        raise typer.Exit(code=1)
+    except InsufficientSpaceError as exc:
+        err_console.print(f"[red]Error: {exc}. Free some space, then rerun.[/red]")
+        raise typer.Exit(code=1)
 
 
 # Main app
@@ -202,7 +238,6 @@ def init(
     Example:
         book-memex lib init ~/my-library
     """
-    from .library_db import Library
 
     library_path = Path(library_path).expanduser()
 
@@ -212,11 +247,13 @@ def init(
             raise typer.Exit(code=0)
 
     try:
-        lib = Library.open(library_path, echo=echo_sql)
+        lib = open_library(library_path, echo=echo_sql, create=True)
         lib.close()
         console.print(f"[green]✓ Library initialized at {library_path}[/green]")
         console.print(f"  Database: {library_path / 'library.db'}")
         console.print(f"  Use 'book-memex import' to add books")
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error initializing library: {e}[/red]")
         raise typer.Exit(code=1)
@@ -227,12 +264,18 @@ def migrate(
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     check_only: bool = typer.Option(False, "--check", help="Check which migrations are needed without applying"),
     show_version: bool = typer.Option(False, "--version", "-v", help="Show current schema version"),
+    no_backup: bool = typer.Option(False, "--no-backup", help="Skip the pre-migration snapshot of library.db"),
 ):
     """
     Run database migrations on an existing library.
 
     This upgrades the database schema to support new features without losing data.
     Migrations are tracked in a schema_versions table for reliable versioning.
+    Before anything is applied, a SQLite backup-API snapshot of library.db is
+    written to <library>/backups/ (after a free-space check) unless
+    --no-backup is given. Other CLI commands take the same snapshot when they
+    find a pending migration, before opening applies it; `serve` and `mcp`
+    refuse to start until this command has run.
 
     Examples:
         book-memex lib migrate                    # Migrate default library
@@ -250,7 +293,7 @@ def migrate(
     db_path = library_path / 'library.db'
     if not db_path.exists():
         console.print(f"[red]Error: Database not found at {db_path}[/red]")
-        console.print("Use 'book-memex init' to create a new library.")
+        console.print("Use 'book-memex lib init' to create a new library.")
         raise typer.Exit(code=1)
 
     try:
@@ -281,6 +324,11 @@ def migrate(
                     if needed:
                         console.print(f"  • {name}")
         else:
+            from .open_guard import pending_migrations, snapshot_before_migrate
+            pending = pending_migrations(library_path)
+            if pending and not no_backup:
+                snapshot = snapshot_before_migrate(library_path)
+                console.print(f"[cyan]Snapshot of library.db saved to {snapshot}[/cyan]")
             console.print(f"[cyan]Running migrations on {library_path}...[/cyan]")
             results = run_all_migrations(library_path)
 
@@ -571,11 +619,12 @@ def restore(
         console.print("  [dim]Delete it once you have checked the restored library.[/dim]")
 
     try:
-        from .library_db import Library
-        lib = Library.open(target)
+        lib = open_library(target)
         book_count = lib.query().count()
         lib.close()
         console.print(f"  Books: {book_count}")
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[yellow]Restored, but could not open the library: {e}[/yellow]")
         raise typer.Exit(code=1)
@@ -612,7 +661,6 @@ def check(
         book-memex lib check --verify-hashes    # Also re-hash every file
         book-memex lib check --identity         # Reconcile durable IDs
     """
-    from .library_db import Library
     import os
 
     library_path = resolve_library_path(library_path)
@@ -621,7 +669,7 @@ def check(
         from .db.models import Book
         from .ident import CONTENT_ID_PREFIX, compute_unique_id, content_unique_id
 
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         try:
             mismatches = []
             merged = []
@@ -721,7 +769,7 @@ def check(
             lib.close()
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         files_dir = library_path / "files"
 
         issues = {
@@ -845,7 +893,9 @@ def import_add(
     title: Optional[str] = typer.Option(None, "--title", "-t", help="Book title"),
     authors: Optional[str] = typer.Option(None, "--authors", "-a", help="Authors (comma-separated)"),
     subjects: Optional[str] = typer.Option(None, "--subjects", "-s", help="Subjects/tags (comma-separated)"),
-    language: str = typer.Option("en", "--language", "-l", help="Language code"),
+    language: Optional[str] = typer.Option(
+        None, "--language", "-l",
+        help="Language code (default: the language found in the file, else 'en')"),
     no_text: bool = typer.Option(False, "--no-text", help="Skip text extraction"),
     no_cover: bool = typer.Option(False, "--no-cover", help="Skip cover extraction"),
     auto_metadata: bool = typer.Option(True, "--auto-metadata/--no-auto-metadata", help="Extract metadata from file")
@@ -862,7 +912,6 @@ def import_add(
         book-memex import add book.pdf ~/my-library
         book-memex import add book.epub --title "My Book" --authors "Author Name"
     """
-    from .library_db import Library
     from .extract_metadata import extract_metadata
 
     if not file_path.exists():
@@ -872,7 +921,7 @@ def import_add(
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path, create=True)
 
         # Build metadata dict
         metadata = {}
@@ -892,8 +941,12 @@ def import_add(
         )
         if subjects:
             metadata['subjects'] = [s.strip() for s in subjects.split(',')]
+        # An explicit --language wins; otherwise the file's own language is
+        # kept (the old default 'en' overwrote it), with 'en' as the fallback.
         if language:
             metadata['language'] = language
+        elif not metadata.get('language'):
+            metadata['language'] = 'en'
 
         # Ensure title exists. With no name at all, the id comes from the
         # file content so unrelated files with one stem do not merge.
@@ -922,6 +975,8 @@ def import_add(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error importing book: {e}[/red]")
         logger.exception("Import error details:")
@@ -944,7 +999,6 @@ def import_calibre(
         book-memex import calibre ~/Calibre/Library ~/my-library
         book-memex import calibre ~/Calibre/Library ~/my-library --limit 100
     """
-    from .library_db import Library
 
     if not calibre_path.exists():
         console.print(f"[red]Error: Calibre library not found: {calibre_path}[/red]")
@@ -956,7 +1010,7 @@ def import_calibre(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path, create=True)
 
         # Find all metadata.opf files
         console.print(f"Scanning Calibre library...")
@@ -1037,7 +1091,6 @@ def import_folder(
         book-memex import folder ~/Books ~/my-library --dry-run      # Preview only
         book-memex import folder ~/Books ~/my-library --log-failures failed.txt
     """
-    from .library_db import Library
     from .extract_metadata import extract_metadata
     import hashlib
     import time
@@ -1058,7 +1111,7 @@ def import_folder(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path, create=True)
 
         # Parse extensions
         ext_list = [f".{ext.strip().lower()}" for ext in extensions.split(",")]
@@ -1214,7 +1267,6 @@ def import_url(
         book-memex import url https://example.com/book.pdf ~/my-library
     """
     import httpx
-    from .library_db import Library
     from . import remote_import
 
     library_path = resolve_library_path(library_path)
@@ -1224,7 +1276,7 @@ def import_url(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path, create=True)
         try:
             console.print(f"Downloading from: {url}")
             # Streamed into a private temp dir under the original file name;
@@ -1282,7 +1334,6 @@ def import_opds(
     import httpx
     import xml.etree.ElementTree as ET
     from urllib.parse import urljoin
-    from .library_db import Library
     from .extract_metadata import extract_metadata
     from .ident import IDENTITY_HASH_KEY
     from . import remote_import
@@ -1294,16 +1345,15 @@ def import_opds(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path, create=True)
 
         console.print(f"Fetching OPDS catalog: {opds_url}")
 
         with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-            response = client.get(opds_url)
-            response.raise_for_status()
+            feed = remote_import.fetch_feed(opds_url, client=client)
 
-            # Parse OPDS (Atom) feed
-            root = ET.fromstring(response.content)
+            # Parse the OPDS (Atom) feed; a DTD or an oversized feed is refused.
+            root = remote_import.parse_feed(feed)
 
             # OPDS uses Atom namespace
             ns = {
@@ -1430,7 +1480,6 @@ def import_isbn(
         book-memex import isbn 0134685997 ~/my-library
     """
     import httpx
-    from .library_db import Library
     from . import remote_import
 
     library_path = resolve_library_path(library_path)
@@ -1442,7 +1491,7 @@ def import_isbn(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path, create=True)
         try:
             existing = remote_import.find_book_by_isbn(lib.session, clean_isbn)
             if existing is not None:
@@ -1505,12 +1554,11 @@ def search(
         book-memex query search "machine learning" --limit 50
         book-memex query search "python" --offset 20 --limit 20       # Page 2
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         results = lib.search(query, limit=limit, offset=offset)
 
@@ -1553,6 +1601,8 @@ def search(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error searching library: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1573,12 +1623,11 @@ def stats(
         book-memex query stats                # Uses config default
         book-memex query stats ~/my-library
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         stats = lib.stats()
 
@@ -1609,6 +1658,8 @@ def stats(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error getting library stats: {e}[/red]")
         raise typer.Exit(code=1)
@@ -1616,20 +1667,25 @@ def stats(
 
 @query_app.command()
 def sql(
-    query: str = typer.Argument(..., help="SQL query to execute (SELECT only)"),
+    query: str = typer.Argument(..., help="SQL query to execute (read-only: SELECT, WITH, VALUES or a read PRAGMA)"),
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     format: str = typer.Option("table", "--format", "-f", help="Output format: table, json, csv"),
     limit: Optional[int] = typer.Option(None, "--limit", "-n", help="Maximum rows to return (default 1000). A LIMIT in the query still applies; a warning goes to stderr when rows are cut off"),
+    timeout: float = typer.Option(30.0, "--timeout", help="Stop the query after this many seconds (rows found so far are printed, with a warning on stderr)"),
 ):
     """
     Execute a read-only SQL query against the library database.
 
-    The query runs on a read-only connection with an SQLite authorizer that
-    only permits reads (the same runner as the MCP execute_sql tool), so
-    column names such as created_at or updated_at are fine. Only statements
-    starting with SELECT are accepted. --limit caps the rows returned
-    (default 1000); when the cap cuts rows off, a warning goes to stderr, so
-    a redirected `--format csv > file` export is never cut short silently.
+    The query runs through the shared bounded runner (arkiv.kit.sql, memex
+    contract C12): a separate read-only connection with query_only and an
+    authorizer that admits only reads, so column names such as created_at or
+    updated_at are fine and no statement can write. SELECT, WITH (common
+    table expressions, including RECURSIVE), VALUES and read-only PRAGMAs
+    such as table_info are accepted. --limit caps the rows returned (default
+    1000) and --timeout the wall-clock time; when either cuts the output
+    short, a warning goes to stderr, so a redirected `--format csv > file`
+    export is never cut short silently. json and csv go to stdout verbatim
+    (no wrapping, no markup).
 
     Available tables: books, authors, subjects, files, covers, tags,
     personal_metadata, marginalia, marginalia_books, books_fts (full-text search)
@@ -1638,10 +1694,13 @@ def sql(
         book-memex query sql "SELECT title, language FROM books WHERE language = 'en'"
         book-memex query sql "SELECT COUNT(*) as count FROM books" --format json
         book-memex query sql "SELECT a.name, COUNT(*) as books FROM authors a JOIN book_authors ba ON a.id = ba.author_id GROUP BY a.name ORDER BY books DESC" --limit 10
+        book-memex query sql "WITH en AS (SELECT id FROM books WHERE language = 'en') SELECT COUNT(*) AS n FROM en"
         book-memex query sql "SELECT * FROM books_fts WHERE books_fts MATCH 'python'" --format csv
     """
     import io
-    from .mcp.tools import execute_sql_impl
+    import math
+    import sys
+    from arkiv.kit.sql import ReadOnlyQueryError, run_readonly
 
     library_path = resolve_library_path(library_path)
     db_path = library_path / 'library.db'
@@ -1654,44 +1713,62 @@ def sql(
     if max_rows < 1:
         console.print("[red]Error: --limit must be at least 1[/red]")
         raise typer.Exit(code=1)
+    if not (math.isfinite(timeout) and timeout > 0):
+        console.print("[red]Error: --timeout must be a positive number of seconds[/red]")
+        raise typer.Exit(code=1)
 
-    # The old keyword denylist rejected valid queries (any column containing
-    # CREATE/UPDATE/DELETE) and ran on a read-write connection (book-B-B12).
-    result = execute_sql_impl(db_path, query, max_rows=max_rows)
-    if "error" in result:
-        console.print(f"[red]SQL Error: {result['error']}[/red]")
+    # A local, trusted caller: no byte cap, the row cap is whatever --limit
+    # says, and the deadline is --timeout (book-B-B12, contract C12).
+    try:
+        result = run_readonly(
+            db_path, query, limit=max_rows, max_limit=max_rows,
+            max_bytes=None, deadline_s=timeout,
+        )
+    except ReadOnlyQueryError as exc:
+        console.print(f"[red]SQL Error: {escape_markup(str(exc))}[/red]")
         raise typer.Exit(code=1)
 
     columns = result["columns"]
-    rows = result["rows"]
+    rows = [[row[c] for c in columns] for row in result["rows"]]
     if not rows:
         console.print("[yellow]No results[/yellow]")
         return
 
     if format == "json":
         payload = [dict(zip(columns, row)) for row in rows]
-        console.print(json.dumps(payload, indent=2, default=str))
+        sys.stdout.write(json.dumps(payload, indent=2, default=str, ensure_ascii=False) + "\n")
     elif format == "csv":
         output = io.StringIO()
         writer = csv.writer(output)
         writer.writerow(columns)
         for row in rows:
-            writer.writerow(row)
-        console.print(output.getvalue())
+            writer.writerow(["" if v is None else _csv_value(v) for v in row])
+        sys.stdout.write(output.getvalue())
     else:  # table format (default)
         table = Table(show_header=True, header_style="bold cyan")
         for col in columns:
-            table.add_column(col)
+            table.add_column(escape_markup(col))
         for row in rows:
-            table.add_row(*[str(v) if v is not None else "" for v in row])
+            table.add_row(*[escape_markup(str(v)) if v is not None else "" for v in row])
         console.print(table)
 
     console.print(f"\n[dim]{len(rows)} row(s) returned[/dim]")
     if result.get("truncated"):
+        if result.get("reason") == "deadline":
+            why = f"the {timeout:g}-second --timeout"
+        else:
+            why = "--limit"
         err_console.print(
-            f"[yellow]Warning: output stopped at {len(rows)} row(s) (--limit); "
-            f"the query has more. Raise --limit to get them.[/yellow]"
+            f"[yellow]Warning: output stopped at {len(rows)} row(s) ({why}); "
+            f"the query has more. Raise {why.split()[-1]} to get them.[/yellow]"
         )
+
+
+def _csv_value(value):
+    """A CSV cell for a kit value: BLOBs arrive as ``{"$blob": n}``."""
+    if isinstance(value, dict):
+        return json.dumps(value)
+    return value
 
 
 @query_app.command(name="list")
@@ -1726,7 +1803,6 @@ def list_books(
         book-memex list --view "programming"      # List from custom view
         book-memex query list --archived          # Soft-deleted books
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -1735,7 +1811,7 @@ def list_books(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # If view specified, use view service
         if view_name:
@@ -1780,7 +1856,7 @@ def list_books(
             total = query.count()
 
             query = query.order_by('title').limit(limit).offset(offset)
-            books = query.all()
+            books = preload_books(lib.session, query.all())
 
         if not books:
             console.print("[yellow]No archived books[/yellow]" if archived else "[yellow]No books found[/yellow]")
@@ -1840,12 +1916,11 @@ def book_info(
         book-memex book info 42
         book-memex book info 42 --format json
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -1938,7 +2013,6 @@ def book_status(
         book-memex book status 42 --set reading      # Mark as currently reading
         book-memex book status 42 --set completed    # Mark as completed
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -1949,7 +2023,7 @@ def book_status(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -1986,7 +2060,6 @@ def book_progress(
         book-memex book progress 42                # Show current progress
         book-memex book progress 42 --set 50       # Set to 50%
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -1995,7 +2068,7 @@ def book_progress(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -2052,7 +2125,6 @@ def book_rate(
         book-memex book rate 42 --rating 4.5
         book-memex book rate 42 ~/my-library --rating 4.5
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -2061,7 +2133,7 @@ def book_rate(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         lib.update_reading_status(book_id, "unread", rating=rating)
 
         book = lib.get_book(book_id)
@@ -2072,6 +2144,8 @@ def book_rate(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error rating book: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2090,12 +2164,11 @@ def book_favorite(
         book-memex book favorite 42
         book-memex book favorite 42 --unfavorite
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         lib.set_favorite(book_id, favorite=not unfavorite)
 
         book = lib.get_book(book_id)
@@ -2107,6 +2180,8 @@ def book_favorite(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error updating favorite: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2128,12 +2203,11 @@ def book_tag(
         book-memex book tag 42 --tags "to-read,programming"
         book-memex book tag 42 --tags "to-read" --remove
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_list = [t.strip() for t in tags.split(',')]
 
         if remove:
@@ -2151,6 +2225,8 @@ def book_tag(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error updating tags: {e}[/red]")
         raise typer.Exit(code=1)
@@ -2179,7 +2255,6 @@ def book_delete(
         book-memex book delete 42 --delete-files     # Physical delete + files
         book-memex book delete 42 -y                 # Skip confirmation
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -2188,7 +2263,7 @@ def book_delete(
         hard = True
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         # A hard delete must reach archived books too; otherwise an archived
         # book could never be purged from the CLI (book-B-B16).
         book = lib.get_book(book_id, include_archived=hard)
@@ -2251,12 +2326,11 @@ def book_restore(
     Example:
         book-memex book restore 42
     """
-    from .library_db import Library
     from .core.soft_delete import restore as _restore_row
 
     library_path = resolve_library_path(library_path)
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         try:
             book = lib.get_book(book_id, include_archived=True)
             if book is None:
@@ -2302,13 +2376,12 @@ def book_edit(
         book-memex book edit 42 --series "My Series" --series-index 3
         book-memex book edit 42 --add-subject "Programming"
     """
-    from .library_db import Library
     from .db.models import Author, Subject
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -2418,7 +2491,6 @@ def book_merge(
         book-memex book merge 42 43,44,45   # Merge multiple books into 42
         book-memex book merge 42 43 --dry-run  # Preview merge without changes
     """
-    from .library_db import Library
     from rich.table import Table
 
     library_path = resolve_library_path(library_path)
@@ -2435,7 +2507,7 @@ def book_merge(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get primary book
         primary = lib.get_book(primary_id)
@@ -2562,7 +2634,6 @@ def book_bulk_edit(
         book-memex book bulk-edit --view favorites --rating 5
         book-memex book bulk-edit --search "author:Knuth" --add-subject "Computer Science"
     """
-    from .library_db import Library
     from rich.table import Table
 
     library_path = resolve_library_path(library_path)
@@ -2582,7 +2653,7 @@ def book_bulk_edit(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get selected books
         selected_books = []
@@ -2610,13 +2681,15 @@ def book_bulk_edit(
 
         elif view_name:
             # Get books from view
+            # ViewService takes only a session and has no evaluate_view
+            # (the old call raised TypeError, so --view never worked).
             from .views.service import ViewService
-            view_service = ViewService(lib.session, lib.library_path)
-            book_ids = view_service.evaluate_view(view_name)
-            for book_id in book_ids:
-                book = lib.get_book(book_id)
-                if book:
-                    selected_books.append(book)
+            try:
+                selected_books = ViewService(lib.session).books(view_name)
+            except ValueError as e:
+                console.print(f"[red]Error: {escape_markup(str(e))}[/red]")
+                lib.close()
+                raise typer.Exit(code=1)
 
         if not selected_books:
             console.print("[yellow]No books selected[/yellow]")
@@ -2762,13 +2835,12 @@ def book_similar(
         book-memex book similar 42 --limit 20
         book-memex book similar 42 --mode metadata
     """
-    from .library_db import Library
     from .similarity import BookSimilarity
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -2863,13 +2935,12 @@ def book_export(
         book-memex book export 42 -f files -o ./exports/   # Copy files to directory
         book-memex book export 42 -o ./exports/ --include-files  # JSON + files
     """
-    from .library_db import Library
     import shutil
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -3032,7 +3103,6 @@ def purge(
         # Archive all books in a specific language
         book-memex book purge ~/my-library --language fr --execute
     """
-    from .library_db import Library
     from rich.table import Table
 
     library_path = library_path.expanduser()
@@ -3060,7 +3130,7 @@ def purge(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Build filtered query (live books only).
         query = lib.query()
@@ -3182,7 +3252,6 @@ def note_add(
         book-memex note add 42 --highlight "To be or not to be" --content "Hamlet's dilemma" --page 42
         book-memex note add 0 --content "Need a good intro to category theory" --category wishlist
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -3191,7 +3260,7 @@ def note_add(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         try:
             # Validate before writing: the service silently skips unknown ids
             # and would commit a stray collection-level note (book-B-B18).
@@ -3240,12 +3309,11 @@ def note_list(
         book-memex note list 42
         book-memex note list 42 --category important
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -3298,13 +3366,12 @@ def note_extract(
         book-memex note extract 42                    # Extract from all formats
         book-memex note extract 42 --format pdf       # Extract only from PDF
     """
-    from .library_db import Library
     from .services.annotation_extraction import extract_and_save_marginalia
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -3346,13 +3413,12 @@ def note_export(
         book-memex note export 42                          # Print as markdown
         book-memex note export 42 -o notes.json -f json    # Save as JSON
     """
-    from .library_db import Library
     from .services.marginalia_service import MarginaliaService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -3397,15 +3463,15 @@ def export_json(
         book-memex export json ~/my-library ~/backup.json
         book-memex export json ~/my-library ~/favorites.json --view favorites
     """
-    from .library_db import Library
     import json
+    from .exports.timestamps import now_utc_z, utc_z
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get books from view or all books
         if view:
@@ -3415,10 +3481,10 @@ def export_json(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
 
         export_data = {
-            "exported_at": datetime.now().isoformat(),
+            "exported_at": now_utc_z(),
             "total_books": len(books),
             "books": []
         }
@@ -3438,7 +3504,7 @@ def export_json(
                 "page_count": book.page_count,
                 "word_count": book.word_count,
                 "files": [{"format": f.format, "size": f.size_bytes, "path": f.path} for f in book.files],
-                "created_at": book.created_at.isoformat(),
+                "created_at": utc_z(book.created_at),
             }
 
             # Add personal metadata if exists
@@ -3460,7 +3526,7 @@ def export_json(
                         "highlighted_text": m.highlighted_text,
                         "page": m.page_number,
                         "category": m.category,
-                        "created_at": m.created_at.isoformat() if m.created_at else None,
+                        "created_at": utc_z(m.created_at),
                     }
                     for m in book.marginalia
                     if m.archived_at is None
@@ -3475,6 +3541,8 @@ def export_json(
         console.print(f"[green]✓ Exported {len(books)} books to {output_file}[/green]")
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to JSON: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3493,7 +3561,6 @@ def export_csv(
         book-memex export csv ~/my-library ~/books.csv
         book-memex export csv ~/my-library ~/programming.csv --view programming
     """
-    from .library_db import Library
     import csv
 
     if not library_path.exists():
@@ -3501,7 +3568,7 @@ def export_csv(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get books from view or all books
         if view:
@@ -3511,7 +3578,7 @@ def export_csv(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
 
         # Write CSV file
         with open(output_file, 'w', newline='', encoding='utf-8') as f:
@@ -3554,6 +3621,8 @@ def export_csv(
         console.print(f"[green]✓ Exported {len(books)} books to {output_file}[/green]")
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to CSV: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3603,7 +3672,6 @@ def export_html(
         book-memex export html ~/my-library ~/library.html \\
             --language en --format pdf --min-rating 4
     """
-    from .library_db import Library
     from .exports.html_library import export_to_html
     import shutil
 
@@ -3612,7 +3680,7 @@ def export_html(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get books from view or apply filters
         if view:
@@ -3640,7 +3708,7 @@ def export_html(
             if min_rating:
                 query = query.filter_by_rating(min_rating)
 
-            books = query.all()
+            books = preload_books(lib.session, query.all())
 
         # Filter out books without files if requested
         if has_files:
@@ -3704,13 +3772,15 @@ def export_html(
         views_svc = ViewService(lib.session)
         all_views = views_svc.list(include_builtin=True)
 
-        # Build book_ids for each view based on current books
+        # Build book_ids for each view based on current books. Each view is
+        # one ordered id query in SQL; no books are loaded (book-B-P5).
         book_ids_set = {b.id for b in books}
         views_data = []
         for v in all_views:
             try:
-                view_books = views_svc.evaluate(v['name'])
-                view_book_ids = [tb.book.id for tb in view_books if tb.book.id in book_ids_set]
+                view_book_ids = [
+                    bid for bid in views_svc.evaluate_ids(v['name']) if bid in book_ids_set
+                ]
                 if view_book_ids:  # Only include views with matching books
                     views_data.append({
                         'name': v['name'],
@@ -3718,8 +3788,12 @@ def export_html(
                         'book_ids': view_book_ids,
                         'builtin': v.get('builtin', False)
                     })
-            except Exception:
-                pass  # Skip views that fail to evaluate
+            except Exception as exc:
+                # A broken view must not stop the export, but leaving it out
+                # of the sidebar silently hid the reason (review B-R6).
+                err_console.print(
+                    f"[yellow]View '{v['name']}' left out of the sidebar: {exc}[/yellow]"
+                )
 
         export_to_html(books, output_file, include_stats=include_stats, base_url=base_url, views=views_data)
 
@@ -3781,7 +3855,6 @@ def export_opds(
         # Export only favorites
         book-memex export opds ~/my-library ~/catalog.xml --favorite
     """
-    from .library_db import Library
     from .exports.opds_export import export_to_opds
 
     if not library_path.exists():
@@ -3789,7 +3862,7 @@ def export_opds(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get books from view or apply filters
         if view:
@@ -3817,7 +3890,7 @@ def export_opds(
             if min_rating:
                 query = query.filter_by_rating(min_rating)
 
-            books = query.all()
+            books = preload_books(lib.session, query.all())
 
         # Filter out books without files if requested
         if has_files:
@@ -3852,6 +3925,8 @@ def export_opds(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to OPDS: {e}[/red]")
         import traceback
@@ -3883,7 +3958,6 @@ def export_goodreads(
         book-memex export goodreads ~/my-library ~/goodreads.csv
         book-memex export goodreads ~/my-library ~/favorites.csv --view favorites
     """
-    from .library_db import Library
     from .services.export_service import ExportService
 
     if not library_path.exists():
@@ -3891,7 +3965,7 @@ def export_goodreads(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get books from view or all books
         if view:
@@ -3901,7 +3975,7 @@ def export_goodreads(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' to Goodreads format ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to Goodreads format...[/blue]")
 
         export_svc = ExportService(lib.session, library_path)
@@ -3914,6 +3988,8 @@ def export_goodreads(
         console.print("  Import this file at: https://www.goodreads.com/review/import")
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to Goodreads format: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3944,7 +4020,6 @@ def export_calibre(
         book-memex export calibre ~/my-library ~/calibre.csv
         book-memex export calibre ~/my-library ~/programming.csv --view programming
     """
-    from .library_db import Library
     from .services.export_service import ExportService
 
     if not library_path.exists():
@@ -3952,7 +4027,7 @@ def export_calibre(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get books from view or all books
         if view:
@@ -3962,7 +4037,7 @@ def export_calibre(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' to Calibre format ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to Calibre format...[/blue]")
 
         export_svc = ExportService(lib.session, library_path)
@@ -3975,6 +4050,8 @@ def export_calibre(
         console.print("  Use with: calibredb add --from-csv <file>")
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to Calibre format: {e}[/red]")
         raise typer.Exit(code=1)
@@ -3996,16 +4073,17 @@ def export_html_app(
     Example:
         book-memex export html-app ~/my-library ~/archive.html
     """
-    from .library_db import Library
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         result = lib.export_html_app(output_path)
         lib.close()
+    except typer.Exit:
+        raise
     except Exception as exc:
         console.print(f"[red]Error exporting html-app: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -4042,16 +4120,17 @@ def export_arkiv(
         book-memex export arkiv ~/my-library ~/archive.zip
         book-memex export arkiv ~/my-library ~/archive.tar.gz
     """
-    from .library_db import Library
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         result = lib.export_arkiv(output_path)
         lib.close()
+    except typer.Exit:
+        raise
     except Exception as exc:
         console.print(f"[red]Error exporting arkiv: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -4093,7 +4172,6 @@ def import_arkiv(
     Reading sessions whose parent book is not present locally are
     reported as orphaned and skipped.
     """
-    from .library_db import Library
     from .services.arkiv_import import detect as detect_arkiv
 
     if not library_path.exists():
@@ -4107,9 +4185,11 @@ def import_arkiv(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path, create=True)
         stats = lib.import_arkiv(bundle_path, merge=merge)
         lib.close()
+    except typer.Exit:
+        raise
     except Exception as exc:
         console.print(f"[red]Error importing arkiv: {exc}[/red]")
         raise typer.Exit(code=1) from exc
@@ -4138,10 +4218,11 @@ def export_echo(
     library_path: Path = typer.Argument(..., help="Path to library"),
     output_dir: Path = typer.Argument(..., help="Output directory for ECHO archive"),
     view: Optional[str] = typer.Option(None, "--view", "-V", help="Export only books from this view"),
-    include_db: Optional[bool] = typer.Option(
-        None, "--db/--no-db",
-        help="Include a snapshot of the SQLite database (default: on for a full export; "
-        "never with --view, since the database holds every book)",
+    include_db: bool = typer.Option(
+        False, "--db/--no-db",
+        help="Also write library.db, a full recovery snapshot of the database. It is "
+        "private: it holds archived books, notes and reading sessions, so the bundle "
+        "is then a recovery bundle, not a publication. Off by default; never with --view.",
     ),
     owner_name: str = typer.Option("Unknown", "--owner", help="Owner name for README"),
 ):
@@ -4149,15 +4230,19 @@ def export_echo(
     Export library to ECHO-compliant archive format.
 
     Creates an ECHO-compliant directory with:
-    - README.md explaining the archive
+    - README.md explaining the archive and naming its profile
     - books.jsonl (one book per line)
-    - library.db (SQLite database snapshot; full exports only)
     - covers/ directory with cover images
     - by-author/ directory with markdown indexes
+    - library.db only with --db (see below)
 
-    With --view, only the selected books are written and the database is
-    never included: it holds the whole library, including soft-deleted books
-    and notes, so shipping it would defeat the view.
+    Profile (contract C20): by default this is a publication. It is built
+    from an explicit list of book fields, and archived books are left out.
+
+    --db adds library.db, a backup-API snapshot of the whole database:
+    archived books, every note and every reading session. That makes the
+    directory a private recovery bundle, and its README says so. With --view
+    the database is never included, since it holds books outside the view.
 
     ECHO is a philosophy for durable personal data archives.
     Learn more: https://github.com/alextowell/longecho
@@ -4165,17 +4250,18 @@ def export_echo(
     Examples:
         book-memex export echo ~/my-library ~/archive/
         book-memex export echo ~/my-library ~/archive/ --owner "John Doe"
-        book-memex export echo ~/my-library ~/archive/ --view favorites --no-db
+        book-memex export echo ~/my-library ~/archive/ --view favorites
+        book-memex export echo ~/my-library ~/backup/ --db    # private recovery bundle
     """
-    from .library_db import Library
     from .exports.echo_export import export_echo as do_echo_export
+    from .exports.timestamps import utc_z
 
     if not library_path.exists():
         console.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
 
         # Get books from view or all books
         if view:
@@ -4185,7 +4271,7 @@ def export_echo(
             books = [tb.book for tb in transformed]
             console.print(f"[blue]Exporting view '{view}' to ECHO format ({len(books)} books)...[/blue]")
         else:
-            books = lib.get_all_books()
+            books = preload_books(lib.session, lib.get_all_books())
             console.print(f"[blue]Exporting {len(books)} books to ECHO format...[/blue]")
 
         # Convert books to entry dicts for the exporter
@@ -4219,7 +4305,7 @@ def export_echo(
                 "file_paths": [bf.path for bf in book.files] if book.files else [],
                 "file_formats": [bf.format for bf in book.files] if book.files else [],
                 "cover_path": cover_path,
-                "added_at": book.created_at.isoformat() if book.created_at else None,
+                "added_at": utc_z(book.created_at),
                 "status": pm.reading_status if pm else None,
                 "rating": pm.rating if pm else None,
                 "favorite": pm.favorite if pm else False,
@@ -4227,7 +4313,9 @@ def export_echo(
             }
             entries.append(entry)
 
-        # The database holds every book (archived ones included), so a
+        # The database holds every book (archived ones included), notes and
+        # reading sessions. A publication never ships it (contract C20,
+        # review B-R3); --db opts in to a private recovery bundle, and a
         # subset export never ships it (book-B-B1).
         db_path = None
         if view:
@@ -4236,8 +4324,13 @@ def export_echo(
                     "[yellow]--db ignored with --view: the database contains books "
                     "outside the view.[/yellow]"
                 )
-        elif include_db is not False:
+        elif include_db:
             db_path = lib.db_path
+            err_console.print(
+                "[yellow]--db: library.db is a full recovery snapshot (archived books, "
+                "notes, reading sessions). This directory is private; do not publish "
+                "it.[/yellow]"
+            )
 
         result = do_echo_export(
             library_path=library_path,
@@ -4252,10 +4345,14 @@ def export_echo(
         console.print(f"  Authors: {result['authors']}")
         console.print(f"  Covers: {result['covers_copied']}")
         if result['db_included']:
-            console.print("  Database: included")
+            console.print("  Database: included (profile: recovery, private)")
+        else:
+            console.print("  Profile: publication (archived books left out)")
         console.print("\n  Verify with: longecho check " + str(output_dir))
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error exporting to ECHO format: {e}[/red]")
         import traceback
@@ -4285,13 +4382,12 @@ def read_book(
     """
     import subprocess
     import platform
-    from .library_db import Library
     from .db.models import ExtractedText
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -4436,12 +4532,11 @@ def review_add(
         book-memex book review add 42 -c "Great book!" -t "Highly Recommended" -r 5
         book-memex book review add 42 -c "Key points: ..." --type summary
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -4500,14 +4595,13 @@ def review_list(
         book-memex book review list 42 --format json
         book-memex book review list 42 --format markdown
     """
-    from .library_db import Library
     from rich.table import Table
     import json
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -4591,12 +4685,11 @@ def review_show(
     Example:
         book-memex book review show 1
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         review = lib.get_review(review_id)
 
         if not review:
@@ -4646,7 +4739,6 @@ def review_edit(
         book-memex book review edit 1 --content "Updated thoughts..."
         book-memex book review edit 1 --rating 4 --title "New Title"
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -4656,7 +4748,7 @@ def review_edit(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         review = lib.get_review(review_id)
 
         if not review:
@@ -4713,12 +4805,11 @@ def review_delete(
         book-memex book review delete 1
         book-memex book review delete 1 --yes  # Skip confirmation
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         review = lib.get_review(review_id)
 
         if not review:
@@ -4779,8 +4870,9 @@ def serve(
     Access the interface at http://localhost:8000 (or the specified host/port).
 
     Configuration:
-        Default server settings are loaded from ~/.config/ebk/config.json
-        Command-line options override config file values.
+        Default server settings are loaded from
+        $XDG_CONFIG_HOME/book-memex/config.json (falling back to an existing
+        ebk config). Command-line options override config file values.
         Use 'book-memex config' to set default library path and server settings.
 
     Examples:
@@ -4809,8 +4901,17 @@ def serve(
             console.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
             raise typer.Exit(code=1)
 
-    if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+    # serve never creates a library (book-B-B13), and never migrates one: a
+    # pending migration is left to `lib migrate`, which snapshots first
+    # (book-B review B-R2).
+    from .open_guard import (
+        MigrationPendingError, NotALibraryError, ensure_library, refuse_if_pending,
+    )
+    try:
+        library_path = ensure_library(library_path)
+        refuse_if_pending(library_path)
+    except (NotALibraryError, MigrationPendingError) as exc:
+        err_console.print(f"[red]Error: {exc}[/red]")
         raise typer.Exit(code=1)
 
     # Resolve host and port. An empty host means loopback: uvicorn would bind
@@ -5035,7 +5136,6 @@ def tag_list(
         book-memex tag list ~/my-library -t Work      - List books tagged with "Work"
         book-memex tag list ~/my-library -t Work -s   - Include books from Work/* subtags
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5044,7 +5144,7 @@ def tag_list(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_service = TagService(lib.session)
 
         if tag_path:
@@ -5117,7 +5217,6 @@ def tag_tree(
         book-memex tag tree ~/my-library              - Show all tags as tree
         book-memex tag tree ~/my-library -r Work      - Show Work tag subtree
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5149,7 +5248,7 @@ def tag_tree(
             print_tree(child, tag_service, prefix + extension, is_last_child)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_service = TagService(lib.session)
 
         if root:
@@ -5204,7 +5303,6 @@ def tag_add(
         book-memex tag add 42 Work/Project-2024 ~/my-library -d "2024 project books"
         book-memex tag add 42 Reading-List ~/my-library -c "#3498db"
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
@@ -5214,7 +5312,7 @@ def tag_add(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_service = TagService(lib.session)
 
         # Get book
@@ -5262,7 +5360,6 @@ def tag_remove(
         book-memex tag remove 42 Work ~/my-library
         book-memex tag remove 42 Work/Project-2024 ~/my-library
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Book
 
@@ -5272,7 +5369,7 @@ def tag_remove(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_service = TagService(lib.session)
 
         # Get book
@@ -5314,7 +5411,6 @@ def tag_rename(
         book-memex tag rename Work Archive ~/my-library
         book-memex tag rename Work/Old Work/Completed ~/my-library
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5323,7 +5419,7 @@ def tag_rename(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_service = TagService(lib.session)
 
         # Get tag stats before rename
@@ -5373,7 +5469,6 @@ def tag_delete(
         book-memex tag delete OldProject ~/my-library -r     - Delete with children
         book-memex tag delete Archive ~/my-library -r -f     - Delete without confirmation
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
 
     library_path = Path(library_path).expanduser()
@@ -5382,7 +5477,7 @@ def tag_delete(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_service = TagService(lib.session)
 
         # Get tag stats
@@ -5446,7 +5541,6 @@ def tag_stats(
         book-memex tag stats ~/my-library              - Overall tag statistics
         book-memex tag stats ~/my-library -t Work      - Stats for specific tag
     """
-    from book_memex.library_db import Library
     from book_memex.services.tag_service import TagService
     from book_memex.db.models import Tag
 
@@ -5456,7 +5550,7 @@ def tag_stats(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         tag_service = TagService(lib.session)
 
         if tag_path:
@@ -5534,12 +5628,11 @@ def queue_list(
         book-memex queue list
         book-memex queue list ~/my-library
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         queue = lib.get_reading_queue()
 
         if not queue:
@@ -5576,6 +5669,8 @@ def queue_list(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5595,12 +5690,11 @@ def queue_add(
         book-memex queue add 42 --position 1       # Add to top of queue
         book-memex queue add 42 -p 3               # Add at position 3
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -5633,12 +5727,11 @@ def queue_remove(
     Examples:
         book-memex queue remove 42
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -5671,12 +5764,11 @@ def queue_move(
         book-memex queue move 42 1         # Move to top
         book-memex queue move 42 3         # Move to position 3
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         book = lib.get_book(book_id)
 
         if not book:
@@ -5708,7 +5800,6 @@ def queue_clear(
         book-memex queue clear
         book-memex queue clear --yes
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
@@ -5719,11 +5810,13 @@ def queue_clear(
             raise typer.Exit()
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         lib.clear_queue()
         console.print("[green]✓ Reading queue cleared[/green]")
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5739,12 +5832,11 @@ def queue_next(
     Examples:
         book-memex queue next
     """
-    from .library_db import Library
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         queue = lib.get_reading_queue()
 
         if not queue:
@@ -5766,6 +5858,8 @@ def queue_next(
 
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5802,13 +5896,12 @@ def view_create(
         book-memex view create complex --from-file my-view.yaml
         book-memex view create english --sql "SELECT id FROM books WHERE language = 'en'"
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         if definition_file:
@@ -5855,6 +5948,8 @@ def view_create(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5874,13 +5969,12 @@ def view_list(
         book-memex view list
         book-memex view list --no-builtin
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         views = svc.list(include_builtin=include_builtin)
@@ -5905,6 +5999,8 @@ def view_list(
         console.print(table)
         lib.close()
 
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5925,13 +6021,12 @@ def view_show(
         book-memex view show programming --limit 50
         book-memex view show my-view --definition
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         if show_definition:
@@ -5976,6 +6071,8 @@ def view_show(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -5994,13 +6091,12 @@ def view_delete(
         book-memex view delete old-view
         book-memex view delete old-view --force
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         view = svc.get(name)
@@ -6042,13 +6138,12 @@ def view_add(
         book-memex view add favorites 42
         book-memex view add my-collection 17
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         svc.add_book(name, book_id)
@@ -6058,6 +6153,8 @@ def view_add(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6075,13 +6172,12 @@ def view_remove(
     Examples:
         book-memex view remove favorites 42
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         svc.remove_book(name, book_id)
@@ -6091,6 +6187,8 @@ def view_remove(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6116,7 +6214,6 @@ def view_set(
         book-memex view set my-view 42 --description "My notes about this book"
         book-memex view set my-view 42 --position 1
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
@@ -6126,7 +6223,7 @@ def view_set(
         raise typer.Exit(code=1)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         svc.set_override(name, book_id, title=title, description=description, position=position)
@@ -6136,6 +6233,8 @@ def view_set(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6155,13 +6254,12 @@ def view_unset(
         book-memex view unset my-view 42                    # Remove all overrides
         book-memex view unset my-view 42 --field title     # Remove only title override
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         if svc.unset_override(name, book_id, field=field):
@@ -6173,6 +6271,8 @@ def view_unset(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6191,13 +6291,12 @@ def view_export(
         book-memex view export my-view                     # Print to stdout
         book-memex view export my-view -o my-view.yaml    # Save to file
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         yaml_content = svc.export_yaml(name)
@@ -6213,6 +6312,8 @@ def view_export(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6231,13 +6332,12 @@ def view_import(
         book-memex view import my-view.yaml
         book-memex view import my-view.yaml --overwrite
     """
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         view = svc.import_file(file_path, overwrite=overwrite)
@@ -6248,6 +6348,8 @@ def view_import(
     except ValueError as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]Error: {e}[/red]")
         raise typer.Exit(code=1)
@@ -6269,7 +6371,6 @@ def view_edit(
     import tempfile
     import subprocess
 
-    from .library_db import Library
     from .views import ViewService
 
     library_path = resolve_library_path(library_path)
@@ -6277,7 +6378,7 @@ def view_edit(
     editor = os.environ.get('EDITOR', 'nano')
 
     try:
-        lib = Library.open(library_path)
+        lib = open_library(library_path)
         svc = ViewService(lib.session)
 
         # Export current definition
@@ -6331,10 +6432,9 @@ def extract_cmd(
     ),
 ):
     """Run the segment extractor on a single book's primary file."""
-    from .library_db import Library
     from book_memex.db.models import Book
 
-    lib = Library.open(resolve_library_path(library_path))
+    lib = open_library(resolve_library_path(library_path))
     try:
         book = lib.session.get(Book, book_id)
         if book is None:
@@ -6369,10 +6469,9 @@ def reindex_content_cmd(
         typer.echo("error: specify --book <id> or --all", err=True)
         raise typer.Exit(code=2)
 
-    from .library_db import Library
     from book_memex.db.models import Book
 
-    lib = Library.open(resolve_library_path(library_path))
+    lib = open_library(resolve_library_path(library_path))
     try:
         from book_memex.services.content_indexer import ContentIndexer
         indexer = ContentIndexer(lib.session, library_path=lib.library_path)
@@ -6418,11 +6517,10 @@ def reindex_metadata_cmd(
         typer.echo("error: specify --book <id> or --all", err=True)
         raise typer.Exit(code=2)
 
-    from .library_db import Library
     from book_memex.db.models import Book
     from book_memex.services.text_extraction import reindex_book_metadata
 
-    lib = Library.open(resolve_library_path(library_path))
+    lib = open_library(resolve_library_path(library_path))
     try:
         if all_books:
             ids = [b.id for b in lib.session.query(Book).all()]
@@ -6440,18 +6538,48 @@ def reindex_metadata_cmd(
         lib.close()
 
 
-@app.command("mcp-serve")
-def mcp_serve(
-    library_path: Optional[Path] = typer.Argument(None, help="Path to library directory"),
-):
-    """Start the MCP server for Claude Code integration."""
-    resolved_path = resolve_library_path(library_path)
+def _run_mcp(library_path: Optional[Path]) -> None:
+    """Shared body of ``mcp`` and its alias ``mcp-serve``.
+
+    stdout is the JSON-RPC channel, so every message here goes to stderr. The
+    library must exist (nothing is created). A pending schema migration is
+    refused, not applied: the snapshot that must precede it takes minutes on
+    a large library, far past the federation's startup timeout, so the
+    person runs ``book-memex lib migrate`` once instead (book-B review B-R2).
+    """
+    from .open_guard import (
+        MigrationPendingError, NotALibraryError, ensure_library, refuse_if_pending,
+    )
+
+    resolved_path = resolve_library_path(library_path, out=err_console)
+    try:
+        ensure_library(resolved_path)
+        refuse_if_pending(resolved_path)
+    except (NotALibraryError, MigrationPendingError) as exc:
+        err_console.print(f"Error: {exc}")
+        raise typer.Exit(code=1)
     try:
         from book_memex.mcp.server import run_server
     except ImportError:
-        console.print("[red]MCP dependencies not installed. Run: pip install book-memex[mcp][/red]")
+        err_console.print("MCP dependencies not installed. Run: pip install 'book-memex[mcp]'")
         raise typer.Exit(code=1)
     run_server(resolved_path)
+
+
+@app.command("mcp")
+def mcp_cmd(
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library directory (uses config default if not specified)"),
+):
+    """Start the stdio MCP server (the workspace's `<archive> mcp`)."""
+    _run_mcp(library_path)
+
+
+@app.command("mcp-serve")
+def mcp_serve(
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library directory (uses config default if not specified)"),
+):
+    """Alias of `mcp` (the name federation configs used before 2026-12)."""
+    _run_mcp(library_path)
 
 
 if __name__ == "__main__":
