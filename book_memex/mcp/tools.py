@@ -158,17 +158,27 @@ def execute_sql_impl(
 # update_books_impl helpers
 # ---------------------------------------------------------------------------
 
+#: Columns update_books refuses, with the reason. The lifecycle has one
+#: path (contract C18): archive_record keeps the first archive time, which
+#: a plain column write overwrote; and changed_at is the C16 cursor that
+#: the archive stamps on every write (a value given here was overwritten).
+_SYSTEM_FIELDS = {
+    "archived_at": "archived_at is not editable here; use archive_record or restore_record",
+    "changed_at": "changed_at is the change cursor; the archive sets it on every write",
+}
+
+
 def _get_book_columns() -> Set[str]:
     """Get updatable column names from Book model."""
     mapper = sa_inspect(Book)
-    skip = {"id", "unique_id", "created_at", "updated_at"}
+    skip = {"id", "unique_id", "created_at", "updated_at", *_SYSTEM_FIELDS}
     return {c.key for c in mapper.column_attrs if c.key not in skip}
 
 
 def _get_personal_columns() -> Set[str]:
     """Get updatable column names from PersonalMetadata model."""
     mapper = sa_inspect(PersonalMetadata)
-    skip = {"id", "book_id"}
+    skip = {"id", "book_id", *_SYSTEM_FIELDS}
     return {c.key for c in mapper.column_attrs if c.key not in skip}
 
 
@@ -334,7 +344,11 @@ _RANGES = {"rating": (0, 5), "reading_progress": (0, 100)}
 
 
 def _validate_fields(fields: Dict[str, Any]) -> Optional[str]:
-    """Enum and range checks for personal fields (audit book-A-B19)."""
+    """Enum and range checks for personal fields (audit book-A-B19), and
+    the system columns update_books refuses (:data:`_SYSTEM_FIELDS`)."""
+    for name, reason in _SYSTEM_FIELDS.items():
+        if name in fields:
+            return reason
     status = fields.get("reading_status")
     if "reading_status" in fields and status is not None and status not in _READING_STATUSES:
         return f"reading_status must be one of {', '.join(_READING_STATUSES)}, got {status!r}"
