@@ -304,6 +304,22 @@ def test_serve_and_server_init_refuse_pending_migration(tmp_path, monkeypatch):
     assert open_guard.pending_migrations(lib) == ["add_uri_columns"]
 
 
+def test_mcp_missing_path_reports_on_stderr_only(tmp_path, monkeypatch):
+    missing = tmp_path / "nope"
+    r = runner.invoke(app, ["mcp", str(missing)])
+    assert r.exit_code == 1
+    assert r.stdout == ""
+    assert "Library not found" in r.stderr
+
+    # No path and no configured default: the hint goes to stderr as well.
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    r = runner.invoke(app, ["mcp"])
+    assert r.exit_code == 1
+    assert r.stdout == ""
+    assert "No library path specified" in r.stderr
+
+
 class _FailingSource:
     """A source connection whose backup writes part of the copy, then is
     interrupted (Ctrl-C, or an exception from the backup API)."""

@@ -58,7 +58,7 @@ def _import_headline(outcome, book) -> str:
     return f"[green]✓ Imported: {title}[/green]"
 
 
-def resolve_library_path(library_path: Optional[Path]) -> Path:
+def resolve_library_path(library_path: Optional[Path], *, out: Optional[Console] = None) -> Path:
     """
     Resolve library path with config fallback.
 
@@ -67,6 +67,8 @@ def resolve_library_path(library_path: Optional[Path]) -> Path:
 
     Args:
         library_path: Optional path provided by user
+        out: Console for the error messages (default: stdout). ``mcp``
+            passes ``err_console``: its stdout is the JSON-RPC channel.
 
     Returns:
         Resolved Path to library
@@ -77,21 +79,22 @@ def resolve_library_path(library_path: Optional[Path]) -> Path:
     """
     from .config import load_config
 
+    out = console if out is None else out
     if library_path is None:
         config = load_config()
         if config.library.default_path:
             library_path = Path(config.library.default_path)
         else:
-            console.print("[red]Error: No library path specified[/red]")
-            console.print("[yellow]Either provide a path or set default with:[/yellow]")
-            console.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
+            out.print("[red]Error: No library path specified[/red]")
+            out.print("[yellow]Either provide a path or set default with:[/yellow]")
+            out.print("[yellow]  book-memex config --library-path ~/my-library[/yellow]")
             raise typer.Exit(code=1)
 
     # A config value or a quoted argument can carry a literal "~" (book-B-B26).
     library_path = Path(library_path).expanduser()
 
     if not library_path.exists():
-        console.print(f"[red]Error: Library not found: {library_path}[/red]")
+        out.print(f"[red]Error: Library not found: {library_path}[/red]")
         raise typer.Exit(code=1)
 
     return library_path
@@ -6529,7 +6532,7 @@ def _run_mcp(library_path: Optional[Path]) -> None:
         MigrationPendingError, NotALibraryError, ensure_library, refuse_if_pending,
     )
 
-    resolved_path = resolve_library_path(library_path)
+    resolved_path = resolve_library_path(library_path, out=err_console)
     try:
         ensure_library(resolved_path)
         refuse_if_pending(resolved_path)
