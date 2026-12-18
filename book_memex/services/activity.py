@@ -46,22 +46,49 @@ _EVENTS = {
     ],
 }
 
+def note_hidden_with_books_sql(alias: str = "m") -> str:
+    """SQL true when the note *alias* links at least one book and every
+    linked book is archived: the note is hidden with its books unless the
+    caller asks for archived rows (review F4). A collection note (no book)
+    and a note whose book was hard-deleted (``orphan_book_uris``) are not."""
+    linked = ("SELECT 1 FROM marginalia_books mb JOIN books bk ON bk.id = mb.book_id "
+              f"WHERE mb.marginalia_id = {alias}.id")
+    return f"(EXISTS ({linked}) AND NOT EXISTS ({linked} AND bk.archived_at IS NULL))"
+
+
+def live_note_sql(alias: str = "m") -> str:
+    """SQL for a note listed by default: not archived, not hidden with its books."""
+    return f"({alias}.archived_at IS NULL AND NOT {note_hidden_with_books_sql(alias)})"
+
+
+def _first_book_sql(live_only: bool) -> str:
+    live = " AND bk.archived_at IS NULL" if live_only else ""
+    return ("(SELECT bk.unique_id FROM marginalia_books mb JOIN books bk ON bk.id = mb.book_id "
+            f"WHERE mb.marginalia_id = m.id{live} ORDER BY bk.id LIMIT 1)")
+
+
+# kind -> (FROM clause, id column, label, book id column, book id column when
+# archived rows are hidden, conditions that hide archived rows). A reading
+# session of an archived book and a note whose books are all archived are
+# hidden with the book: the book's title and URI must not surface (review F4).
 _SOURCES = {
-    "book": ("FROM books b", "b.unique_id", "b.title", "b.unique_id", "b.archived_at"),
+    "book": ("FROM books b", "b.unique_id", "b.title", "b.unique_id", "b.unique_id",
+             ("b.archived_at IS NULL",)),
     "marginalia": (
         "FROM marginalia m",
         "m.uuid",
         "coalesce(m.content, m.highlighted_text)",
-        "(SELECT bk.unique_id FROM marginalia_books mb JOIN books bk ON bk.id = mb.book_id "
-        "WHERE mb.marginalia_id = m.id ORDER BY bk.id LIMIT 1)",
-        "m.archived_at",
+        _first_book_sql(False),
+        _first_book_sql(True),
+        ("m.archived_at IS NULL", f"NOT {note_hidden_with_books_sql('m')}"),
     ),
     "reading": (
         "FROM reading_sessions r JOIN books rb ON rb.id = r.book_id",
         "r.uuid",
         "rb.title",
         "rb.unique_id",
-        "r.archived_at",
+        "rb.unique_id",
+        ("r.archived_at IS NULL", "rb.archived_at IS NULL"),
     ),
 }
 
@@ -108,7 +135,10 @@ def recent_activity(
     caller uses the extra one to report ``has_more``).
 
     Each event: ``{"at", "kind", "event", "uri", "label", "book_uri"}``.
-    ``label`` is the book title, or the first characters of a note.
+    ``label`` is the book title, or the first characters of a note. Without
+    ``include_archived``, archived records are left out, and so are the
+    reading sessions of archived books and notes whose books are all
+    archived; a note's ``book_uri`` is then its first live book.
     """
     wanted = list(ACTIVITY_KINDS) if not kinds else list(dict.fromkeys(kinds))
     unknown = [k for k in wanted if k not in ACTIVITY_KINDS]
@@ -123,13 +153,14 @@ def recent_activity(
 
     parts = []
     for kind in wanted:
-        source, id_col, label_col, book_col, archived_col = _SOURCES[kind]
+        source, id_col, label_col, book_all, book_live, live_conds = _SOURCES[kind]
+        book_col = book_all if include_archived else book_live
         for event, at_col, cond in _EVENTS[kind]:
             if event == "archived" and not include_archived:
                 continue
             where = [cond]
             if not include_archived:
-                where.append(f"{archived_col} IS NULL")
+                where.extend(live_conds)
             if since_text is not None:
                 where.append(f"julianday({at_col}) >= julianday(:since)")
             parts.append(
@@ -200,8 +231,10 @@ MARGINALIA_SCOPE_SQL = marginalia_scope_sql("m")
 def library_stats(session: Session) -> Dict[str, Any]:
     """Counts an agent (or ``memex doctor``) can read cheaply.
 
-    Live means ``archived_at IS NULL`` (for files and segments, also a live
-    book). ``content_index`` reports coverage of the per-segment index that
+    Live means ``archived_at IS NULL`` (for files, segments and reading
+    sessions, also a live book; for notes, not hidden with their books, see
+    :func:`note_hidden_with_books_sql`); ``archived`` counts the rest, so
+    live plus archived is the total. ``content_index`` reports coverage of the per-segment index that
     ``search_content``, ``get_segments`` and fragment resolution read, and of
     the metadata index ``books_fts``; ``legacy_chunks_present`` flags the
     pre-2026 ``text_chunks`` table that the content-index repair replaces
@@ -236,20 +269,23 @@ def library_stats(session: Session) -> Dict[str, Any]:
 
     scopes = rows(
         f"SELECT {MARGINALIA_SCOPE_SQL} AS k, COUNT(*) AS n FROM marginalia m "
-        "WHERE m.archived_at IS NULL GROUP BY k ORDER BY k"
+        f"WHERE {live_note_sql('m')} GROUP BY k ORDER BY k"
     )
+    live_notes = sum(n for _, n in scopes)
     marginalia = {
-        "live": sum(n for _, n in scopes),
-        "archived": _scalar(session, "SELECT COUNT(*) FROM marginalia WHERE archived_at IS NOT NULL"),
+        "live": live_notes,
+        "archived": _scalar(session, "SELECT COUNT(*) FROM marginalia") - live_notes,
         "by_scope": {k: n for k, n in scopes},
     }
+    live_session = "r.archived_at IS NULL AND rb.archived_at IS NULL"
+    sessions_from = "FROM reading_sessions r JOIN books rb ON rb.id = r.book_id"
+    live_sessions = _scalar(session, f"SELECT COUNT(*) {sessions_from} WHERE {live_session}")
     reading = {
-        "live": _scalar(session, "SELECT COUNT(*) FROM reading_sessions WHERE archived_at IS NULL"),
-        "archived": _scalar(
-            session, "SELECT COUNT(*) FROM reading_sessions WHERE archived_at IS NOT NULL"),
+        "live": live_sessions,
+        "archived": _scalar(session, "SELECT COUNT(*) FROM reading_sessions") - live_sessions,
         "open": _scalar(
             session,
-            "SELECT COUNT(*) FROM reading_sessions WHERE archived_at IS NULL AND end_time IS NULL",
+            f"SELECT COUNT(*) {sessions_from} WHERE {live_session} AND r.end_time IS NULL",
         ),
     }
 

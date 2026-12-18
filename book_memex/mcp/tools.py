@@ -831,12 +831,18 @@ def list_marginalia_impl(
 
     With ``target_uri`` (a book URI; ``book_id`` is the deprecated integer
     form) only that book's notes, in reading order (pinned, page, newest);
-    without it every note, most recently changed first. ``since`` keeps
-    notes created or updated at or after that ISO 8601 time. ``scope``
-    filters by highlight, book_note, collection_note or cross_book_note.
+    without it every note, most recently changed first (before contract v2
+    the no-target call listed collection notes only: ``scope=
+    "collection_note"`` gives that list). Without a target and without
+    ``include_archived``, notes whose linked books are all archived are left
+    out with them. ``since`` keeps notes created or updated at or after that
+    ISO 8601 time. ``scope`` filters by highlight, book_note,
+    collection_note or cross_book_note.
     Returns ``{"marginalia": [...], "has_more", "next_offset"?}``.
     """
-    from book_memex.services.activity import marginalia_scope_sql, parse_since
+    from book_memex.services.activity import (
+        marginalia_scope_sql, note_hidden_with_books_sql, parse_since,
+    )
 
     lim = _clamp_limit(limit, "list_marginalia")
     off = _clamp_offset(offset)
@@ -851,6 +857,8 @@ def list_marginalia_impl(
         q = q.join(marginalia_books).filter(marginalia_books.c.book_id == book.id)
     if not include_archived:
         q = q.filter(Marginalia.archived_at.is_(None))
+        if book is None:
+            q = q.filter(text("NOT " + note_hidden_with_books_sql("marginalia")))
     if scope is not None:
         q = q.filter(text(marginalia_scope_sql("marginalia") + " = :scope")
                      .bindparams(scope=scope))
@@ -1020,7 +1028,8 @@ def list_reading_sessions_impl(
     offset: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Reading sessions, newest first (contract C23). With ``book_uri`` (or
-    the deprecated ``book_id``) one book's; otherwise all. ``since`` keeps
+    the deprecated ``book_id``) one book's; otherwise all, leaving out the
+    sessions of archived books unless ``include_archived``. ``since`` keeps
     sessions started at or after that time. Returns
     ``{"reading_sessions": [...], "has_more", "next_offset"?}``."""
     from book_memex.services.activity import parse_since
@@ -1035,6 +1044,9 @@ def list_reading_sessions_impl(
         q = q.filter(ReadingSession.book_id == book.id)
     if not include_archived:
         q = q.filter(ReadingSession.archived_at.is_(None))
+        if book is None:
+            q = q.join(Book, Book.id == ReadingSession.book_id).filter(
+                Book.archived_at.is_(None))
     since_text = parse_since(since)
     if since_text is not None:
         q = q.filter(text("julianday(reading_sessions.start_time) >= julianday(:since)")

@@ -352,7 +352,8 @@ def create_mcp_server(
         description=(
             "What happened in the library, newest first: books added, notes "
             "created or edited, reading sessions started or ended (archive "
-            "events with include_archived). Optional since (ISO 8601) and kinds "
+            "events, and the notes and sessions of archived books, only with "
+            "include_archived). Optional since (ISO 8601) and kinds "
             "(book, marginalia, reading). limit 1..200 (default 50), offset; "
             "returns {events, has_more, next_offset}."
         ),
@@ -524,7 +525,8 @@ def create_mcp_server(
     @tool(
         name="list_reading_sessions",
         description=(
-            "Reading sessions, newest first: one book's (book_uri) or all. "
+            "Reading sessions, newest first: one book's (book_uri) or all "
+            "(archived books' sessions only with include_archived). "
             "Optional since (ISO 8601, start time). limit 1..200 (default 50), "
             "offset; returns {reading_sessions, has_more, next_offset}. "
             "`book_id` is a deprecated alias of book_uri."

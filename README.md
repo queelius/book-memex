@@ -275,7 +275,9 @@ The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`)
   book), `get_segments` (a book's text, bounded by segments and characters),
   `recent_activity` and `library_stats`. Search words match literally;
   `raw_fts=true` opts into FTS5 syntax. Lists take `limit` and `offset` and
-  return `has_more` and `next_offset`.
+  return `has_more` and `next_offset`. Archived records stay out of default
+  results, and so do the reading sessions of an archived book and notes
+  whose books are all archived; `include_archived=true` shows them.
 - `add_marginalia`, `list_marginalia`, `update_marginalia`, the reading-session
   and progress tools, `update_books`, and `archive_record` / `restore_record`
   for books, notes and sessions. Hard delete over MCP (`hard=true`) is refused

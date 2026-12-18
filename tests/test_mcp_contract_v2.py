@@ -627,6 +627,59 @@ def test_archived_rows_do_not_leak_into_default_results(library, tmp_path):
     assert results["search_books"]["books"] == []
 
 
+def test_live_children_of_an_archived_book_stay_out_of_default_results(library, tmp_path):
+    """Review F4: a live reading session and a live note on an archived book
+    surfaced the book's title and URI through recent_activity,
+    list_reading_sessions and list_marginalia, and counted as live."""
+    from arkiv.kit.testing import Sentinels
+
+    lib, uris = library
+    w = Wire(create_mcp_server(lib))
+    s = Sentinels()
+    src = tmp_path / "secret.txt"
+    src.write_text("plain words")
+    title = s.private("archived book title")
+    secret_book = lib.add_book(src, metadata={"title": title, "creators": ["A"]},
+                               extract_text=False, extract_cover=False)
+    secret_uri = secret_book.uri
+    before = w.ok("library_stats")
+    w.ok("start_reading_session", book_uri=secret_uri)
+    note_body = s.private("note on an archived book")
+    w.ok("add_marginalia", target_uris=[secret_uri], body=note_body)
+    # A note on a live and an archived book stays, pointing at the live one.
+    shared = w.ok("add_marginalia", target_uris=[secret_uri, uris["epub"]],
+                  body=s.control("cross-book note"))
+    w.ok("archive_record", uri=secret_uri)
+
+    out = tmp_path / "outputs"
+    out.mkdir()
+    results = {
+        "recent_activity": w.ok("recent_activity"),
+        "list_reading_sessions": w.ok("list_reading_sessions"),
+        "list_marginalia": w.ok("list_marginalia", scope="cross_book_note"),
+        "book_notes": w.ok("list_marginalia", scope="book_note"),
+    }
+    (out / "results.json").write_text(json.dumps(results), encoding="utf-8")
+    s.assert_clean(out)
+    assert secret_uri not in json.dumps(results["recent_activity"])
+    assert results["list_reading_sessions"]["reading_sessions"] == []
+    shared_events = [e for e in results["recent_activity"]["events"]
+                     if e["uri"] == shared["uri"]]
+    assert shared_events and all(e["book_uri"] == uris["epub"] for e in shared_events)
+
+    stats = w.ok("library_stats")
+    assert stats["reading_sessions"]["live"] == before["reading_sessions"]["live"]
+    assert stats["reading_sessions"]["open"] == before["reading_sessions"]["open"]
+    assert stats["marginalia"]["live"] == before["marginalia"]["live"] + 1   # the shared note
+
+    # include_archived shows them, the archived book's title included.
+    shown = w.ok("recent_activity", include_archived=True)
+    assert any(e["label"] == title for e in shown["events"] if e["kind"] == "reading")
+    assert len(w.ok("list_reading_sessions", include_archived=True)["reading_sessions"]) == 1
+    # Naming the archived book explicitly still lists its session.
+    assert len(w.ok("list_reading_sessions", book_uri=secret_uri)["reading_sessions"]) == 1
+
+
 # ---------------------------------------------------------------------------
 # Opening an older library adds the tombstones table (cheap, additive)
 # ---------------------------------------------------------------------------
