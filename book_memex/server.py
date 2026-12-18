@@ -448,7 +448,7 @@ def read_book(request: Request, book_id: int):
         return _templates.TemplateResponse(request, "reader_error.html", {
             "error_title": "No readable file",
             "error_message": "This book has no files attached. Import a file first.",
-        })
+        }, headers=_READER_HEADERS)
 
     fmt = pf.format.lower()
     if fmt not in ("epub", "pdf"):
@@ -456,7 +456,7 @@ def read_book(request: Request, book_id: int):
             "error_title": "Format not supported",
             "error_message": f"Format \"{fmt}\" is not supported in the reader. "
                              "Only EPUB and PDF files can be opened.",
-        })
+        }, headers=_READER_HEADERS)
 
     author = ", ".join(a.name for a in book.authors) if book.authors else "Unknown"
     book_json = _safe_json_for_script({
@@ -471,7 +471,7 @@ def read_book(request: Request, book_id: int):
         "title": book.title,
         "format": fmt,
         "book_json": book_json,
-    })
+    }, headers=_READER_HEADERS)
 
 
 @app.get("/read/{book_id}/file")
@@ -511,6 +511,36 @@ SPA_CSP = (
     "form-action 'self'; "
     "frame-ancestors 'none'"
 )
+
+
+# Content-Security-Policy for the browser reader (/read/{id}). Same idea as
+# SPA_CSP: scripts only from this origin, and the book data travels in a
+# non-executed JSON block. Styles allow 'unsafe-inline' because EPUB.js renders
+# chapters (with their own style attributes and <style> elements) into
+# same-origin frames that inherit this policy, and applies reader themes the
+# same way; EPUB scripts stay blocked. Frames and images may use blob: URLs,
+# which EPUB.js creates for chapters and their images, and base-uri is 'self'
+# because EPUB.js gives each chapter a <base> at its path inside the book.
+# PDF.js runs its worker from /static/vendor.
+READER_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data: blob:; "
+    "connect-src 'self'; "
+    "frame-src 'self' blob:; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+_READER_HEADERS = {
+    "Content-Security-Policy": READER_CSP,
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 @app.get("/", response_class=HTMLResponse)

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html data-reader-theme="light">
+<html data-reader-theme="light" data-pdf-worker="/static/vendor/pdf.worker.min.mjs">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,15 +13,13 @@
   <script src="/static/vendor/jszip.min.js"></script>
   <script src="/static/vendor/epub.min.js"></script>
   {% elif format == "pdf" %}
-  <script>
-    // PDF.js runs its parser in a Web Worker; point it at the vendored copy.
-    window.PDFJS_WORKER_SRC = "/static/vendor/pdf.worker.min.mjs";
-  </script>
+  <!-- PDF.js runs its parser in a Web Worker; reader.js points it at the
+       vendored copy named by data-pdf-worker on <html>. -->
   <script src="/static/vendor/pdf.min.mjs" type="module"></script>
   {% endif %}
-  <script>
-    window.BOOK = {{ book_json | safe }};
-  </script>
+  <!-- Book data as a JSON data block: it is never executed, so the page's
+       Content-Security-Policy can forbid inline script. -->
+  <script type="application/json" id="book-data">{{ book_json | safe }}</script>
 </head>
 <body>
   <header id="reader-toolbar">

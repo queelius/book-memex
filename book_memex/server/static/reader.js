@@ -11,7 +11,13 @@
 (function () {
   "use strict";
 
-  var BOOK = window.BOOK;
+  // The book's data comes in a non-executed JSON block (see reader.html), so
+  // the page needs no inline script under its Content-Security-Policy.
+  var BOOK = null;
+  var $bookData = document.getElementById("book-data");
+  if ($bookData) {
+    try { BOOK = JSON.parse($bookData.textContent); } catch (e) { BOOK = null; }
+  }
   if (!BOOK) return;
 
   var $viewer         = document.getElementById("viewer");
@@ -326,11 +332,14 @@
           container.textContent = "Could not load PDF.js library.";
           return;
         }
-        if (window.PDFJS_WORKER_SRC) {
-          pdfjsLib.GlobalWorkerOptions.workerSrc = window.PDFJS_WORKER_SRC;
+        var workerSrc = document.documentElement.getAttribute("data-pdf-worker");
+        if (workerSrc) {
+          pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
         }
 
-        pdfDoc = await pdfjsLib.getDocument(url).promise;
+        // isEvalSupported: false keeps PDF.js from probing `new Function`,
+        // which the reader's Content-Security-Policy forbids.
+        pdfDoc = await pdfjsLib.getDocument({ url: url, isEvalSupported: false }).promise;
         totalPages = pdfDoc.numPages;
 
         for (var i = 1; i <= totalPages; i++) {

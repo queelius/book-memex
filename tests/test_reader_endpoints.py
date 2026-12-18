@@ -59,7 +59,7 @@ def test_read_epub_returns_html(client_with_epub):
     r = client.get(f"/read/{book.id}")
     assert r.status_code == 200
     assert "text/html" in r.headers["content-type"]
-    assert "window.BOOK" in r.text
+    assert '<script type="application/json" id="book-data">' in r.text
     assert "epub" in r.text.lower()
 
 
@@ -113,7 +113,7 @@ def test_reader_template_pdf_branch_has_no_cdn():
     text = template.read_text()
     assert "cdn.jsdelivr.net" not in text
     assert "/static/vendor/pdf.min.mjs" in text
-    assert 'PDFJS_WORKER_SRC = "/static/vendor/pdf.worker.min.mjs"' in text
+    assert 'data-pdf-worker="/static/vendor/pdf.worker.min.mjs"' in text
 
 
 def test_read_nonexistent_book_returns_404(client_with_epub):
@@ -181,7 +181,44 @@ def test_read_escapes_script_tag_in_title(sample_epub):
         # The <title> tag uses Jinja2 autoescape; the injected JSON uses
         # our own escaping. Neither path should emit a literal </script>.
         assert "</script><img" not in r.text
-        # The escaped form should be present inside window.BOOK.
+        # The escaped form should be present inside the book-data block.
         assert "\\u003c/script\\u003e" in r.text
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+# ── Content-Security-Policy (Wave 2 followup) ───────────────
+
+
+def test_reader_sends_strict_csp(client_with_epub):
+    """No inline script may run on the reader page. Checked in headless Chrome
+    during the change: EPUB chapters, their inline styles and images (blob:),
+    chapter navigation and PDF rendering all work with no violation."""
+    from book_memex.server import READER_CSP
+
+    client, book, _ = client_with_epub
+    r = client.get(f"/read/{book.id}")
+    csp = r.headers["content-security-policy"]
+    assert csp == READER_CSP
+    directives = dict(d.strip().split(" ", 1) for d in csp.split(";") if d.strip())
+    assert directives["script-src"] == "'self'"
+    assert directives["object-src"] == "'none'"
+    assert directives["frame-ancestors"] == "'none'"
+    assert "unsafe-eval" not in csp and "*" not in csp and "http" not in csp
+    assert r.headers["x-content-type-options"] == "nosniff"
+
+
+def test_reader_template_has_no_executable_inline_script():
+    import re
+    import book_memex.server as server_mod
+
+    text = (Path(server_mod.__file__).parent / "server" / "templates" / "reader.html").read_text()
+    for tag in re.findall(r"<script\b[^>]*>", text):
+        assert "src=" in tag or 'type="application/json"' in tag, tag
+    assert not re.search(r"\son[a-z]+\s*=", text)
+
+
+def test_reader_error_page_sends_csp(client_with_txt):
+    client, book = client_with_txt[0], client_with_txt[1]
+    r = client.get(f"/read/{book.id}")
+    assert "script-src 'self'" in r.headers["content-security-policy"]
