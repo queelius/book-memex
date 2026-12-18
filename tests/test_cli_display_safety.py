@@ -64,7 +64,8 @@ def hostile_lib(tmp_path):
         src2 = tmp_path / "src2.txt"
         src2.write_text("other synthetic content")
         lib.add_book(
-            src2, {"title": "Second " + HOSTILE, "creators": ["Other " + HOSTILE], "language": "fr\x1b[2J\x9b\u202e"},
+            src2, {"title": "Second " + HOSTILE, "creators": ["Other " + HOSTILE],
+                   "language": "fr\x1b[2J\x9b\u202e\nForged"},
             extract_text=False, extract_cover=False,
         )
         lib.add_review(book_id, content="Review " + HOSTILE + " " + LONG, title="Head " + HOSTILE)
@@ -90,6 +91,24 @@ def hostile_lib(tmp_path):
 # Raw C0 (except TAB and LF), DEL and C1; bidi embeddings, overrides, isolates.
 RAW_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 BIDI = re.compile("[\u202a-\u202e\u2066-\u2069]")
+
+
+# What a single-line command shows of a hostile value once neutralized: a
+# title (its bidi override and its newline replaced) or, for `query stats`,
+# the second book's language.
+TITLE_SHOWN = "31m\ufffdTxt\ufffdForged"
+LANGUAGE_SHOWN = "fr\ufffd[2J\ufffd\ufffd\ufffdForged"
+
+
+def assert_one_line(text: str) -> None:
+    """Every hostile value stayed on its own line, shown in full."""
+    assert TITLE_SHOWN in text or LANGUAGE_SHOWN in text, text
+    assert "Txt\n" not in text and "\u202e\n" not in text
+    # The text after the newline never starts a line of its own (a table
+    # row's borders and padding aside).
+    forged = [line for line in text.splitlines()
+              if line.lstrip(" \u2502\u2503|").startswith("Forged")]
+    assert not forged, forged
 
 
 def assert_inert(text: str, *, body: bool = False, replaced: bool = True) -> None:
@@ -390,9 +409,12 @@ class TestHumanOutputIsInert:
     @pytest.mark.parametrize("template", SINGLE_LINE_COMMANDS, ids=lambda t: " ".join(t[:3]))
     def test_single_line_fields(self, hostile_lib, tmp_path, template):
         path, book_id = hostile_lib
-        r = runner.invoke(app, _argv(template, path, book_id, tmp_path))
+        # Wide enough that no cell is cut before the value's bidi override
+        # and newline: at 80 columns a truncated title hid both (review F4).
+        r = runner.invoke(app, _argv(template, path, book_id, tmp_path), env={"COLUMNS": "200"})
         assert r.exit_code == 0, r.output
         assert_inert(r.output)
+        assert_one_line(r.output)
 
     @pytest.mark.parametrize("template, newline", BODY_COMMANDS, ids=lambda t: " ".join(t[:3]) if isinstance(t, list) else str(t))
     def test_body_views_keep_newlines_only(self, hostile_lib, tmp_path, template, newline):
