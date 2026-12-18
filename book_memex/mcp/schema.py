@@ -129,9 +129,9 @@ TABLE_NOTES: Dict[str, str] = {
     "book_aliases": "book ids merged into another book; their URIs resolve to book_id",
     "schema_versions": "applied migrations (internal)",
     "heavy_migrations": "applied `lib migrate` steps: FTS rebuilds, backfills (internal)",
-    "concepts": "unused knowledge-graph prototype",
-    "book_concepts": "unused knowledge-graph prototype",
-    "concept_relations": "unused knowledge-graph prototype",
+    "concepts": "retired knowledge-graph prototype (never written; `lib migrate` drops it)",
+    "book_concepts": "retired knowledge-graph prototype (never written; `lib migrate` drops it)",
+    "concept_relations": "retired knowledge-graph prototype (never written; `lib migrate` drops it)",
     "extracted_texts": "full extracted text per file (used by similarity and books_fts)",
 }
 

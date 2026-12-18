@@ -212,6 +212,44 @@ def _backfill_changed_at(conn: Connection) -> None:
         conn.execute(text(f'UPDATE "{table}" SET {CHANGE_COLUMN} = :t'), {"t": stamp})
 
 
+#: The knowledge-graph prototype's tables, children first. Nothing in
+#: book-memex ever wrote them (audit book-B D3; graphs belong to the
+#: federation), and the ORM models are gone, so ``lib migrate`` drops them.
+RETIRED_CONCEPT_TABLES = ("concept_relations", "book_concepts", "concepts")
+
+
+class RetiredTablesNotEmptyError(RuntimeError):
+    """A retired table holds rows, so ``lib migrate`` will not drop it."""
+
+
+def _drop_concept_tables(conn: Connection) -> None:
+    """Drop the unused ``concepts`` / ``book_concepts`` / ``concept_relations``.
+
+    Emptiness is asserted first, for all three together: if any holds a row
+    (book-memex never wrote one, so it came from elsewhere), nothing is
+    dropped and the step fails with the row counts, leaving the earlier
+    steps applied and this one pending. ``lib migrate`` has already written
+    its snapshot of ``library.db`` before any heavy step runs.
+    """
+    present = [
+        t for t in RETIRED_CONCEPT_TABLES
+        if conn.execute(
+            text("SELECT 1 FROM sqlite_master WHERE type='table' AND name=:t"), {"t": t}
+        ).fetchone()
+    ]
+    counts = {t: conn.execute(text(f'SELECT COUNT(*) FROM "{t}"')).scalar() for t in present}
+    nonempty = {t: n for t, n in counts.items() if n}
+    if nonempty:
+        listed = ", ".join(f"{t}: {n}" for t, n in nonempty.items())
+        raise RetiredTablesNotEmptyError(
+            f"the retired concept tables hold rows ({listed}); nothing was dropped. "
+            "book-memex never writes them, so copy the rows out if you need them, "
+            "delete them, and run `book-memex lib migrate <library>` again."
+        )
+    for table in present:
+        conn.execute(text(f'DROP TABLE "{table}"'))
+
+
 HEAVY_STEPS: List[HeavyStep] = [
     HeavyStep(
         "book_content_fts_columns",
@@ -233,6 +271,12 @@ HEAVY_STEPS: List[HeavyStep] = [
         "Stamp changed_at on every book, note and reading session; then declare it "
         "as the change cursor",
         _backfill_changed_at,
+    ),
+    HeavyStep(
+        "drop_concept_tables",
+        "Drop the unused concepts, book_concepts and concept_relations tables "
+        "(only when all three are empty)",
+        _drop_concept_tables,
     ),
 ]
 

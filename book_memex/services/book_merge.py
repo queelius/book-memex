@@ -38,7 +38,7 @@ from sqlalchemy import delete, text, update
 from sqlalchemy.orm import Session
 
 from book_memex.db.models import (
-    Book, BookAlias, BookConcept, Contributor, Cover, File, Identifier,
+    Book, BookAlias, Contributor, Cover, File, Identifier,
     PersonalMetadata, ReadingSession, Review, ViewOverride, utc_now, utc_stamp,
 )
 
@@ -196,8 +196,17 @@ def merge_book_into(
     session.execute(
         update(Cover).where(Cover.book_id == source_id).values(book_id=target_id, is_primary=False)
     )
-    for model in (Contributor, BookConcept, ReadingSession):
+    for model in (Contributor, ReadingSession):
         session.execute(update(model).where(model.book_id == source_id).values(book_id=target_id))
+    # A library not yet through `lib migrate` still has the retired
+    # book_concepts table (drop_concept_tables); keep any link it holds.
+    if session.execute(text(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='book_concepts'"
+    )).first():
+        session.execute(
+            text("UPDATE OR IGNORE book_concepts SET book_id = :t WHERE book_id = :s"),
+            {"t": target_id, "s": source_id},
+        )
 
     existing_ids = {(i.scheme, i.value) for i in target.identifiers}
     for ident in list(source.identifiers):

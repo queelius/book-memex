@@ -112,7 +112,6 @@ class Book(Base):
     identifiers = relationship('Identifier', back_populates='book', cascade='all, delete-orphan')
     files = relationship('File', back_populates='book', cascade='all, delete-orphan')
     covers = relationship('Cover', back_populates='book', cascade='all, delete-orphan')
-    concepts = relationship('BookConcept', back_populates='book', cascade='all, delete-orphan')
     sessions = relationship('ReadingSession', back_populates='book', cascade='all, delete-orphan')
     marginalia = relationship('Marginalia', secondary=marginalia_books, back_populates='books', lazy='selectin')
     personal = relationship('PersonalMetadata', back_populates='book', uselist=False, cascade='all, delete-orphan')
@@ -437,68 +436,10 @@ class Cover(Base):
         return f"<Cover(id={self.id}, book_id={self.book_id}, path='{self.path}')>"
 
 
-class Concept(Base):
-    """Knowledge graph concepts."""
-    __tablename__ = 'concepts'
-
-    id = Column(Integer, primary_key=True)
-    name = Column(String(200), nullable=False, unique=True, index=True)
-    description = Column(Text)
-    concept_type = Column(String(50), default='idea')  # definition, idea, theory, principle
-    importance_score = Column(Float, default=0.0, index=True)  # PageRank score
-
-    created_at = Column(DateTime, default=utc_now, nullable=False)
-
-    # Relationships
-    book_concepts = relationship('BookConcept', back_populates='concept', cascade='all, delete-orphan')
-    outgoing_relations = relationship('ConceptRelation', foreign_keys='ConceptRelation.source_id', back_populates='source', cascade='all, delete-orphan')
-    incoming_relations = relationship('ConceptRelation', foreign_keys='ConceptRelation.target_id', back_populates='target', cascade='all, delete-orphan')
-
-    def __repr__(self):
-        return f"<Concept(id={self.id}, name='{self.name}')>"
-
-
-class BookConcept(Base):
-    """Link between books and concepts they discuss."""
-    __tablename__ = 'book_concepts'
-
-    id = Column(Integer, primary_key=True)
-    book_id = Column(Integer, ForeignKey('books.id', ondelete='CASCADE'), nullable=False)
-    concept_id = Column(Integer, ForeignKey('concepts.id', ondelete='CASCADE'), nullable=False)
-
-    page_references = Column(JSON)  # Array of page numbers
-    quote_examples = Column(JSON)  # Array of relevant quotes
-    confidence_score = Column(Float, default=1.0)
-
-    book = relationship('Book', back_populates='concepts')
-    concept = relationship('Concept', back_populates='book_concepts')
-
-    __table_args__ = (
-        UniqueConstraint('book_id', 'concept_id', name='uix_book_concept'),
-    )
-
-
-class ConceptRelation(Base):
-    """Relationships between concepts (knowledge graph edges)."""
-    __tablename__ = 'concept_relations'
-
-    id = Column(Integer, primary_key=True)
-    source_id = Column(Integer, ForeignKey('concepts.id', ondelete='CASCADE'), nullable=False)
-    target_id = Column(Integer, ForeignKey('concepts.id', ondelete='CASCADE'), nullable=False)
-
-    relation_type = Column(String(50), nullable=False)  # supports, contradicts, extends, examples, causes
-    strength = Column(Float, default=1.0)  # 0-1
-    evidence_book_id = Column(Integer, ForeignKey('books.id', ondelete='SET NULL'))
-
-    source = relationship('Concept', foreign_keys=[source_id], back_populates='outgoing_relations')
-    target = relationship('Concept', foreign_keys=[target_id], back_populates='incoming_relations')
-    evidence_book = relationship('Book')
-
-    __table_args__ = (
-        UniqueConstraint('source_id', 'target_id', 'relation_type', name='uix_concept_relation'),
-        Index('idx_relation_source', 'source_id'),
-        Index('idx_relation_target', 'target_id'),
-    )
+# The Concept / BookConcept / ConceptRelation models (a knowledge-graph
+# prototype nothing ever wrote) were removed in December 2026; `lib migrate`
+# drops their tables (heavy step drop_concept_tables). Recover the models with
+# `git show 1e938cd:book_memex/db/models.py`.
 
 
 class ReadingSession(Base):
@@ -893,7 +834,7 @@ from sqlalchemy.orm import Session as _Session  # noqa: E402
 #: review). Linking one of those is a change to that record, not to the
 #: book: it must not move the book's edit time, which an arkiv import sets
 #: to the bundle's for the next merge's comparison.
-_BOOK_FOREIGN_ATTRS = frozenset({"marginalia", "sessions", "concepts", "reviews", "changed_at"})
+_BOOK_FOREIGN_ATTRS = frozenset({"marginalia", "sessions", "reviews", "changed_at"})
 
 
 def _book_modified(book) -> bool:
