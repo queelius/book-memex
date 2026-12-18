@@ -181,6 +181,9 @@ class ReadOnlySQLExecutor:
                 deadline_s=None,
             )
         except ReadOnlyQueryError as exc:
+            if exc.code == "not_a_query":
+                # The wording `query sql` users (and its tests) know.
+                return {"error": "Only SELECT queries are allowed"}
             return {"error": str(exc)}
         columns = envelope["columns"]
         result: Dict[str, Any] = {

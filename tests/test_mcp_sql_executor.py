@@ -32,6 +32,11 @@ class TestReadOnlySQLExecutor:
         result = executor.execute("UPDATE books SET title='hacked'")
         assert "error" in result
 
+    def test_statement_gate_keeps_the_cli_wording(self, executor):
+        """`query sql` prints this message; the kit's gate is mapped to it."""
+        for sql in ("DELETE FROM books", "INSERT INTO books (title) VALUES ('x')"):
+            assert executor.execute(sql) == {"error": "Only SELECT queries are allowed"}
+
     def test_rejects_delete(self, executor):
         result = executor.execute("DELETE FROM books")
         assert "error" in result
