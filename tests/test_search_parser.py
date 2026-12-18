@@ -54,7 +54,7 @@ class TestSearchQueryParserBasicParsing:
         assert result.tokens[0].type == "text"
         assert result.tokens[0].value == "python"
         assert result.tokens[0].negated is False
-        assert result.fts_query == "python"
+        assert result.fts_query == '"python"'  # quoted: punctuation is data
         assert result.has_fts_terms()
 
     def test_parse_multiple_words_creates_multiple_text_tokens(self):
@@ -68,7 +68,7 @@ class TestSearchQueryParserBasicParsing:
         assert len(result.tokens) == 2
         assert result.tokens[0].value == "machine"
         assert result.tokens[1].value == "learning"
-        assert result.fts_query == "machine learning"
+        assert result.fts_query == '"machine" AND "learning"'
 
     def test_parse_quoted_phrase_creates_phrase_token(self):
         # Given: A query with quoted phrase
@@ -164,7 +164,7 @@ class TestSearchQueryParserFieldSearches:
         result = parser.parse("title:Python")
 
         # Then: Generates FTS query with column prefix
-        assert result.fts_query == "title:Python"
+        assert result.fts_query == 'title:"Python"'
 
     def test_text_field_search_maps_to_extracted_text_column(self):
         # Given: A search on the 'text' field
@@ -174,7 +174,7 @@ class TestSearchQueryParserFieldSearches:
         result = parser.parse("text:algorithm")
 
         # Then: Maps to extracted_text column in FTS query
-        assert result.fts_query == "extracted_text:algorithm"
+        assert result.fts_query == 'extracted_text:"algorithm"'
 
     def test_author_field_search_adds_to_filters_not_fts(self):
         # Given: An author field search
@@ -239,7 +239,7 @@ class TestSearchQueryParserBooleanOperators:
         result = parser.parse("python OR java")
 
         # Then: FTS query includes OR operator
-        assert result.fts_query == "python OR java"
+        assert result.fts_query == '"python" OR "java"'
 
     def test_parse_explicit_and_operator_creates_operator_token(self):
         # Given: A query with explicit AND operator
@@ -293,8 +293,9 @@ class TestSearchQueryParserBooleanOperators:
         # When: Parsing negated query
         result = parser.parse("python NOT java")
 
-        # Then: FTS query includes NOT operator
-        assert "NOT java" in result.fts_query
+        # Then: the negated term is an exclusion, not part of the MATCH
+        assert result.fts_query == '"python"'
+        assert result.fts_exclude == ['"java"']
 
     def test_negated_field_search_marks_token_as_negated(self):
         # Given: A negated field search
@@ -785,7 +786,7 @@ class TestSearchQueryParserIntegration:
         result = parser.parse('title:Python format:pdf "machine learning" rating:>=4')
 
         # Then: Correctly separates FTS and filter components
-        assert result.fts_query == 'title:Python "machine learning"'
+        assert result.fts_query == 'title:"Python" AND "machine learning"'
         assert result.filters["format"] == "pdf"
         assert result.filters["rating"] == {">=": 4.0}
         assert result.has_fts_terms()
@@ -799,8 +800,8 @@ class TestSearchQueryParserIntegration:
         result = parser.parse("python OR java NOT scala")
 
         # Then: Correctly builds FTS query with operators
-        assert "python OR java" in result.fts_query
-        assert "NOT scala" in result.fts_query
+        assert result.fts_query == '"python" OR "java"'
+        assert result.fts_exclude == ['"scala"']
 
     def test_complex_query_with_multiple_field_types(self):
         # Given: A query using various field types
@@ -826,7 +827,7 @@ class TestSearchQueryParserIntegration:
         result = parser.parse("title:Python format:pdf rating:>=4")
 
         # Then: Produces correct FTS and filters
-        assert result.fts_query == "title:Python"
+        assert result.fts_query == 'title:"Python"'
         assert result.filters["format"] == "pdf"
         assert result.filters["rating"][">="] == 4.0
 
@@ -840,7 +841,8 @@ class TestSearchQueryParserIntegration:
         # Then: Correctly handles author filter and negated text
         assert "authors" in result.filters
         assert result.filters["authors"][0] == ("Donald Knuth", False)
-        assert "NOT java" in result.fts_query
+        assert result.fts_query is None
+        assert result.fts_exclude == ['"java"']
 
     def test_real_world_query_example_3(self):
         # Given: A search combining tags and text
@@ -971,10 +973,11 @@ class TestSearchQueryParserEdgeCases:
         # When: Parsing unknownfield:value
         result = parser.parse("unknownfield:value")
 
-        # Then: Treats as field token (unknown fields not filtered out in parsing)
-        # The Library layer would handle unknown fields
+        # Then: Treats as field token and reports it (book-A-B8: it used to
+        # be dropped silently, so the search quietly ignored it)
         assert result.tokens[0].type == "field"
         assert result.tokens[0].field == "unknownfield"
+        assert result.errors and "unknownfield" in result.errors[0]
 
 
 class TestConvenienceFunction:
@@ -989,7 +992,7 @@ class TestConvenienceFunction:
 
         # Then: Returns ParsedQuery instance
         assert isinstance(result, ParsedQuery)
-        assert result.fts_query == "python programming"
+        assert result.fts_query == '"python" AND "programming"'
 
     def test_parse_search_query_function_handles_complex_query(self):
         # Given: A complex query

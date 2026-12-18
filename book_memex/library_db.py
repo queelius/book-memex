@@ -9,13 +9,13 @@ from typing import List, Dict, Any, Optional, Tuple
 from datetime import datetime
 import logging
 
-from sqlalchemy import column, exists, func, literal_column, or_, and_, select, table, text, update
+from sqlalchemy import exists, func, literal_column, or_, and_, select, table, text, update
 from sqlalchemy.orm import Query, Session
 
 from .db.models import Book, Author, Subject, File, PersonalMetadata
 from .core.soft_delete import filter_active
 from .db.session import open_database, set_current, release_current
-from .search_parser import parse_search_query
+from .search_parser import SearchSyntaxError, compile_search_query  # noqa: F401 (re-export)
 
 logger = logging.getLogger(__name__)
 
@@ -273,13 +273,24 @@ class Library:
         return QueryBuilder(self.session)
 
     def _ranked_search_query(self, fts_query: Optional[str] = None) -> Query:
-        """Build a live-book query, joining FTS before any result bounds."""
+        """Build a live-book query, joining FTS before any result bounds.
+
+        The FTS side is grouped by book (best rank), so a book with two
+        ``books_fts`` rows (an old library before ``lib migrate`` dedupes
+        them) is one result, and pages neither repeat nor skip books."""
         books = self.session.query(Book).filter(Book.archived_at.is_(None))
         if fts_query:
-            fts = table("books_fts", column("book_id"), column("rank"))
-            books = books.join(fts, Book.id == fts.c.book_id).filter(
-                literal_column("books_fts").match(fts_query)
-            ).order_by(fts.c.rank)
+            hits = (
+                select(
+                    literal_column("book_id").label("book_id"),
+                    func.min(literal_column("rank")).label("rank"),
+                )
+                .select_from(table("books_fts"))
+                .where(literal_column("books_fts").match(fts_query))
+                .group_by(literal_column("book_id"))
+                .subquery("fts_hits")
+            )
+            books = books.join(hits, Book.id == hits.c.book_id).order_by(hits.c.rank)
         return books.order_by(Book.id)
 
     def search(self, query: str, limit: int = 50, offset: int = 0) -> List[Book]:
@@ -288,8 +299,9 @@ class Library:
 
         Supports:
             - Field searches: title:Python, author:Knuth, tag:programming
-            - Phrases: "machine learning"
-            - Boolean: AND (implicit), OR (explicit), NOT/-prefix (negation)
+            - Phrases: "machine learning", title:"deep learning"
+            - Boolean: AND (implicit), OR (explicit), NOT/-prefix (negation),
+              parentheses for grouping
             - Comparisons: rating:>=4, rating:3-5
             - Filters: language:en, format:pdf, favorite:true
 
@@ -298,6 +310,10 @@ class Library:
             author:"Donald Knuth" series:TAOCP
             tag:programming favorite:true NOT java
 
+        Every term is searched as text (punctuation included: C++,
+        self-help); a negated term excludes books, so ``-java`` alone lists
+        the books without it. See :mod:`book_memex.search_parser`.
+
         Args:
             query: Search query (supports advanced syntax or plain text)
             limit: Maximum number of results
@@ -305,37 +321,24 @@ class Library:
 
         Returns:
             List of matching books
+
+        Raises:
+            SearchSyntaxError: (a ValueError) for an unknown ``field:``.
+                There is no fallback that retries the raw string: it failed
+                the same way and turned every error into "no results"
+                (audit book-A-B8).
         """
-        try:
-            # Parse the query
-            parsed = parse_search_query(query)
+        parsed, where_clause, params = compile_search_query(query)
+        if not parsed.has_fts_terms() and not where_clause:
+            return []
 
-            # If no FTS terms and no filters, return empty
-            if not parsed.has_fts_terms() and not parsed.has_filters():
-                return []
-
-            # Build one query so metadata/lifecycle filters run before the
-            # result bounds. No overfetch factor can guarantee complete
-            # filtered pages, and ghost FTS rows must not consume slots.
-            books_query = self._ranked_search_query(parsed.fts_query)
-            from .search_parser import SearchQueryParser
-            parser = SearchQueryParser()
-            where_clause, params = parser.to_sql_conditions(parsed)
-            if not parsed.has_fts_terms() and not where_clause:
-                return []
-            if where_clause:
-                books_query = books_query.filter(text(where_clause).bindparams(**params))
-            return books_query.offset(offset).limit(limit).all()
-
-        except Exception as e:
-            logger.error(f"Search error: {e}")
-            logger.exception(e)
-            # Fallback to original simple FTS search
-            try:
-                return self._ranked_search_query(query).offset(offset).limit(limit).all()
-            except Exception as fallback_error:
-                logger.error(f"Fallback search also failed: {fallback_error}")
-                return []
+        # One query, so metadata and lifecycle filters run before the result
+        # bounds. No overfetch factor can guarantee complete filtered pages,
+        # and ghost FTS rows must not consume slots.
+        books_query = self._ranked_search_query(parsed.fts_query)
+        if where_clause:
+            books_query = books_query.filter(text(where_clause).bindparams(**params))
+        return books_query.offset(offset).limit(limit).all()
 
     def stats(self) -> Dict[str, Any]:
         """

@@ -61,22 +61,109 @@ def test_filtered_pages_reach_each_result_once(library):
     ]
 
 
-def test_fallback_search_keeps_lifecycle_filter_and_offset(library, monkeypatch):
-    from book_memex import library_db
+def test_parser_failure_is_not_retried_as_raw_fts(library, monkeypatch):
+    """book-A-B8: the old fallback retried the raw string as an FTS5 query,
+    which failed the same way and turned every error into "no results"."""
+    from book_memex import search_parser
 
-    _add_book(library, "archived", archived=True)
     _add_book(library, "first")
-    _add_book(library, "second")
     library.session.commit()
 
-    def fail_to_parse(query):
+    def fail_to_parse(self, query):
         raise ValueError("parser failure")
 
-    monkeypatch.setattr(library_db, "parse_search_query", fail_to_parse)
-    assert [b.unique_id for b in library.search("common", limit=1, offset=1)] == ["second"]
+    monkeypatch.setattr(search_parser.SearchQueryParser, "parse", fail_to_parse)
+    with pytest.raises(ValueError, match="parser failure"):
+        library.search("common")
+
+
+def test_duplicate_fts_rows_do_not_repeat_or_skip_books(library):
+    """An old library can hold two books_fts rows for one book (before
+    `lib migrate` dedupes them); search groups them, so pages stay exact."""
+    for name in ("a", "b", "c"):
+        book = _add_book(library, name)
+        library.session.execute(text(
+            "INSERT INTO books_fts (book_id, title, description, extracted_text) "
+            "VALUES (:id, 'common', '', '')"
+        ), {"id": book.id})
+    library.session.commit()
+
+    pages = [library.search("common", limit=1, offset=i) for i in range(4)]
+    assert sorted(b.unique_id for page in pages for b in page) == ["a", "b", "c"]
+    assert pages[3] == []
 
 
 def test_invalid_filter_does_not_become_unfiltered_listing(library):
     _add_book(library, "visible")
     library.session.commit()
     assert library.search("rating:invalid") == []
+
+
+# --- query compilation (audit 2026-12-17, book-A-B8) -------------------------
+
+
+@pytest.fixture
+def catalog(library):
+    from book_memex.db.models import PersonalMetadata, Subject
+    from book_memex.services.text_extraction import reindex_book_metadata
+
+    def add(uid, title, *, subject=None, favorite=False, description=""):
+        book = Book(unique_id=uid, title=title, description=description)
+        library.session.add(book)
+        library.session.flush()
+        if subject:
+            sub = library.session.query(Subject).filter_by(name=subject).first()
+            book.subjects.append(sub or Subject(name=subject))
+        library.session.add(PersonalMetadata(book_id=book.id, favorite=favorite))
+        library.session.flush()
+        reindex_book_metadata(library.session, book.id)
+
+    add("cpp", "C++ Primer")
+    add("sh", "The self-help book")
+    add("dt", "Don't panic")
+    add("pi", "3.14 and more")
+    add("c", "Deep Learning")
+    add("d", "Learning Deep Structures")
+    add("py", "Python tricks", subject="programming", favorite=True)
+    add("java", "Java tricks", subject="programming", favorite=True, description="java")
+    library.session.commit()
+    return library
+
+
+def _ids(lib, query):
+    return sorted(b.unique_id for b in lib.search(query))
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("C++", ["cpp"]),
+    ("self-help", ["sh"]),
+    ("don't", ["dt"]),
+    ("3.14", ["pi"]),
+    ('title:"deep learning"', ["c"]),           # the phrase is kept
+    ("tag:programming favorite:true NOT java", ["py"]),  # README example
+    ("tag:programming -java", ["py"]),
+    ("-java", ["c", "cpp", "d", "dt", "pi", "py", "sh"]),  # negation only
+    ("(python OR java) AND tricks", ["java", "py"]),
+    ("python OR", ["py"]),                      # dangling operator dropped
+    ("python &", ["py"]),                       # a term with no words is dropped
+    ("10:30", []),                              # not a field: no error
+])
+def test_search_compiles_terms_as_text(catalog, query, expected):
+    assert _ids(catalog, query) == expected
+
+
+def test_unknown_field_is_an_error(catalog):
+    from book_memex.search_parser import SearchSyntaxError
+
+    with pytest.raises(SearchSyntaxError, match="isbn"):
+        catalog.search("isbn:123")
+    assert _ids(catalog, '"isbn:123"') == []   # quoted, it is text
+
+
+def test_negated_exact_filter_excludes(catalog):
+    from book_memex.db.models import Book as B
+
+    catalog.session.query(B).filter(B.unique_id == "py").one().language = "fr"
+    catalog.session.commit()
+    assert _ids(catalog, "tricks -language:fr") == ["java"]
+    assert _ids(catalog, "tricks language:fr") == ["py"]
