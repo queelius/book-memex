@@ -720,7 +720,7 @@ def import_book(
 
     if not book:
         raise HTTPException(status_code=400, detail="Failed to import book")
-    return _book_to_response(book)
+    return _imported_book_response(lib, book)
 
 
 @app.post("/api/books/import/folder")
@@ -755,6 +755,8 @@ def import_folder(request: FolderImportRequest):
     results = {
         "total": len(files),
         "imported": 0,
+        "duplicates": 0,
+        "archived": 0,
         "failed": 0,
         "errors": [],
         "books": []
@@ -770,8 +772,7 @@ def import_folder(request: FolderImportRequest):
                 extract_cover=request.extract_cover
             )
             if book:
-                results["imported"] += 1
-                results["books"].append(_book_to_response(book))
+                _tally_import(results, _imported_book_response(lib, book))
             else:
                 results["failed"] += 1
                 results["errors"].append(f"Failed to import: {file_path.name}")
@@ -849,7 +850,7 @@ async def import_from_url(request: URLImportRequest):
 
     if not book:
         raise HTTPException(status_code=400, detail="Failed to import book from URL")
-    return _book_to_response(book)
+    return _imported_book_response(lib, book)
 
 
 @app.post("/api/books/import/opds")
@@ -867,6 +868,8 @@ async def import_from_opds(request: OPDSImportRequest):
     results = {
         "total": 0,
         "imported": 0,
+        "duplicates": 0,
+        "archived": 0,
         "failed": 0,
         "errors": [],
         "books": []
@@ -940,8 +943,7 @@ async def import_from_opds(request: OPDSImportRequest):
                         )
 
                     if book:
-                        results["imported"] += 1
-                        results["books"].append(_book_to_response(book))
+                        _tally_import(results, _imported_book_response(lib, book))
                     else:
                         results["failed"] += 1
 
@@ -1182,6 +1184,34 @@ def cross_library_search(
     if not fts_query:
         raise HTTPException(400, "q is required")
     return _run_content_search(lib.session, fts_query, book_id=None, limit=limit)
+
+
+# Where each import outcome is counted in a bulk import's results.
+_OUTCOME_TALLY = {
+    "imported": "imported",
+    "added_format": "imported",
+    "duplicate": "duplicates",
+    "archived_duplicate": "archived",
+}
+
+
+def _imported_book_response(lib, book) -> dict:
+    """A book response plus what the import did (``import_outcome``).
+
+    ``Library.add_book`` returns the existing book for a duplicate, so the
+    outcome, not the book, says whether anything was imported: "imported",
+    "added_format", "duplicate" or "archived_duplicate" (the file belongs to
+    a soft-deleted book, which stays archived). The CLI prints the same.
+    """
+    data = _book_to_response(book)
+    outcome = lib.last_import_outcome
+    data["import_outcome"] = getattr(outcome, "value", outcome)
+    return data
+
+
+def _tally_import(results: dict, entry: dict) -> None:
+    results[_OUTCOME_TALLY.get(entry.get("import_outcome"), "imported")] += 1
+    results["books"].append(entry)
 
 
 def _book_to_response(book) -> dict:
@@ -2562,6 +2592,7 @@ def get_web_interface() -> str:
 
         .alert-success { background: var(--success-light); color: #065f46; }
         .alert-error { background: var(--danger-light); color: #991b1b; }
+        .alert-info { background: var(--bg-tertiary); color: inherit; }
 
         /* Detail Section */
         .detail-section { margin-bottom: 24px; }
@@ -3875,6 +3906,19 @@ def get_web_interface() -> str:
             document.getElementById('import-results').style.display = 'none';
         }
 
+        // One imported book's response -> the counts showImportResults shows.
+        function singleImportResult(book) {
+            const o = (book && book.import_outcome) || 'imported';
+            return {
+                total: 1,
+                imported: (o === 'imported' || o === 'added_format') ? 1 : 0,
+                duplicates: o === 'duplicate' ? 1 : 0,
+                archived: o === 'archived_duplicate' ? 1 : 0,
+                failed: 0,
+                errors: []
+            };
+        }
+
         function showImportResults(results, type) {
             document.getElementById('import-progress').style.display = 'none';
             const resultsDiv = document.getElementById('import-results');
@@ -3882,6 +3926,12 @@ def get_web_interface() -> str:
             let html = '<div class="detail-section">';
             if (results.imported > 0) {
                 html += `<div class="alert alert-success">Successfully imported ${results.imported} of ${results.total} books</div>`;
+            }
+            if (results.duplicates > 0) {
+                html += `<div class="alert alert-info">${results.duplicates} already in the library</div>`;
+            }
+            if (results.archived > 0) {
+                html += `<div class="alert alert-info">${results.archived} belong to archived (soft-deleted) books; restore those books to see them</div>`;
             }
             if (results.failed > 0) {
                 html += `<div class="alert alert-error">${results.failed} books failed to import</div>`;
@@ -3925,7 +3975,7 @@ def get_web_interface() -> str:
                     const error = await response.json();
                     throw new Error(error.detail || 'Import failed');
                 }
-                showImportResults({ total: 1, imported: 1, failed: 0, errors: [] }, 'file');
+                showImportResults(singleImportResult(await response.json()), 'file');
                 document.getElementById('import-form-file').reset();
             } catch (error) {
                 showImportResults({ total: 1, imported: 0, failed: 1, errors: [error.message] }, 'file');
@@ -4019,7 +4069,7 @@ def get_web_interface() -> str:
                     const error = await response.json();
                     throw new Error(error.detail || 'URL import failed');
                 }
-                showImportResults({ total: 1, imported: 1, failed: 0, errors: [] }, 'url');
+                showImportResults(singleImportResult(await response.json()), 'url');
                 document.getElementById('import-form-url').reset();
             } catch (error) {
                 showImportResults({ total: 1, imported: 0, failed: 1, errors: [error.message] }, 'url');
