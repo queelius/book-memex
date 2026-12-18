@@ -1,0 +1,200 @@
+"""Opening a library never creates one by accident (audit book-B-B13).
+
+Commands other than ``lib init`` and the imports refuse a path without
+``library.db``; a pending schema migration gets a backup-API snapshot in
+``<library>/backups/`` before the open applies it. Synthetic data only.
+"""
+
+import sqlite3
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from book_memex import open_guard
+from book_memex.cli import app
+from book_memex.library_db import Library
+
+runner = CliRunner()
+
+
+def _new_library(path: Path) -> Path:
+    Library.open(path).close()
+    return path
+
+
+def _drop_migration_record(lib_path: Path, name: str) -> None:
+    """Make one recorded migration look pending (its function is idempotent)."""
+    conn = sqlite3.connect(lib_path / "library.db")
+    try:
+        conn.execute("DELETE FROM schema_versions WHERE migration_name = ?", (name,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("args", [
+    ["query", "stats"],
+    ["query", "list"],
+    ["export", "json", "{lib}", "{out}"],
+    ["view", "list", "--library", "{lib}"],
+])
+def test_commands_refuse_a_directory_that_is_not_a_library(tmp_path, args):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "keep.txt").write_text("x")
+    argv = [a.format(lib=plain, out=tmp_path / "o.json") for a in args]
+    if "{lib}" not in " ".join(args):
+        argv.append(str(plain))
+    r = runner.invoke(app, argv)
+    assert r.exit_code == 1, r.output
+    assert "not a book-memex library" in r.output
+    # Nothing was created in the directory.
+    assert sorted(p.name for p in plain.iterdir()) == ["keep.txt"]
+
+
+def test_lib_init_and_import_still_create(tmp_path):
+    lib = tmp_path / "newlib"
+    r = runner.invoke(app, ["lib", "init", str(lib)])
+    assert r.exit_code == 0, r.output
+    assert (lib / "library.db").exists()
+
+    other = tmp_path / "other"
+    other.mkdir()
+    src = tmp_path / "book.txt"
+    src.write_text("synthetic text for an import")
+    r = runner.invoke(app, ["import", "add", str(src), str(other), "--title", "T",
+                            "--no-auto-metadata", "--no-text", "--no-cover"])
+    assert r.exit_code == 0, r.output
+    assert (other / "library.db").exists()
+
+
+def test_foreign_sqlite_file_is_refused(tmp_path):
+    lib = tmp_path / "foreign"
+    lib.mkdir()
+    conn = sqlite3.connect(lib / "library.db")
+    conn.execute("CREATE TABLE notes (x)")
+    conn.commit()
+    conn.close()
+    r = runner.invoke(app, ["query", "stats", str(lib)])
+    assert r.exit_code == 1
+    assert "has no 'books' table" in r.output
+    conn = sqlite3.connect(lib / "library.db")
+    try:
+        tables = {t for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    finally:
+        conn.close()
+    assert tables == {"notes"}
+
+
+def test_pending_migration_takes_a_snapshot_first(tmp_path):
+    lib = _new_library(tmp_path / "lib")
+    assert open_guard.pending_migrations(lib) == []
+    _drop_migration_record(lib, "add_uri_columns")
+    assert open_guard.pending_migrations(lib) == ["add_uri_columns"]
+
+    r = runner.invoke(app, ["query", "stats", str(lib)])
+    assert r.exit_code == 0, r.output
+    snaps = sorted((lib / "backups").glob("library.pre-migrate-*.db"))
+    assert len(snaps) == 1
+    assert "snapshot saved to" in r.stderr
+    # The snapshot is the pre-migration state; the live DB is migrated.
+    conn = sqlite3.connect(snaps[0])
+    try:
+        names = {n for (n,) in conn.execute("SELECT migration_name FROM schema_versions")}
+    finally:
+        conn.close()
+    assert "add_uri_columns" not in names
+    assert open_guard.pending_migrations(lib) == []
+
+    # Up to date now: no second snapshot.
+    r = runner.invoke(app, ["query", "stats", str(lib)])
+    assert r.exit_code == 0
+    assert len(list((lib / "backups").glob("*.db"))) == 1
+
+
+def test_snapshot_refused_without_free_space(tmp_path, monkeypatch):
+    lib = _new_library(tmp_path / "lib")
+    _drop_migration_record(lib, "add_uri_columns")
+
+    class _Usage:
+        free = 1024
+
+    monkeypatch.setattr(open_guard.shutil, "disk_usage", lambda p: _Usage())
+    r = runner.invoke(app, ["query", "stats", str(lib)])
+    assert r.exit_code == 1
+    assert "snapshot of library.db needs" in r.stderr
+    # Nothing migrated, nothing written.
+    assert open_guard.pending_migrations(lib) == ["add_uri_columns"]
+    assert list((lib / "backups").glob("*.db")) == []
+
+
+def test_lib_migrate_snapshots_unless_no_backup(tmp_path):
+    lib = _new_library(tmp_path / "lib")
+    _drop_migration_record(lib, "add_uri_columns")
+    r = runner.invoke(app, ["lib", "migrate", str(lib), "--no-backup"])
+    assert r.exit_code == 0, r.output
+    assert not (lib / "backups").exists()
+
+    _drop_migration_record(lib, "add_uri_columns")
+    r = runner.invoke(app, ["lib", "migrate", str(lib)])
+    assert r.exit_code == 0, r.output
+    assert len(list((lib / "backups").glob("library.pre-migrate-*.db"))) == 1
+
+
+def test_mcp_and_alias_refuse_non_library_on_stderr(tmp_path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for name in ("mcp", "mcp-serve"):
+        r = runner.invoke(app, [name, str(plain)])
+        assert r.exit_code == 1
+        assert r.stdout == ""  # stdout is the JSON-RPC channel
+        assert "not a book-memex library" in r.stderr
+    assert list(plain.iterdir()) == []
+
+
+def test_mcp_alias_runs_the_same_server(tmp_path, monkeypatch):
+    lib = _new_library(tmp_path / "lib")
+    calls = []
+    import book_memex.mcp.server as mcp_server
+
+    monkeypatch.setattr(mcp_server, "run_server", lambda path: calls.append(Path(path)))
+    for name in ("mcp", "mcp-serve"):
+        r = runner.invoke(app, [name, str(lib)])
+        assert r.exit_code == 0, r.output
+    assert calls == [lib, lib]
+
+
+def test_server_init_refuses_non_library(tmp_path):
+    from book_memex import server
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    with pytest.raises(open_guard.NotALibraryError):
+        server.init_library(plain)
+    assert list(plain.iterdir()) == []
+
+
+def test_serve_refuses_non_library(tmp_path, monkeypatch):
+    import uvicorn
+
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: calls.append(a))
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    r = runner.invoke(app, ["serve", str(plain), "--no-open"])
+    assert r.exit_code == 1
+    assert "not a book-memex library" in r.output
+    assert calls == [] and list(plain.iterdir()) == []
+
+
+def test_path_with_hash_and_question_mark(tmp_path):
+    """The read-only probes use Path.as_uri(), so odd characters are safe."""
+    lib = _new_library(tmp_path / "we#ird?lib %20")
+    _drop_migration_record(lib, "add_uri_columns")
+    assert open_guard.pending_migrations(lib) == ["add_uri_columns"]
+    r = runner.invoke(app, ["query", "stats", str(lib)])
+    assert r.exit_code == 0, r.output
+    assert len(list((lib / "backups").glob("*.db"))) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["we#ird?lib %20"]
