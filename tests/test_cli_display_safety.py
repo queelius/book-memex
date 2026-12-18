@@ -754,3 +754,33 @@ def test_lib_repair_content_prints_pdf_warnings_inert(pdf_lib, tmp_path):
     assert not RAW_CONTROL.search(err.replace("\r", "")), sorted(set(RAW_CONTROL.findall(err)))
     assert not BIDI.search(err)
     assert json.loads(proc.stdout)["files_indexed"] == 1
+
+
+# --- the config file (D15 missed site) -----------------------------------------
+
+
+def test_config_warnings_and_paths_are_inert(tmp_path, monkeypatch, capsys):
+    """The load warning echoes the file's own keys; the config home is
+    whatever XDG_CONFIG_HOME names."""
+    from book_memex import config as config_module
+
+    home = tmp_path / "x\x1b[2J\x9b\u202e"
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    path = home / "book-memex" / "config.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"server": {"\x1b[2J\x9b\u202eevil\nForged": 1}}))
+
+    assert config_module.load_config() == config_module.EBKConfig()
+    err = capsys.readouterr().err
+    assert "unexpected keyword argument" in err and "\ufffdevil\ufffdForged" in err
+    assert not RAW_CONTROL.search(err) and not BIDI.search(err)
+
+    path.unlink()
+    config_module.ensure_config_exists()
+    config_module.save_config(config_module.EBKConfig())
+    out = capsys.readouterr().out
+    # ensure_config_exists saves (one line) and says so (another).
+    assert out.count("x\ufffd[2J\ufffd\ufffd") == 3, out
+    assert not RAW_CONTROL.search(out) and not BIDI.search(out)
+    assert json.loads(path.read_text()) == config_module.EBKConfig().to_dict()

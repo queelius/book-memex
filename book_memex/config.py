@@ -134,8 +134,11 @@ def load_config() -> EBKConfig:
     except (json.JSONDecodeError, OSError, TypeError, AttributeError, ValueError) as e:
         # A malformed file (bad JSON, unknown keys, wrong shapes) falls back
         # to defaults. stderr, never stdout: `mcp-serve` speaks JSON-RPC on stdout
-        # (book-B-B21).
-        print(f"Warning: Failed to load config from {config_path}: {e}", file=sys.stderr)
+        # (book-B-B21). The error names the file's own keys: shown inert (D15).
+        from ._display import clean
+
+        print(f"Warning: Failed to load config from {clean(config_path)}: {clean(e)}",
+              file=sys.stderr)
         print("Using default configuration", file=sys.stderr)
         return EBKConfig()
 
@@ -156,7 +159,9 @@ def save_config(config: EBKConfig) -> None:
     with open(config_path, 'w') as f:
         json.dump(config.to_dict(), f, indent=2)
 
-    print(f"Configuration saved to {config_path}")
+    from ._display import clean
+
+    print(f"Configuration saved to {clean(config_path)}")
 
 
 def ensure_config_exists() -> Path:
@@ -171,7 +176,9 @@ def ensure_config_exists() -> Path:
     if not config_path.exists():
         config = EBKConfig()
         save_config(config)
-        print(f"Created default configuration at {config_path}")
+        from ._display import clean
+
+        print(f"Created default configuration at {clean(config_path)}")
 
     return config_path
 
