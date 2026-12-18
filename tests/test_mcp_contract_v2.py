@@ -133,7 +133,7 @@ def uris(library):
 LIST_TOOLS = {"search_book_content", "search_library_content"}
 
 CANONICAL = {
-    "get_schema", "execute_sql", "get_record", "get_record_kinds",
+    "get_schema", "execute_sql", "get_record", "get_record_kinds", "list_changes",
     "archive_record", "restore_record", "search_books", "search_content",
     "get_segments", "recent_activity", "library_stats", "add_marginalia",
     "list_marginalia", "update_marginalia", "start_reading_session",
@@ -151,7 +151,7 @@ ALIASES = {
     "get_segment": "get_segments",
 }
 READ_ONLY = {
-    "get_schema", "execute_sql", "get_record", "get_record_kinds",
+    "get_schema", "execute_sql", "get_record", "get_record_kinds", "list_changes",
     "search_books", "search_content", "get_segments", "recent_activity",
     "library_stats", "list_marginalia", "list_reading_sessions",
     "get_reading_progress", "get_marginalia", "search_book_content",
@@ -345,6 +345,25 @@ def test_get_record_echoes_unresolved_fragment(wire, uris):
     rec = wire.ok("get_record", uri=uris["epub"] + "#text-match=priors")
     assert rec["fragment"] == "text-match=priors"
     assert rec["segment"] is None and rec["segment_note"]
+
+
+def test_list_changes_over_the_wire(tmp_path):
+    from book_memex.db.models import Book
+
+    lib = Library.open(tmp_path / "changes")
+    for i in range(3):
+        lib.session.add(Book(unique_id=f"w{i}", title="W"))
+        lib.session.commit()
+    w = Wire(create_mcp_server(lib))
+    out = w.ok("list_changes", limit=1_000_000)
+    assert len(out["upserts"]) == 3 and out["has_more"] is False
+    first = w.ok("list_changes", limit=1)
+    assert first["has_more"] is True and first["next_cursor"]
+    rest = w.ok("list_changes", cursor=first["next_cursor"])
+    assert [u["uri"] for u in first["upserts"] + rest["upserts"]] == [
+        f"book-memex://book/w{i}" for i in range(3)]
+    w.err("list_changes", cursor="%%%")
+    lib.close()
 
 
 def test_get_record_kinds_updated_column(wire):

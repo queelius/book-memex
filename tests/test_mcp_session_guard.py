@@ -91,7 +91,7 @@ def test_tool_signatures_survive_the_wrapper(lib):
     """The guard must not hide argument schemas from MCP clients."""
     server = create_mcp_server(lib)
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert len(tools) == 28  # 20 contract-v2 tools + 8 deprecated aliases
+    assert len(tools) == 29  # 21 contract-v2 tools (list_changes added) + 8 deprecated aliases
     props = tools["set_reading_progress"].inputSchema["properties"]
     assert {"book_uri", "book_id", "anchor", "percentage", "force"} <= set(props)
     assert tools["set_reading_progress"].inputSchema["required"] == ["anchor"]

@@ -51,6 +51,7 @@ LIST_LIMITS = {
     "search_content": (20, 100),
     "get_segments": (10, 50),
     "recent_activity": (50, 200),
+    "list_changes": (500, 5000),
 }
 #: get_segments: characters of segment text per call (default, minimum, maximum).
 SEGMENT_TEXT_BUDGET = (60_000, 1_000, 200_000)
@@ -575,6 +576,24 @@ def get_record_kinds_impl(session: Optional[Session] = None) -> Dict[str, Any]:
             "updated_column": cursors.get(table, EDIT_COLUMN),
         })
     return {"kinds": kinds}
+
+
+def list_changes_impl(
+    session: Session,
+    *,
+    since: Optional[str] = None,
+    limit: Optional[int] = None,
+    cursor: Optional[str] = None,
+) -> Dict[str, Any]:
+    """What changed at or after ``since`` (contract C16 ``list_changes``):
+    ``{"upserts", "tombstones", "next_cursor", "has_more"}``; see
+    :mod:`book_memex.services.changes`."""
+    from book_memex.services.changes import list_changes
+
+    if cursor is not None and not isinstance(cursor, str):
+        raise ValueError("cursor must be a string")
+    return list_changes(session, since=since, limit=_clamp_limit(limit, "list_changes"),
+                        cursor=cursor or None)
 
 
 def _lookup(session: Session, kind: str, ident: str):

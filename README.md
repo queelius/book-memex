@@ -270,7 +270,10 @@ The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`)
   `{"status": "not_found", "uri": ...}`. The URI of a book merged into another
   still resolves: the survivor comes back with `merged_into`. A book URI with `#page=<n>`,
   `#epubcfi(...)` or `#offset=<o>,length=<n>` also returns the text there.
-  `get_record_kinds` lists the kinds.
+  `get_record_kinds` lists the kinds and each one's change-cursor column.
+  `list_changes(since, limit, cursor)` lists what was written at or after a
+  time: books, notes and sessions (archived ones included) and the
+  tombstones of hard deletes, ordered by time, with a cursor to continue.
 - `search_books`, `search_content` (passages, library-wide or within one
   book), `get_segments` (a book's text, bounded by segments and characters),
   `recent_activity` and `library_stats`. Search words match literally;

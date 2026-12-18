@@ -225,6 +225,23 @@ def create_mcp_server(
         return T.get_record_kinds_impl(library.session)
 
     @tool(
+        name="list_changes",
+        description=(
+            "What changed at or after `since` (ISO 8601): upserts {uri, kind, "
+            "updated_at, archived_at} for books, notes and reading sessions "
+            "written then (archived ones included), and tombstones {uri, kind, "
+            "deleted_at} of hard deletes, ordered by (time, uri). limit 1..5000 "
+            "(default 500); pass next_cursor back as cursor to continue. Returns "
+            "{upserts, tombstones, next_cursor, has_more}."
+        ),
+        annotations=READ,
+    )
+    def list_changes(
+        since: Optional[str] = None, limit: int = 500, cursor: Optional[str] = None,
+    ) -> dict:
+        return T.list_changes_impl(library.session, since=since, limit=limit, cursor=cursor)
+
+    @tool(
         name="archive_record",
         description=(
             "Archive (soft-delete) a book, note or reading session by URI; it "
