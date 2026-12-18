@@ -6643,6 +6643,113 @@ def reindex_metadata_cmd(
         lib.close()
 
 
+_RECORD_URI_HELP = (
+    "URI of a book, note or reading session: book-memex://book/<unique_id>, "
+    "book-memex://marginalia/<uuid> or book-memex://reading/<uuid>"
+)
+
+
+def _open_record(lib, uri: str, json_out: bool):
+    """Parse *uri* and look its record up (archived records too).
+
+    Exits 2 for a malformed URI and 1 for a record that does not exist. The
+    URI is echoed with ``repr`` and never pasted into a suggested command
+    (closure D13)."""
+    from .core.uri import InvalidUriError, parse_uri
+    from .mcp import tools as T
+
+    try:
+        parsed = parse_uri(uri)
+    except InvalidUriError as exc:
+        _print_unwrapped(f"{exc}. Expected {_RECORD_URI_HELP}.", out=err_console)
+        raise typer.Exit(code=2) from None
+    obj = T._lookup(lib.session, parsed.kind, parsed.id)
+    if obj is None:
+        if json_out:
+            typer.echo(json.dumps({"status": "not_found", "uri": uri}))
+        else:
+            _print_unwrapped(f"no record with URI {uri!r}", out=err_console)
+        raise typer.Exit(code=1)
+    return parsed, obj
+
+
+@app.command("archive")
+def archive_record_cmd(
+    uri: str = typer.Argument(..., help=_RECORD_URI_HELP),
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
+    hard: bool = typer.Option(
+        False, "--hard",
+        help="Delete permanently instead (irreversible; writes a tombstone). "
+             "A book's files stay on disk; `book delete --delete-files` removes them.",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip the confirmation for --hard"),
+    json_out: bool = typer.Option(False, "--json", help="Print the result as JSON"),
+):
+    """Archive (soft-delete) any record by URI, or --hard to delete it.
+
+    The CLI twin of the MCP tool archive_record (contract C18). An archived
+    record is hidden from default reads, still resolves, and `restore`
+    brings it back; archiving keeps the first archive time. --hard removes
+    the rows and records a tombstone, so the federation drops the record.
+    This is the CLI's hard delete for notes and reading sessions, which the
+    MCP server refuses unless BOOK_MEMEX_MCP_HARD_DELETE=1.
+
+    Examples:
+        book-memex archive book-memex://marginalia/<uuid>
+        book-memex archive --hard book-memex://reading/<uuid> -y
+    """
+    from .mcp import tools as T
+
+    lib = open_library(resolve_library_path(library_path, out=err_console))
+    try:
+        parsed, obj = _open_record(lib, uri, json_out)
+        if hard and not yes:
+            if not Confirm.ask(
+                f"Permanently delete this {parsed.kind} ({escape_markup(obj.uri)})? "
+                "It cannot be restored"
+            ):
+                err_console.print("[dim]Cancelled[/dim]")
+                raise typer.Exit(code=1)
+        result = T.archive_record_impl(lib.session, uri=uri, hard=hard, allow_hard=True)
+        if json_out:
+            typer.echo(json.dumps(result))
+        elif hard:
+            _print_unwrapped(f"Deleted {result['uri']}", style="green", prefix="")
+        else:
+            _print_unwrapped(
+                f"Archived {result['uri']} (archived_at {result['archived_at']}); "
+                "undo with `book-memex restore <uri>`",
+                style="green", prefix="",
+            )
+    finally:
+        lib.close()
+
+
+@app.command("restore")
+def restore_record_cmd(
+    uri: str = typer.Argument(..., help=_RECORD_URI_HELP),
+    library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
+    json_out: bool = typer.Option(False, "--json", help="Print the result as JSON"),
+):
+    """Restore an archived book, note or reading session by URI.
+
+    The CLI twin of the MCP tool restore_record. Restoring a live record
+    changes nothing. (Restoring a library backup is `lib restore`.)
+    """
+    from .mcp import tools as T
+
+    lib = open_library(resolve_library_path(library_path, out=err_console))
+    try:
+        _open_record(lib, uri, json_out)
+        result = T.restore_record_impl(lib.session, uri=uri)
+        if json_out:
+            typer.echo(json.dumps(result))
+        else:
+            _print_unwrapped(f"Restored {result['uri']}", style="green", prefix="")
+    finally:
+        lib.close()
+
+
 def _run_mcp(library_path: Optional[Path]) -> None:
     """Shared body of ``mcp`` and its alias ``mcp-serve``.
 

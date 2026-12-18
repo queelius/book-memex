@@ -646,16 +646,21 @@ def get_record_impl(session: Session, *, uri: str) -> Dict[str, Any]:
     return record
 
 
+#: The CLI's hard delete for any record kind. A literal ``<uri>``: refusal
+#: text never pastes the caller's URI into a shell command (closure D13).
+HARD_DELETE_COMMAND = "book-memex archive --hard <uri>"
+
+
 def hard_delete_refusal(kind: str) -> str:
-    """The error text for ``hard=true`` while hard delete over MCP is off."""
-    where = {
-        "book": "Use the CLI: `book-memex book delete <book id> --hard`.",
-        "marginalia": "The CLI has no hard-delete command for notes yet.",
-        "reading": "The CLI has no hard-delete command for reading sessions yet.",
-    }[kind]
+    """The error text for ``hard=true`` while hard delete over MCP is off.
+
+    The same for every kind (*kind* is accepted for the callers' sake);
+    it names no record."""
     return (
-        f"hard delete over MCP is disabled. {where} To allow it here, start the "
-        f"server with {HARD_DELETE_ENV}=1 in its environment."
+        f"hard delete over MCP is disabled. Use the CLI: `{HARD_DELETE_COMMAND}` "
+        f"(a book's files stay on disk; `book-memex book delete <id> "
+        f"--delete-files` removes them). To allow it here, start the server "
+        f"with {HARD_DELETE_ENV}=1 in its environment."
     )
 
 
