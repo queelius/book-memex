@@ -20,13 +20,14 @@ from book_memex.library_db import Library
 runner = CliRunner()
 
 
-def _opf(title: str) -> str:
+def _opf(title: str, extra: str = "") -> str:
     return f"""<?xml version="1.0"?>
 <package xmlns="http://www.idpf.org/2007/opf" version="2.0">
-  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"
+            xmlns:opf="http://www.idpf.org/2007/opf">
     <dc:title>{title}</dc:title>
     <dc:creator>Calibre Author</dc:creator>
-    <dc:language>en</dc:language>
+    <dc:language>en</dc:language>{extra}
   </metadata>
 </package>"""
 
@@ -53,10 +54,10 @@ def _epub(path, title: str):
     return path
 
 
-def _calibre_entry(root, name, title, files):
+def _calibre_entry(root, name, title, files, extra: str = ""):
     entry = root / name
     entry.mkdir(parents=True)
-    (entry / "metadata.opf").write_text(_opf(title))
+    (entry / "metadata.opf").write_text(_opf(title, extra))
     for f in files:
         shutil.copy(f, entry / f.name)
     return entry
@@ -137,3 +138,48 @@ def test_cli_calibre_import_reports_duplicates(tmp_path, sample_epub):
     assert r.exit_code == 0, r.output
     assert "Successfully imported: 0" in r.output
     assert "Already in the library: 1" in r.output
+
+
+# ---------------------------------------------------------------------------
+# OPF identifiers (review F2)
+# ---------------------------------------------------------------------------
+
+def test_opf_with_a_single_identifier_imports_it(tmp_path, sample_epub):
+    """One <dc:identifier> parses to a dict, not a list. That branch wrote
+    into None (TypeError) and failed the whole Calibre entry."""
+    from book_memex.calibre_import import import_calibre_library
+    from book_memex.db.models import Identifier
+
+    root = tmp_path / "calibre"
+    _calibre_entry(
+        root, "A", "Single Id", [sample_epub],
+        extra='\n    <dc:identifier opf:scheme="ISBN">9780000000001</dc:identifier>',
+    )
+    lib = Library.open(tmp_path / "lib")
+    try:
+        result = import_calibre_library(root, lib)
+        assert (result["imported"], result["failed"]) == (1, 0)
+        book = lib.session.query(Book).filter_by(title="Single Id").one()
+        rows = lib.session.query(Identifier).filter_by(book_id=book.id).all()
+        assert [(r.scheme, r.value) for r in rows] == [("ISBN", "9780000000001")]
+    finally:
+        lib.close()
+
+
+def test_opf_with_a_single_empty_identifier_imports_without_it(tmp_path, sample_epub):
+    from book_memex.calibre_import import import_calibre_library
+    from book_memex.db.models import Identifier
+
+    root = tmp_path / "calibre"
+    _calibre_entry(
+        root, "A", "Empty Id", [sample_epub],
+        extra='\n    <dc:identifier opf:scheme="ISBN"></dc:identifier>',
+    )
+    lib = Library.open(tmp_path / "lib")
+    try:
+        result = import_calibre_library(root, lib)
+        assert (result["imported"], result["failed"]) == (1, 0)
+        book = lib.session.query(Book).filter_by(title="Empty Id").one()
+        assert lib.session.query(Identifier).filter_by(book_id=book.id).count() == 0
+    finally:
+        lib.close()
