@@ -81,6 +81,9 @@ many of those commands have since been renamed or removed (see the
   `archive_record` / `restore_record` for every record kind. The older tool
   names stay for one release. Hard delete over MCP needs
   `BOOK_MEMEX_MCP_HARD_DELETE=1`, and every hard delete leaves a tombstone.
+- `list_marginalia` without a target lists every note, most recently changed
+  first. It used to list collection notes only; that is now
+  `scope=collection_note`.
 - The heavy schema steps (FTS rebuilds, trigger installs, backfills) no
   longer run when a library is opened; `lib migrate` runs them after one
   snapshot to `<library>/backups/`, and everything works before that.
@@ -122,6 +125,11 @@ many of those commands have since been renamed or removed (see the
   there before failing.
 - `update_books` refuses `archived_at` and `changed_at`: archiving goes through
   `archive_record`, which keeps the first archive time.
+- A hard delete through the URI of a book merged into another is refused on
+  the CLI and over MCP, and names the surviving book: the alias resolved to
+  the survivor, so `archive --hard -y` deleted it and everything merged into
+  it. Archiving and restoring through the alias still work and name the
+  survivor.
 - `query search --strict` reports an unknown `field:` on stderr and exits 2.
   A query or title containing rich markup such as `[/]` no longer fails the
   search.

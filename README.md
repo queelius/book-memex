@@ -350,7 +350,9 @@ The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`)
   `start_reading_session`, `end_reading_session`, `list_reading_sessions`,
   `get_reading_progress`, `set_reading_progress`; `update_books`; and
   `archive_record` / `restore_record` for books, notes and sessions.
-  `update_books` edits metadata but not `archived_at` or `changed_at`
+  `list_marginalia` without `target_uri` lists every note, most recently
+  changed first; before contract v2 it listed collection notes only, which
+  is now `scope=collection_note`. `update_books` edits metadata but not `archived_at` or `changed_at`
   (archive and restore go through `archive_record` / `restore_record`).
   Hard delete over MCP (`hard=true`) is refused unless the server runs with
   `BOOK_MEMEX_MCP_HARD_DELETE=1`; the CLI keeps `book-memex archive --hard <uri>`
