@@ -38,6 +38,12 @@ ADDITIVE_COLUMNS: List[Tuple[str, str, str]] = [
     # `lib repair-content` can resume and skip current files.
     ("files", "content_index_version", "VARCHAR(50)"),
     ("files", "content_index_status", "VARCHAR(20)"),
+    # When this archive last wrote the row, the C16 change cursor once
+    # `lib migrate` has filled it (db.change_cursor; review F2). updated_at
+    # stays the edit time, which an arkiv import sets to the bundle's.
+    ("books", "changed_at", "DATETIME"),
+    ("marginalia", "changed_at", "DATETIME"),
+    ("reading_sessions", "changed_at", "DATETIME"),
 ]
 
 #: (index name, table, column list). CREATE INDEX IF NOT EXISTS is cheap on
@@ -46,6 +52,9 @@ ADDITIVE_INDEXES: List[Tuple[str, str, str]] = [
     ("idx_book_updated", "books", "updated_at"),
     ("idx_marginalia_updated", "marginalia", "updated_at"),
     ("idx_reading_session_updated", "reading_sessions", "updated_at"),
+    ("idx_book_changed", "books", "changed_at"),
+    ("idx_marginalia_changed", "marginalia", "changed_at"),
+    ("idx_reading_session_changed", "reading_sessions", "changed_at"),
 ]
 
 

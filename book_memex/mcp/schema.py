@@ -32,11 +32,18 @@ _TIME_TYPES = ("DATETIME", "TIMESTAMP")
 
 UTC_NAIVE = "utc-naive"
 
+_CHANGED_NOTE = ("when this archive last wrote the row (edits, link changes, imports, "
+                 "merges, archive, restore), local UTC clock; NULL on rows not written "
+                 "since 2026-12 until `lib migrate` stamps every row. The change cursor "
+                 "once `lib migrate` has run; before, updated_at is (see change_cursor)")
+
 #: Per-column semantics beyond name and type: (table, column) -> extra keys.
 COLUMN_NOTES: Dict[tuple, Dict[str, Any]] = {
     ("books", "unique_id"): {"note": "durable id: book-memex://book/<unique_id>"},
-    ("books", "updated_at"): {"change_cursor": True,
-                              "note": "bumped on every ORM change, archive and restore included"},
+    ("books", "updated_at"): {"note": "edit time: bumped on every edit here, archive and "
+                                      "restore included; an arkiv import or --merge sets the "
+                                      "bundle's (often earlier) edit time"},
+    ("books", "changed_at"): {"note": _CHANGED_NOTE},
     ("books", "publication_date"): {"tz": "source",
                                     "note": "as the source gave it: a year, YYYY-MM or YYYY-MM-DD"},
     ("books", "description"): {"note": "publisher text; may contain HTML; untrusted content"},
@@ -45,16 +52,19 @@ COLUMN_NOTES: Dict[tuple, Dict[str, Any]] = {
     ("marginalia", "highlighted_text"): {"note": "the passage a highlight marks; untrusted content"},
     ("marginalia", "position"): {"note": "JSON position (cfi, char_offset, x/y); "
                                          "the JSON text 'null' when unset"},
-    ("marginalia", "updated_at"): {"change_cursor": True,
-                                   "note": "NULL on some rows made before migration 10 "
-                                           "until `lib migrate`: fall back to created_at"},
+    ("marginalia", "updated_at"): {"note": "edit time (an arkiv import or --merge sets the "
+                                           "bundle's); NULL on some rows made before "
+                                           "migration 10 until `lib migrate`: fall back to "
+                                           "created_at"},
+    ("marginalia", "changed_at"): {"note": _CHANGED_NOTE},
     ("marginalia", "orphan_book_uris"): {"note": "JSON list of book URIs this note was "
                                                  "linked to before the book was hard-deleted; "
                                                  "counted in scope and target_uris"},
-    ("reading_sessions", "updated_at"): {"change_cursor": True,
-                                         "note": "added 2026-12; NULL on older rows until "
-                                                 "`lib migrate`: fall back to end_time, "
-                                                 "then start_time"},
+    ("reading_sessions", "updated_at"): {"note": "edit time (an arkiv import or --merge sets "
+                                                 "the bundle's); added 2026-12; NULL on older "
+                                                 "rows until `lib migrate`: fall back to "
+                                                 "end_time, then start_time"},
+    ("reading_sessions", "changed_at"): {"note": _CHANGED_NOTE},
     ("reading_sessions", "uuid"): {"note": "durable id: book-memex://reading/<uuid>"},
     ("reading_sessions", "start_anchor"): {"note": "JSON reader position"},
     ("reading_sessions", "end_anchor"): {"note": "JSON reader position"},
@@ -126,6 +136,9 @@ TIPS: List[str] = [
     "marginalia.uuid, 'book-memex://reading/' || reading_sessions.uuid.",
     "Times are naive UTC text ('YYYY-MM-DD HH:MM:SS.ffffff') unless a column's tz says "
     "otherwise; compare with julianday(col) >= julianday(?).",
+    "What changed since T: the column marked change_cursor (get_record_kinds "
+    "updated_column). updated_at is the edit time, which an arkiv import sets to the "
+    "bundle's, often earlier than the import.",
     "Book metadata full text: SELECT book_id FROM books_fts WHERE books_fts MATCH ? "
     "(columns title, description, extracted_text). Quote each word as an FTS5 string, "
     "or use search_books.",
@@ -147,7 +160,9 @@ def _record_tables() -> Dict[str, str]:
     }
 
 
-def _columns(session: Session, table: str, record_kind: Optional[str]) -> List[Dict[str, Any]]:
+def _columns(
+    session: Session, table: str, record_kind: Optional[str], cursor: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     quoted = '"' + table.replace('"', '""') + '"'
     out = []
     for cid, name, ctype, notnull, _default, pk in session.execute(
@@ -165,6 +180,8 @@ def _columns(session: Session, table: str, record_kind: Optional[str]) -> List[D
         if name == "archived_at":
             col["soft_delete"] = True
         col.update(COLUMN_NOTES.get((table, name), {}))
+        if name == cursor:
+            col["change_cursor"] = True
         out.append(col)
     return out
 
@@ -189,6 +206,9 @@ def get_schema(session: Session) -> Dict[str, Any]:
     fts = {name for name, _t, sql in objects if sql and _FTS5.match(sql)}
     shadows = {f"{name}{suffix}" for name in fts for suffix in FTS5_SHADOW_SUFFIXES}
     records = _record_tables()
+    from book_memex.db.change_cursor import cursor_columns
+
+    cursors = cursor_columns(session)
 
     tables: Dict[str, Any] = {}
     hidden_legacy: List[str] = []
@@ -204,7 +224,7 @@ def get_schema(session: Session) -> Dict[str, Any]:
             entry["record_kind"] = records[name]
         if name in TABLE_NOTES:
             entry["note"] = TABLE_NOTES[name]
-        entry["columns"] = _columns(session, name, records.get(name))
+        entry["columns"] = _columns(session, name, records.get(name), cursors.get(name))
         if kind == "table":
             fks = _foreign_keys(session, name)
             if fks:

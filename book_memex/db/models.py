@@ -96,9 +96,12 @@ class Book(Base):
     # User customization
     color = Column(String(7))  # Hex color code (e.g., #FF5733)
 
-    # Timestamps
+    # Timestamps. updated_at is the edit time (an arkiv import keeps the
+    # bundle's); changed_at is when this archive last wrote the row, the
+    # C16 change cursor after `lib migrate` (see db.change_cursor).
     created_at = Column(DateTime, default=utc_now, nullable=False)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=False)
+    changed_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=True)
     archived_at = Column(DateTime, nullable=True)
 
     # Relationships
@@ -515,10 +518,13 @@ class ReadingSession(Base):
     pages_read = Column(Integer, default=0)
     comprehension_score = Column(Float)  # From quiz results
 
-    # Change cursor (memex contract C16): set on create, bumped on every
-    # change, archive and restore. Added on open; NULL for rows older than
-    # the column until `lib migrate` backfills it.
+    # Edit time: set on create, bumped on every change, archive and
+    # restore; an arkiv import keeps the bundle's. Added on open; NULL for
+    # rows older than the column until `lib migrate` backfills it.
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=True)
+    # When this archive last wrote the row: the C16 change cursor after
+    # `lib migrate` (db.change_cursor). Added on open.
+    changed_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=True)
     archived_at = Column(DateTime, nullable=True)
 
     book = relationship('Book', back_populates='sessions')
@@ -570,7 +576,11 @@ class Marginalia(Base):
     pinned = Column(Boolean, default=False)
 
     created_at = Column(DateTime, default=utc_now, nullable=False)
+    # Edit time (an arkiv import keeps the bundle's) and change time (when
+    # this archive last wrote the row; the C16 cursor after `lib migrate`,
+    # see db.change_cursor).
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
+    changed_at = Column(DateTime, default=utc_now, onupdate=utc_now, nullable=True)
     archived_at = Column(DateTime, nullable=True)
 
     # URIs of linked books that were hard-deleted (JSON list). The link row
@@ -865,31 +875,65 @@ CREATE VIRTUAL TABLE books_fts USING fts5(
 
 
 # ============================================================================
-# Change cursor upkeep (memex contract C16)
+# Edit and change time upkeep (memex contract C16; see db.change_cursor)
 # ============================================================================
-# ``Book.updated_at`` has ``onupdate``, but that fires only when a books
-# column changes. Personal metadata (rating, status, progress, tags) lives
-# in its own table and the authors/subjects/tags collections in link
-# tables, so an edit to them used to leave the book's change cursor where
-# it was and a sync by ``updated_at`` missed it.
+# ``onupdate`` fires only when a column of the row's own table changes.
+# Personal metadata (rating, status, progress, tags) lives in its own table
+# and the authors/subjects/tags collections and a note's linked books in
+# link tables, so an edit to them used to leave the times where they were
+# and a sync missed it. ``changed_at`` is always the local clock, also when
+# the caller set ``updated_at`` (an arkiv import keeps the bundle's edit
+# time there, often in the past).
 
 from sqlalchemy import event as _event, inspect as _inspect  # noqa: E402
 from sqlalchemy.orm import Session as _Session  # noqa: E402
 
 
+#: Book relationships that belong to other records (a note, a session, a
+#: review). Linking one of those is a change to that record, not to the
+#: book: it must not move the book's edit time, which an arkiv import sets
+#: to the bundle's for the next merge's comparison.
+_BOOK_FOREIGN_ATTRS = frozenset({"marginalia", "sessions", "concepts", "reviews", "changed_at"})
+
+
+def _book_modified(book) -> bool:
+    """A column or an owned collection (authors, tags, files, ...) of
+    *book* changed in this flush."""
+    return any(
+        attr.history.has_changes()
+        for attr in _inspect(book).attrs
+        if attr.key not in _BOOK_FOREIGN_ATTRS
+    )
+
+
 @_event.listens_for(_Session, "before_flush")
-def _bump_book_change_cursor(session, flush_context, instances):
+def _bump_change_times(session, flush_context, instances):
     books = set()
+    records = set()
     for obj in list(session.dirty) + list(session.new) + list(session.deleted):
-        if isinstance(obj, PersonalMetadata) and obj.book is not None:
-            books.add(obj.book)
-        elif isinstance(obj, Book) and obj in session.dirty and session.is_modified(obj):
+        if isinstance(obj, PersonalMetadata):
+            # A new row made with book_id only has no .book yet. The flush
+            # is under way, so this lookup cannot autoflush.
+            book = obj.book
+            if book is None and obj.book_id is not None:
+                book = session.get(Book, obj.book_id)
+            if book is not None:
+                books.add(book)
+        elif isinstance(obj, Book) and obj in session.dirty and _book_modified(obj):
             books.add(obj)
+        elif (isinstance(obj, (Marginalia, ReadingSession)) and obj in session.dirty
+              and session.is_modified(obj)):
+            records.add(obj)
+    now = utc_now()
     for book in books:
         if book in session.deleted or _inspect(book).transient:
             continue
-        # Leave a value the caller set explicitly (an arkiv import keeps
-        # the bundle's time).
-        if _inspect(book).attrs.updated_at.history.has_changes():
+        book.changed_at = now
+        # Leave an edit time the caller set explicitly (an arkiv import
+        # keeps the bundle's time).
+        if not _inspect(book).attrs.updated_at.history.has_changes():
+            book.updated_at = now
+    for record in records:
+        if record in session.deleted:
             continue
-        book.updated_at = utc_now()
+        record.changed_at = now

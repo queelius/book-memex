@@ -554,30 +554,26 @@ def _record_key_columns() -> Dict[str, Any]:
     }
 
 
-#: Each kind's mutation-time column (contract C16, decision D4).
-#: reading_sessions.updated_at is added on open (2026-12); rows older than
-#: the column hold NULL until `lib migrate` backfills them.
-_UPDATED_COLUMNS = {
-    "book": Book.updated_at,
-    "marginalia": Marginalia.updated_at,
-    "reading": ReadingSession.updated_at,
-}
+def get_record_kinds_impl(session: Optional[Session] = None) -> Dict[str, Any]:
+    """The record kinds get_record resolves, with tables, id columns and the
+    change-cursor column (``updated_column``, contract C16, decision D4).
 
+    The cursor is ``changed_at`` once ``lib migrate`` has filled it and
+    ``updated_at`` before (``db.change_cursor``); without a *session* the
+    pre-migrate answer is given.
+    """
+    from book_memex.db.change_cursor import EDIT_COLUMN, cursor_columns
 
-def get_record_kinds_impl() -> Dict[str, Any]:
-    """The record kinds get_record resolves, with tables, id columns and,
-    where the table has one, the mutation-time column (``updated_column``)."""
+    cursors = cursor_columns(session) if session is not None else {}
     kinds = []
     for kind, column in _record_key_columns().items():
-        entry = {
+        table = column.class_.__tablename__
+        kinds.append({
             "kind": kind,
-            "table": column.class_.__tablename__,
+            "table": table,
             "id_column": column.property.columns[0].name,
-        }
-        updated = _UPDATED_COLUMNS.get(kind)
-        if updated is not None:
-            entry["updated_column"] = updated.property.columns[0].name
-        kinds.append(entry)
+            "updated_column": cursors.get(table, EDIT_COLUMN),
+        })
     return {"kinds": kinds}
 
 

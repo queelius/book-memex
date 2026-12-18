@@ -266,7 +266,9 @@ def test_get_schema_hides_shadow_and_legacy_tables(wire):
     cols = {c["name"]: c for c in books["columns"]}
     assert cols["archived_at"]["soft_delete"] is True
     assert cols["created_at"]["tz"] == "utc-naive"
-    assert cols["updated_at"].get("change_cursor") is True
+    # A new library has run every `lib migrate` step: changed_at is the cursor.
+    assert cols["changed_at"].get("change_cursor") is True
+    assert "change_cursor" not in cols["updated_at"]
     assert "CREATE TABLE books" in books["ddl"]
     assert schema["tips"]
 
@@ -337,10 +339,12 @@ def test_get_record_echoes_unresolved_fragment(wire, uris):
 def test_get_record_kinds_updated_column(wire):
     kinds = {k["kind"]: k for k in wire.ok("get_record_kinds")["kinds"]}
     assert set(kinds) == {"book", "marginalia", "reading"}
+    # A new library records every heavy step at creation, so the local-clock
+    # change time is the cursor (db.change_cursor, review F2).
     assert kinds["book"] == {"kind": "book", "table": "books", "id_column": "unique_id",
-                             "updated_column": "updated_at"}
-    assert kinds["marginalia"]["updated_column"] == "updated_at"
-    assert kinds["reading"]["updated_column"] == "updated_at"  # added 2026-12 (C16)
+                             "updated_column": "changed_at"}
+    assert kinds["marginalia"]["updated_column"] == "changed_at"
+    assert kinds["reading"]["updated_column"] == "changed_at"
 
 
 # ---------------------------------------------------------------------------

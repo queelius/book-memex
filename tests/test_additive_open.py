@@ -10,7 +10,7 @@ from sqlalchemy import text
 
 from book_memex.db.heavy_migrations import HEAVY_STEPS
 from book_memex.db.migrations import run_all_migrations
-from book_memex.db.models import Book, ReadingSession
+from book_memex.db.models import Book, ReadingSession, utc_now
 from book_memex.library_db import Library
 from book_memex.mcp.tools import get_record_impl
 from book_memex.services.marginalia_service import MarginaliaService
@@ -22,6 +22,12 @@ def _old_schema(db_path):
         DROP INDEX IF EXISTS idx_reading_session_updated;
         DROP INDEX IF EXISTS idx_marginalia_updated;
         DROP INDEX IF EXISTS idx_book_updated;
+        DROP INDEX IF EXISTS idx_book_changed;
+        DROP INDEX IF EXISTS idx_marginalia_changed;
+        DROP INDEX IF EXISTS idx_reading_session_changed;
+        ALTER TABLE books DROP COLUMN changed_at;
+        ALTER TABLE marginalia DROP COLUMN changed_at;
+        ALTER TABLE reading_sessions DROP COLUMN changed_at;
         ALTER TABLE reading_sessions DROP COLUMN updated_at;
         ALTER TABLE marginalia DROP COLUMN orphan_book_uris;
         ALTER TABLE files DROP COLUMN content_index_version;
@@ -61,12 +67,21 @@ def test_open_adds_columns_and_keeps_rows(tmp_path):
         assert "updated_at" in _columns(conn, "reading_sessions")
         assert "orphan_book_uris" in _columns(conn, "marginalia")
         assert {"content_index_version", "content_index_status"} <= _columns(conn, "files")
+        for table in ("books", "marginalia", "reading_sessions"):
+            assert "changed_at" in _columns(conn, table)
         names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
-        assert {"idx_reading_session_updated", "book_aliases"} <= names
+        assert {"idx_reading_session_updated", "book_aliases", "idx_book_changed",
+                "idx_marginalia_changed", "idx_reading_session_changed"} <= names
         # no heavy step ran on open: no triggers, no backfill
         assert "books_fts_book_au" not in names
         assert conn.execute("SELECT updated_at FROM reading_sessions").fetchone()[0] is None
+        assert conn.execute("SELECT changed_at FROM books").fetchone()[0] is None
         conn.close()
+
+        # until `lib migrate` fills changed_at, updated_at stays the cursor
+        from book_memex.mcp.tools import get_record_kinds_impl
+        kinds = get_record_kinds_impl(lib.session)["kinds"]
+        assert {k["updated_column"] for k in kinds} == {"updated_at"}
 
         # the code works on this schema: get_record falls back, notes list
         record = get_record_impl(lib.session, uri=rs_uri)
@@ -82,14 +97,30 @@ def test_open_adds_columns_and_keeps_rows(tmp_path):
     finally:
         lib.close()
 
+    before_migrate = utc_now().strftime("%Y-%m-%d %H:%M:%S.%f")
     results = run_all_migrations(path, snapshot=False)
     assert all(results[s.name] for s in HEAVY_STEPS)
     conn = sqlite3.connect(path / "library.db")
     value = conn.execute("SELECT updated_at FROM reading_sessions").fetchone()[0]
     assert value is not None and value.startswith("2024-01-01 10:00:00")
+    # every record row is stamped with the migrate time (a sync re-reads
+    # each once), and the edit times are left alone
+    for table in ("books", "marginalia", "reading_sessions"):
+        stale = conn.execute(
+            f"SELECT COUNT(*) FROM {table} WHERE changed_at IS NULL "
+            "OR julianday(changed_at) < julianday(?)", (before_migrate,)).fetchone()[0]
+        assert stale == 0, table
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
     assert {"books_fts_book_ai", "books_fts_book_au", "books_fts_book_ad"} <= names
     conn.close()
+
+    lib = Library.open(path)
+    try:
+        from book_memex.mcp.tools import get_record_kinds_impl
+        kinds = get_record_kinds_impl(lib.session)["kinds"]
+        assert {k["updated_column"] for k in kinds} == {"changed_at"}
+    finally:
+        lib.close()
 
 
 def test_dry_run_reports_pending_heavy_steps_without_writing(tmp_path):

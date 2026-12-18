@@ -298,6 +298,13 @@ def _import_records(session, records, stats: Dict[str, int], *, merge: bool) -> 
         session.flush()  # populate book.id
         _merge_book_metadata(session, book, rec)
         relink_orphans(session, book)
+        # The bundle's edit time, so the next --merge compares edits, not
+        # the time of this import. Set after the metadata links, in the
+        # same flush, so the change-time listener keeps it (changed_at is
+        # still the local clock).
+        edited = _parse_timestamp(rec.get("updated_at"))
+        if edited is not None:
+            book.updated_at = edited
         uid_to_book[unique_id] = book
         touched_books[book.id] = book
         stats["books_added"] += 1
@@ -365,10 +372,12 @@ def _import_records(session, records, stats: Dict[str, int], *, merge: bool) -> 
             m.created_at = created
         if updated is not None:
             m.updated_at = updated
+        # Link before the INSERT: a link added after it would be a second
+        # write, and that UPDATE would replace the bundle's edit time with
+        # the local clock (onupdate).
+        m.books.extend(linked_books)
         session.add(m)
         session.flush()
-        for b in linked_books:
-            m.books.append(b)
         stats["marginalia_added"] += 1
         stats["marginalia_orphan_targets"] += len(orphan_uris)
 

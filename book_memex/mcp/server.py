@@ -217,12 +217,12 @@ def create_mcp_server(
         name="get_record_kinds",
         description=(
             "The URI kinds get_record resolves, each with its table, id column "
-            "and (when it has one) the mutation-time column `updated_column`."
+            "and change-cursor column `updated_column`."
         ),
         annotations=READ,
     )
     def get_record_kinds() -> dict:
-        return T.get_record_kinds_impl()
+        return T.get_record_kinds_impl(library.session)
 
     @tool(
         name="archive_record",

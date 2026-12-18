@@ -36,6 +36,8 @@ from typing import Callable, Dict, List, Optional
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
+from .change_cursor import CURSOR_STEP
+
 logger = logging.getLogger(__name__)
 
 TABLE = "heavy_migrations"
@@ -191,6 +193,27 @@ def _backfill_updated_at(conn: Connection) -> None:
     ))
 
 
+def _backfill_changed_at(conn: Connection) -> None:
+    """Stamp ``changed_at`` on every record row with the migrate time.
+
+    Every row, not only the NULL ones: a sync then re-reads each record
+    once, which also picks up what the old cursor (``updated_at``, which an
+    arkiv merge sets to a past time) had missed. Once this step is recorded
+    ``get_record_kinds`` declares ``changed_at`` (db.change_cursor).
+    """
+    from .change_cursor import CHANGE_COLUMN, RECORD_TABLES
+    from .models import utc_now
+
+    stamp = utc_now().strftime("%Y-%m-%d %H:%M:%S.%f")
+    for table in RECORD_TABLES:
+        cols = {r[1] for r in conn.execute(text(f'PRAGMA table_info("{table}")'))}
+        if not cols:
+            continue
+        if CHANGE_COLUMN not in cols:
+            conn.execute(text(f'ALTER TABLE "{table}" ADD COLUMN {CHANGE_COLUMN} DATETIME'))
+        conn.execute(text(f'UPDATE "{table}" SET {CHANGE_COLUMN} = :t'), {"t": stamp})
+
+
 HEAVY_STEPS: List[HeavyStep] = [
     HeavyStep(
         "book_content_fts_columns",
@@ -206,6 +229,12 @@ HEAVY_STEPS: List[HeavyStep] = [
         "backfill_updated_at",
         "Backfill reading_sessions.updated_at and NULL marginalia.updated_at",
         _backfill_updated_at,
+    ),
+    HeavyStep(
+        CURSOR_STEP,
+        "Stamp changed_at on every book, note and reading session; then declare it "
+        "as the change cursor",
+        _backfill_changed_at,
     ),
 ]
 
