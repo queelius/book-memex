@@ -11,8 +11,7 @@ Schema versioning is tracked in the `schema_versions` table, which stores:
 """
 
 from pathlib import Path
-from datetime import datetime, timezone
-from sqlalchemy import create_engine, text, inspect
+from sqlalchemy import text, inspect
 from sqlalchemy.engine import Engine
 from typing import Set
 
@@ -30,8 +29,8 @@ def get_engine(library_path: Path) -> Engine:
     if not db_path.exists():
         raise FileNotFoundError(f"Database not found at {db_path}")
 
-    from .session import sqlite_url
-    return create_engine(sqlite_url(db_path), echo=False)
+    from .session import make_engine
+    return make_engine(db_path)
 
 
 def table_exists(engine: Engine, table_name: str) -> bool:
@@ -87,8 +86,16 @@ def record_migration(engine: Engine, version: int, migration_name: str) -> None:
                 INSERT INTO schema_versions (version, migration_name, applied_at)
                 VALUES (:version, :migration_name, :applied_at)
             """),
-            {"version": version, "migration_name": migration_name, "applied_at": datetime.now(timezone.utc)}
+            # A C17 string (YYYY-MM-DDTHH:MM:SS.ffffffZ), not a datetime: the
+            # stdlib's default datetime adapter is deprecated and wrote
+            # "+00:00" forms here.
+            {"version": version, "migration_name": migration_name, "applied_at": _utc_stamp()}
         )
+
+
+def _utc_stamp() -> str:
+    from .models import utc_stamp
+    return utc_stamp()
 
 
 def is_migration_applied(engine: Engine, migration_name: str) -> bool:
@@ -780,6 +787,18 @@ def migrate_rename_text_chunks_to_book_content(library_path: Path, dry_run: bool
 
     logger.debug(f"Applying migration: {name}")
     with engine.begin() as conn:
+        # Library.open runs create_all before the migrations, so on a real
+        # upgrade the ORM has already created an empty book_content next to
+        # the legacy text_chunks. Before 2026-12 that skipped the rename and
+        # the migration was recorded as applied with every chunk left behind
+        # (audit 2026-12-17, book-A-B2; libraries already in that state are
+        # repaired by `book-memex lib repair-content`). An empty
+        # book_content is the ORM's placeholder: drop it and rename.
+        if "text_chunks" in tables and "book_content" in tables:
+            has_rows = conn.execute(text("SELECT 1 FROM book_content LIMIT 1")).fetchone()
+            if not has_rows:
+                conn.execute(text("DROP TABLE book_content"))  # drops its indexes too
+                tables.discard("book_content")
         # RENAME table if present and target not yet present.
         if "text_chunks" in tables and "book_content" not in tables:
             conn.execute(text("ALTER TABLE text_chunks RENAME TO book_content"))
@@ -939,13 +958,15 @@ MIGRATIONS = [
 ]
 
 
-def run_all_migrations(library_path: Path, dry_run: bool = False) -> dict:
+def run_registered_migrations(library_path: Path, dry_run: bool = False) -> dict:
     """
-    Run all pending migrations on a library database.
+    Run the pending registered migrations (``MIGRATIONS``) on a library.
 
-    Uses schema version tracking to determine which migrations need to run.
-    Backwards compatible with databases that don't have schema_versions table.
-    Retroactively records migrations that were already applied.
+    This is the part of :func:`run_all_migrations` that every open runs
+    (``db.session.prepare_schema``). Uses schema version tracking to
+    determine which migrations need to run. Backwards compatible with
+    databases that don't have schema_versions table. Retroactively records
+    migrations that were already applied.
 
     Args:
         library_path: Path to library directory
@@ -956,7 +977,13 @@ def run_all_migrations(library_path: Path, dry_run: bool = False) -> dict:
     """
     results = {}
     engine = get_engine(library_path)
+    try:
+        return _run_registered(library_path, engine, results, dry_run)
+    finally:
+        engine.dispose()
 
+
+def _run_registered(library_path: Path, engine: Engine, results: dict, dry_run: bool) -> dict:
     # Get already applied migrations (for backwards compatibility)
     applied_migrations = get_applied_migrations(engine)
 
@@ -982,6 +1009,40 @@ def run_all_migrations(library_path: Path, dry_run: bool = False) -> dict:
             results[name] = False
             raise
 
+    return results
+
+
+def run_all_migrations(
+    library_path: Path,
+    dry_run: bool = False,
+    *,
+    snapshot: bool = True,
+    on_snapshot=None,
+) -> dict:
+    """
+    Run every pending migration: the registered ones, then the heavy steps.
+
+    This is what ``book-memex lib migrate`` runs. The heavy steps
+    (``db.heavy_migrations``: FTS rebuilds, backfills) never run on open;
+    before applying any of them this writes a backup-API snapshot of
+    ``library.db`` to ``<library>/backups/`` after a free-space check
+    (``snapshot=False`` skips it; ``on_snapshot(path)`` is told where it is).
+
+    Args:
+        library_path: Path to library directory
+        dry_run: If True, only check which migrations are needed
+
+    Returns:
+        Dict mapping migration name to whether it was applied (or, with
+        ``dry_run``, whether it is needed)
+    """
+    from .heavy_migrations import run_heavy_migrations
+
+    library_path = Path(library_path)
+    results = run_registered_migrations(library_path, dry_run=dry_run)
+    results.update(run_heavy_migrations(
+        library_path, dry_run=dry_run, snapshot=snapshot, on_snapshot=on_snapshot,
+    ))
     return results
 
 

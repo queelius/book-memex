@@ -14,9 +14,7 @@ from sqlalchemy.orm import Query, Session
 
 from .db.models import Book, Author, Subject, File, PersonalMetadata
 from .core.soft_delete import filter_active
-from .db.session import init_db, get_session, get_scoped_session, close_db
-from .services.import_service import ImportService
-from .services.text_extraction import TextExtractionService
+from .db.session import open_database, set_current, release_current
 from .search_parser import parse_search_query
 
 logger = logging.getLogger(__name__)
@@ -41,11 +39,44 @@ class Library:
         lib.close()
     """
 
-    def __init__(self, library_path: Path, session: Session):
+    def __init__(self, library_path: Path, session: Session, database=None):
         self.library_path = Path(library_path)
         self.session = session
-        self.import_service = ImportService(library_path, session)
-        self.text_service = TextExtractionService(library_path)
+        # This library's own engine and session registry (book-A-B13);
+        # None when a session was handed in directly.
+        self._database = database
+        self._import_service = None
+        self._text_service = None
+
+    @property
+    def import_service(self):
+        """The import service, built on first use.
+
+        Building it lazily keeps PyMuPDF, pypdf, ebooklib and Pillow out of
+        processes that never import a file (the MCP server, queries), and
+        keeps ``files/`` and ``covers/`` from being created by a read-only
+        open (audit book-A-P2, P9).
+        """
+        if self._import_service is None:
+            from .services.import_service import ImportService
+            self._import_service = ImportService(self.library_path, self.session)
+        return self._import_service
+
+    @import_service.setter
+    def import_service(self, value):
+        self._import_service = value
+
+    @property
+    def text_service(self):
+        """The full-text extraction service, built on first use."""
+        if self._text_service is None:
+            from .services.text_extraction import TextExtractionService
+            self._text_service = TextExtractionService(self.library_path)
+        return self._text_service
+
+    @text_service.setter
+    def text_service(self, value):
+        self._text_service = value
 
     @property
     def last_import_outcome(self):
@@ -73,22 +104,32 @@ class Library:
         """
         # "~/books" must not become a literal ./~ directory (book-B-B26).
         library_path = Path(library_path).expanduser()
-        init_db(library_path, echo=echo)
+        # Each Library has its own engine and session registry; closing one
+        # library no longer disposes another's (book-A-B13). It also becomes
+        # the "current" database for the module-level helpers in db.session.
+        database = open_database(library_path, echo=echo)
+        set_current(database)
         # Hold the thread-local registry proxy rather than a single resolved
         # Session (see R3): when this Library is shared across request threads
         # (the FastAPI server keeps one global instance), every thread resolves
         # to its own Session through the proxy, so concurrent requests cannot
         # tear each other's uncommitted writes.
-        session = get_scoped_session()
+        session = database.registry
 
         logger.debug(f"Opened library at {library_path}")
-        return cls(library_path, session)
+        return cls(library_path, session, database)
 
     def close(self):
-        """Close library and cleanup database connection."""
+        """Close this library's sessions and database connections.
+
+        Only this library's engine is disposed; another open Library keeps
+        working (book-A-B13). Uncommitted changes are discarded.
+        """
         if self.session:
             self.session.close()
-        close_db()
+        if self._database is not None:
+            release_current(self._database)
+            self._database.dispose()
         logger.debug("Closed library")
 
     def export_html_app(self, out_path: Path) -> Dict[str, Any]:
