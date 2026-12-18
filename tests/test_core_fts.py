@@ -51,3 +51,27 @@ class TestAdvancedMode:
 class TestUnicode:
     def test_unicode_passed_through(self):
         assert safe_fts_query("über café") == '"über" "café"'
+
+
+class TestFtsQuery:
+    """``fts_query`` (contract C22): literals by default, None for no words."""
+
+    def test_literal_terms(self):
+        from book_memex.core.fts import fts_query
+
+        assert fts_query("don't panic") == '"don\'t" "panic"'
+        assert fts_query('say "hi"') == '"say" """hi"""'
+
+    def test_no_words_is_none(self):
+        from book_memex.core.fts import fts_query
+
+        for text in ("", "   ", "\t\n"):
+            assert fts_query(text) is None, repr(text)
+        # Punctuation-only input stays a harmless literal (it matches nothing).
+        assert fts_query("!!!") == '"!!!"'
+
+    def test_prefix_and_raw(self):
+        from book_memex.core.fts import fts_query
+
+        assert fts_query("bayes", prefix=True) == '"bayes"*'
+        assert fts_query("a NEAR b", raw=True) == "a NEAR b"

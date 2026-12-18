@@ -34,8 +34,9 @@ requires-python = ">=3.10"
 # path). SQLAlchemy and BeautifulSoup are pulled in transitively by
 # library_db + content extraction, so they belong here, not in an extra.
 dependencies = [
-    # Bundle I/O (write_bundle / iter_jsonl) for the arkiv exporter and importer.
-    "arkiv>=0.4",
+    # Bundle I/O (write_bundle / iter_jsonl) for the arkiv exporter and importer;
+    # arkiv.kit (sql, fts, uri) for the MCP contract-v2 surface.
+    "arkiv>=0.4.2",
     "typer>=0.9.0",
     "rich>=13.0.0",
     "lxml>=4.9.0",

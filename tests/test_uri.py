@@ -86,3 +86,30 @@ class TestRoundtrip:
         parsed = parse_uri(uri)
         assert parsed.kind == "marginalia"
         assert parsed.id == "uuid-value"
+
+
+class TestContractV2Uris:
+    """Contract v2: ids percent-encode ``%`` and ``#`` (arkiv.kit.uri), an
+    empty fragment is no fragment, and the canonical URI has none."""
+
+    def test_empty_fragment_is_none(self):
+        assert parse_uri("book-memex://book/abc#").fragment is None
+
+    def test_offset_fragment(self):
+        parsed = parse_uri("book-memex://book/abc#offset=10,length=5")
+        assert (parsed.kind, parsed.id, parsed.fragment) == ("book", "abc", "offset=10,length=5")
+
+    def test_hash_and_percent_in_ids_round_trip(self):
+        from book_memex.core.uri import build_uri
+
+        uri = build_uri("book", "a#b%c", "page=2")
+        assert uri == "book-memex://book/a%23b%25c#page=2"
+        parsed = parse_uri(uri)
+        assert (parsed.id, parsed.fragment) == ("a#b%c", "page=2")
+        assert build_uri("book", parsed.id) == "book-memex://book/a%23b%25c"
+
+    def test_build_uri_rejects_unknown_kind(self):
+        from book_memex.core.uri import build_uri
+
+        with pytest.raises(ValueError):
+            build_uri("shelf", "x")
