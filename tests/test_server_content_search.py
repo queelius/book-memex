@@ -90,15 +90,67 @@ def test_content_search_limit_is_bounded(client_with_indexed_book, limit):
     assert client.get(f"/api/books/{book.id}/search?q=Bayesian&limit={limit}").status_code == 422
 
 
-def test_make_snippet_escapes_segment_text():
-    from book_memex.server import _make_snippet
+def test_rest_snippet_escapes_segment_text():
+    """REST snippets carry no markup but <mark> (book-B-B24), on top of the
+    shared helper, which does not escape."""
+    from book_memex.server import _safe_snippet
+    from book_memex.services.content_search import make_snippet
 
     text = 'intro <img src=x onerror="alert(1)"> then the zebra & friends'
-    snip = _make_snippet(text, '"zebra"')
+    snip = _safe_snippet(make_snippet(text, '"zebra"'))
     assert "<img" not in snip
     assert "&lt;img" in snip
     assert "<mark>zebra</mark>" in snip
     assert "&amp; friends" in snip
     # No-match and no-token paths are escaped too.
-    assert "<img" not in _make_snippet(text, '"absent"')
-    assert "<img" not in _make_snippet(text, "")
+    assert "<img" not in _safe_snippet(make_snippet(text, '"absent"'))
+    assert "<img" not in _safe_snippet(make_snippet(text, ""))
+    # Idempotent if the shared helper ever escapes by itself.
+    assert _safe_snippet(snip) == snip
+    # A token that is itself "mark" cannot smuggle a tag through.
+    hostile = _safe_snippet(make_snippet("a mark here <b>x</b>", '"mark"'))
+    assert "<b>" not in hostile and "&lt;b&gt;" in hostile
+
+
+def test_rest_hits_match_shared_service(client_with_indexed_book):
+    """REST content search is the shared service plus snippet escaping: same
+    hits, same keys, same order, for both routes (one SQL for REST and MCP)."""
+    from book_memex.server import _safe_snippet
+    from book_memex.services.content_search import search_content
+    from book_memex.core.fts import safe_fts_query
+
+    client, book, lib = client_with_indexed_book
+    q = safe_fts_query("Bayesian")
+    for url, kwargs in (
+        ("/api/search/content?q=Bayesian&limit=7", {"limit": 7}),
+        (f"/api/books/{book.id}/search?q=Bayesian&limit=7", {"limit": 7, "book_id": book.id}),
+    ):
+        rest = client.get(url).json()
+        shared = search_content(lib.session, q, **kwargs)
+        assert rest, url
+        assert [set(h) for h in rest] == [set(h) for h in shared]
+        for r, s in zip(rest, shared):
+            expected = dict(s, snippet=_safe_snippet(s["snippet"]))
+            assert r == expected
+
+
+def test_rest_search_escapes_hostile_segment(client_with_indexed_book):
+    """A segment whose text carries markup comes back escaped over REST."""
+    from sqlalchemy import text
+
+    client, book, lib = client_with_indexed_book
+    row = lib.session.execute(text(
+        "SELECT bc.id FROM book_content bc JOIN files f ON f.id = bc.file_id "
+        "WHERE f.book_id = :b ORDER BY bc.id LIMIT 1"), {"b": book.id}).first()
+    hostile = 'zzhostile <script>alert(1)</script> <img src=x onerror="x()">'
+    lib.session.execute(text("UPDATE book_content SET content = :c WHERE id = :i"),
+                        {"c": hostile, "i": row[0]})
+    lib.session.execute(text(
+        "INSERT INTO book_content_fts(rowid, text, title) VALUES (:i, :c, NULL)"),
+        {"i": row[0], "c": hostile})
+    lib.session.commit()
+    hits = client.get("/api/search/content?q=zzhostile").json()
+    assert hits
+    snip = hits[0]["snippet"]
+    assert "<script" not in snip and "<img" not in snip
+    assert "&lt;script&gt;" in snip and "<mark>zzhostile</mark>" in snip

@@ -16,9 +16,7 @@ from starlette.templating import Jinja2Templates
 from starlette.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-import json as _json
 
-from sqlalchemy import text as _sqltext
 
 from .library_db import Library
 from .extract_metadata import extract_metadata
@@ -1101,172 +1099,48 @@ async def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
 _CONTENT_SEARCH_MAX_LIMIT = 500
 
 
-def _fragment_for(anchor: dict, segment_type: str) -> str:
-    """Build a Book URI fragment from an anchor dict."""
-    if segment_type == "chapter" and "cfi" in anchor:
-        return anchor["cfi"]
-    if segment_type == "page" and "page" in anchor:
-        return f"page={anchor['page']}"
-    if segment_type == "text" and "offset" in anchor:
-        return f"offset={anchor['offset']},length={anchor.get('length', 0)}"
-    return ""
+_MARK_SPLIT = None
 
 
-def _make_snippet(text: str, query_tokens: str, max_words: int = 32) -> str:
-    """Build a simple keyword-in-context snippet from ``text``.
+def _safe_snippet(snippet: str) -> str:
+    """HTML-safe form of a shared-helper snippet (book-B-B24).
 
-    Because the FTS5 virtual table uses external content with column names
-    that differ from the backing table (fts ``text`` vs book_content
-    ``content``), the built-in ``snippet()`` auxiliary function is not
-    available. This helper produces a comparable result by locating the
-    first query token in the content and returning surrounding context
-    with ``<mark>`` highlighting.
+    :func:`book_memex.services.content_search.make_snippet` wraps matches in
+    ``<mark>`` but does not escape the segment text. Split on the exact
+    ``<mark>``/``</mark>`` tokens, escape everything else, and put the marks
+    back, so the only markup a REST client receives is ``<mark>``. Text is
+    unescaped first, so this stays correct (no ``&amp;amp;``) if the shared
+    helper starts escaping on its own.
     """
-    if not text:
-        return ""
-    text_lower = text.lower()
-    # Extract bare tokens from the safe_fts_query output (strip quotes).
-    tokens = [t.strip('"').lower() for t in query_tokens.split() if t.strip('"')]
-    if not tokens:
-        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
-
-    # Find earliest occurrence of any token.
-    best_pos = len(text)
-    best_token = tokens[0]
-    for tok in tokens:
-        pos = text_lower.find(tok)
-        if 0 <= pos < best_pos:
-            best_pos = pos
-            best_token = tok
-
-    if best_pos >= len(text):
-        return _escape_text(text[:200] + ("..." if len(text) > 200 else ""))
-
-    # Build a window around the match.
-    words = text.split()
-    char_count = 0
-    start_word = 0
-    for i, w in enumerate(words):
-        if char_count + len(w) >= best_pos:
-            start_word = max(0, i - max_words // 4)
-            break
-        char_count += len(w) + 1
-
-    window = words[start_word:start_word + max_words]
-    snippet = " ".join(window)
-    if start_word > 0:
-        snippet = "..." + snippet
-    if start_word + max_words < len(words):
-        snippet = snippet + "..."
-
-    # Highlight matched tokens (case-insensitive). The segment text is
-    # escaped first, so the only markup in a snippet is the <mark> wrapper
-    # (book-B-B24): consumers other than the sanitizing reader get safe HTML.
-    import re
-    pattern = re.compile(
-        "|".join(re.escape(t) for t in sorted(set(tokens), key=len, reverse=True)),
-        re.IGNORECASE,
-    )
-    out = []
-    last = 0
-    for m in pattern.finditer(snippet):
-        out.append(_escape_text(snippet[last:m.start()]))
-        out.append(f"<mark>{_escape_text(m.group(0))}</mark>")
-        last = m.end()
-    out.append(_escape_text(snippet[last:]))
-    return "".join(out)
-
-
-def _escape_text(text: str) -> str:
-    """Escape segment text for an HTML text context (quotes stay literal)."""
     import html
-    return html.escape(text, quote=False)
+    import re
+
+    global _MARK_SPLIT
+    if _MARK_SPLIT is None:
+        _MARK_SPLIT = re.compile(r"(</?mark>)")
+    out = []
+    for part in _MARK_SPLIT.split(snippet or ""):
+        if part in ("<mark>", "</mark>"):
+            out.append(part)
+        else:
+            out.append(html.escape(html.unescape(part), quote=False))
+    return "".join(out)
 
 
 def _run_content_search(
     session, fts_query: str, book_id: Optional[int], limit: int,
 ):
-    """Execute an FTS5 MATCH and shape results for API consumption.
+    """REST content search through the shared service (one SQL for REST and MCP).
 
-    NOTE: snippet() is unavailable because the FTS5 external content
-    table uses column name ``text`` while the backing ``book_content``
-    table stores text in ``content``. We select ``bc.content`` directly
-    and build snippets in Python via ``_make_snippet()``.
+    :func:`book_memex.services.content_search.search_content` owns the SQL,
+    the soft-delete predicate (live segment, file and book) and the hit
+    shape; REST only makes the snippet HTML-safe.
     """
-    if book_id is not None:
-        sql = _sqltext(
-            """
-            SELECT
-                bc.id,
-                f.book_id,
-                bk.unique_id AS book_unique_id,
-                bc.segment_type,
-                bc.segment_index,
-                bc.title,
-                bc.anchor,
-                bc.content AS text_content,
-                bm25(book_content_fts) AS rank
-            FROM book_content_fts
-            JOIN book_content bc ON bc.id = book_content_fts.rowid
-            JOIN files f ON f.id = bc.file_id
-            JOIN books bk ON bk.id = f.book_id
-            WHERE book_content_fts MATCH :q
-              AND f.book_id = :book_id
-              AND bc.archived_at IS NULL
-              AND f.archived_at IS NULL
-              AND bk.archived_at IS NULL
-            ORDER BY rank
-            LIMIT :limit
-            """
-        )
-        rows = session.execute(sql, {"q": fts_query, "book_id": book_id, "limit": limit}).fetchall()
-    else:
-        sql = _sqltext(
-            """
-            SELECT
-                bc.id,
-                f.book_id,
-                bk.unique_id AS book_unique_id,
-                bc.segment_type,
-                bc.segment_index,
-                bc.title,
-                bc.anchor,
-                bc.content AS text_content,
-                bm25(book_content_fts) AS rank
-            FROM book_content_fts
-            JOIN book_content bc ON bc.id = book_content_fts.rowid
-            JOIN files f ON f.id = bc.file_id
-            JOIN books bk ON bk.id = f.book_id
-            WHERE book_content_fts MATCH :q
-              AND bc.archived_at IS NULL
-              AND f.archived_at IS NULL
-              AND bk.archived_at IS NULL
-            ORDER BY rank
-            LIMIT :limit
-            """
-        )
-        rows = session.execute(sql, {"q": fts_query, "limit": limit}).fetchall()
+    from .services.content_search import search_content
 
-    hits = []
-    for r in rows:
-        anchor = r.anchor
-        if isinstance(anchor, str):
-            try:
-                anchor = _json.loads(anchor)
-            except (TypeError, ValueError):
-                anchor = {}
-        hits.append({
-            "content_id": r.id,
-            "book_id": r.book_id,
-            "book_uri": f"book-memex://book/{r.book_unique_id}",
-            "segment_type": r.segment_type,
-            "segment_index": r.segment_index,
-            "title": r.title,
-            "anchor": anchor,
-            "fragment": _fragment_for(anchor, r.segment_type),
-            "snippet": _make_snippet(r.text_content or "", fts_query),
-            "rank": float(r.rank),
-        })
+    hits = search_content(session, fts_query, book_id=book_id, limit=limit)
+    for hit in hits:
+        hit["snippet"] = _safe_snippet(hit["snippet"])
     return hits
 
 
