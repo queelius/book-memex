@@ -1664,7 +1664,11 @@ def search(
     query: str = typer.Argument(..., help="Search query"),
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     limit: int = typer.Option(20, "--limit", "-n", help="Maximum number of results"),
-    offset: int = typer.Option(0, "--offset", help="Skip first N results (for pagination)")
+    offset: int = typer.Option(0, "--offset", help="Skip first N results (for pagination)"),
+    strict: bool = typer.Option(
+        False, "--strict",
+        help="Report an unknown field: (exit 2) instead of searching the term as text",
+    ),
 ):
     """
     Search books in database-backed library using full-text search.
@@ -1673,27 +1677,43 @@ def search(
     SQLite's FTS5 engine for fast, relevance-ranked results.
     If no library path is specified, uses the default from config.
 
+    An unknown `field:` (a typo such as `auther:`, a pasted URL) is searched
+    as plain text, as in the web UI and OPDS. With --strict it is an error
+    instead: the message lists the known fields on stderr and the command
+    exits 2 (usage), so a script can tell a mistyped query from no results
+    (exit 0) and from a failure (exit 1).
+
     Examples:
         book-memex query search "python programming"                  # Uses config default
         book-memex query search "python programming" ~/my-library
         book-memex query search "machine learning" --limit 50
         book-memex query search "python" --offset 20 --limit 20       # Page 2
+        book-memex query search "author:knuth" --strict
     """
+    from .search_parser import SearchSyntaxError
 
     library_path = resolve_library_path(library_path)
 
     try:
         lib = open_library(library_path)
 
-        results = lib.search(query, limit=limit, offset=offset)
+        try:
+            results = lib.search(query, limit=limit, offset=offset, strict=strict)
+        except SearchSyntaxError as exc:
+            lib.close()
+            _print_unwrapped(exc, prefix="Search error: ")
+            raise typer.Exit(code=2) from None
 
+        # The query is the user's text: escaped, so "[...]" is not read as
+        # rich markup (it raised MarkupError and turned a search into exit 1).
+        shown = escape_markup(query)
         if not results:
             if offset > 0:
-                console.print(f"[yellow]No more results for: {query}[/yellow]")
+                console.print(f"[yellow]No more results for: {shown}[/yellow]")
             else:
-                console.print(f"[yellow]No results found for: {query}[/yellow]")
+                console.print(f"[yellow]No results found for: {shown}[/yellow]")
         else:
-            table = Table(title=f"Search Results: '{query}'")
+            table = Table(title=f"Search Results: '{shown}'")
             table.add_column("ID", style="cyan")
             table.add_column("Title", style="green")
             table.add_column("Authors", style="blue")
@@ -1706,9 +1726,9 @@ def search(
 
                 table.add_row(
                     str(book.id),
-                    book.title[:50],
-                    authors,
-                    book.language or "?"
+                    escape_markup(book.title[:50]),
+                    escape_markup(authors),
+                    escape_markup(book.language or "?"),
                 )
 
             console.print(table)
