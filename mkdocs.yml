@@ -84,6 +84,7 @@ nav:
       - MCP Server: integrations/mcp.md
   - Development:
       - Architecture: development/architecture.md
+      - "Design note: tags and reviews": development/tags-and-reviews.md
       - Contributing: development/contributing.md
       - API Reference: development/api-reference.md
   - About:
