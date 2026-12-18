@@ -23,6 +23,8 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..core.uri import build_book_uri
+
 _SELECT = """
     SELECT
         bc.id,
@@ -49,15 +51,16 @@ ACTIVE_CONTENT_SQL = (
 
 
 def content_search_sql(*, by_book: bool, include_archived: bool = False) -> str:
-    """The content-search SQL. Parameters: ``:q``, ``:limit``, and
-    ``:book_id`` when ``by_book``."""
+    """The content-search SQL. Parameters: ``:q``, ``:limit``, ``:offset``,
+    and ``:book_id`` when ``by_book``. Ties in rank break on the segment id,
+    so pages do not overlap."""
     clauses = []
     if not include_archived:
         clauses.append(ACTIVE_CONTENT_SQL)
     if by_book:
         clauses.append("f.book_id = :book_id")
     where = "".join(f"\n      AND {c}" for c in clauses)
-    return f"{_SELECT}{where}\n    ORDER BY rank\n    LIMIT :limit\n"
+    return f"{_SELECT}{where}\n    ORDER BY rank, bc.id\n    LIMIT :limit OFFSET :offset\n"
 
 
 def content_fragment(anchor: Any, segment_type: str) -> str:
@@ -73,13 +76,32 @@ def content_fragment(anchor: Any, segment_type: str) -> str:
     return ""
 
 
+_QUOTED = re.compile(r'"((?:[^"]|"")*)"')
+_RAW_NOISE = re.compile(r"\b(?:AND|OR|NOT|NEAR)\b|[()*^:+]")
+
+
+def snippet_terms(fts_query: str) -> List[str]:
+    """The words of an FTS5 expression to highlight, lower-cased.
+
+    Quoted literals are unquoted (a doubled quote inside one counts as a
+    quote, then quotes at the ends are dropped); a raw expression loses its
+    operators, parentheses, column prefixes and ``*``.
+    """
+    quoted = _QUOTED.findall(fts_query or "")
+    if quoted:
+        words = [q.replace('""', '"').strip('"') for q in quoted]
+    else:
+        words = _RAW_NOISE.sub(" ", fts_query or "").split()
+    return [w.lower() for w in words if w]
+
+
 def make_snippet(content_text: str, query_tokens: str, max_words: int = 32) -> str:
     """Keyword-in-context snippet: the window around the first query token,
     with matches wrapped in ``<mark>``. The content is not HTML-escaped."""
     if not content_text:
         return ""
     text_lower = content_text.lower()
-    tokens = [t.strip('"').lower() for t in query_tokens.split() if t.strip('"')]
+    tokens = snippet_terms(query_tokens)
     if not tokens:
         return content_text[:200] + ("..." if len(content_text) > 200 else "")
 
@@ -124,6 +146,7 @@ def search_content(
     *,
     book_id: Optional[int] = None,
     limit: int = 20,
+    offset: int = 0,
     include_archived: bool = False,
 ) -> List[Dict[str, Any]]:
     """Run an already-sanitized FTS5 query (see ``core.fts.safe_fts_query``)
@@ -134,7 +157,7 @@ def search_content(
     segments are excluded unless ``include_archived``.
     """
     sql = content_search_sql(by_book=book_id is not None, include_archived=include_archived)
-    params: Dict[str, Any] = {"q": fts_query, "limit": limit}
+    params: Dict[str, Any] = {"q": fts_query, "limit": limit, "offset": offset}
     if book_id is not None:
         params["book_id"] = book_id
     rows = session.execute(text(sql), params).fetchall()
@@ -147,15 +170,18 @@ def search_content(
                 anchor = json.loads(anchor)
             except (TypeError, ValueError):
                 anchor = {}
+        book_uri = build_book_uri(r.book_unique_id)
+        fragment = content_fragment(anchor, r.segment_type)
         hits.append({
             "content_id": r.id,
             "book_id": r.book_id,
-            "book_uri": f"book-memex://book/{r.book_unique_id}",
+            "book_uri": book_uri,
+            "uri": f"{book_uri}#{fragment}" if fragment else book_uri,
             "segment_type": r.segment_type,
             "segment_index": r.segment_index,
             "title": r.title,
             "anchor": anchor,
-            "fragment": content_fragment(anchor, r.segment_type),
+            "fragment": fragment,
             "snippet": make_snippet(r.text_content or "", fts_query),
             "rank": float(r.rank),
         })
