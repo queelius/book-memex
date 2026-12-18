@@ -1103,8 +1103,14 @@ def get_reading_progress_impl(
     session: Session, *, book_id: Optional[int] = None, book_uri: Optional[str] = None,
 ) -> Dict[str, Any]:
     """A book's current reading progress (anchor + percentage); nulls when
-    nothing was recorded yet. An unknown book raises (integer id) or returns
-    the not-found payload (URI)."""
+    nothing was recorded yet. An unknown book URI returns the not-found
+    payload. An unknown integer ``book_id`` (the deprecated form) returns
+    nulls with ``book_uri: null``, as that call always did (review F6)."""
+    if book_uri is None and book_id is not None:
+        if isinstance(book_id, bool) or not isinstance(book_id, int):
+            raise ValueError("book_id must be an integer")
+        if session.get(Book, book_id) is None:
+            return {"book_id": book_id, "book_uri": None, "anchor": None, "percentage": None}
     book, missing = _resolve_book_ref(session, book_uri, book_id)
     if missing:
         return missing

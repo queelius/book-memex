@@ -425,11 +425,12 @@ def create_mcp_server(
         name="list_marginalia",
         description=(
             "List notes: one book's (target_uri, in reading order) or all (most "
-            "recently changed first). Optional since (ISO 8601; created or "
-            "updated at or after), scope (highlight, book_note, "
-            "collection_note, cross_book_note), include_archived. limit 1..200 "
-            "(default 50), offset; returns {marginalia, has_more, next_offset}. "
-            "`book_id` is a deprecated alias of target_uri."
+            "recently changed first; before contract v2 a call without a target "
+            "listed collection notes only, now scope=collection_note). Optional "
+            "since (ISO 8601; created or updated at or after), scope (highlight, "
+            "book_note, collection_note, cross_book_note), include_archived. "
+            "limit 1..200 (default 50), offset; returns {marginalia, has_more, "
+            "next_offset}. `book_id` is a deprecated alias of target_uri."
         ),
         annotations=READ,
     )
@@ -553,7 +554,8 @@ def create_mcp_server(
         name="get_reading_progress",
         description=(
             "A book's reading progress: anchor and percentage (nulls when none "
-            "is recorded). book_uri; `book_id` is a deprecated alias."
+            "is recorded). book_uri; `book_id` is a deprecated alias (an unknown "
+            "book_id gives nulls, as it always did)."
         ),
         annotations=READ,
     )

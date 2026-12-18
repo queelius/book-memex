@@ -578,6 +578,10 @@ def test_reading_tools_take_book_uris(wire, uris):
     assert wire.ok("get_reading_progress", book_uri=uris["txt"])["anchor"] == {"offset": 5}
     assert "0 to 100" in wire.err("set_reading_progress", book_uri=uris["txt"], anchor={}, percentage=150)
     assert wire.ok("get_reading_progress", book_uri="book-memex://book/nope")["status"] == "not_found"
+    # The deprecated integer form keeps its old answer for an unknown book
+    # (review F6): nulls, not an error.
+    assert wire.ok("get_reading_progress", book_id=987654) == {
+        "book_id": 987654, "book_uri": None, "anchor": None, "percentage": None}
     assert wire.ok("delete_reading_session", uuid=rs["id"])["hard"] is False
     assert wire.ok("restore_reading_session", uuid=rs["id"])["archived_at"] is None
 
