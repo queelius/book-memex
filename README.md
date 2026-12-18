@@ -433,7 +433,7 @@ migration, `backups/`.
 ```bash
 make setup          # create venv and install all deps
 make install-dev    # dev deps only
-pytest              # run the test suite (1684 passed, 5 skipped on 2026-12-18)
+pytest              # run the test suite (1700 passed, 5 skipped on 2026-12-18)
 make lint           # flake8, mypy, pylint
 make format         # black, isort
 ```
