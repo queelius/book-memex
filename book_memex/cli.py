@@ -4536,7 +4536,9 @@ def export_echo(
             console.print("  Database: included (profile: recovery, private)")
         else:
             console.print("  Profile: publication (archived books left out)")
-        console.print("\n  Verify with: longecho check " + str(output_dir))
+        # A literal placeholder, not the path (closure D13): the path is
+        # named on the Output line above.
+        console.print("\n  Verify with `longecho check <output dir>`", soft_wrap=True)
         lib.close()
 
     except typer.Exit:

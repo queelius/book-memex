@@ -335,3 +335,15 @@ def test_hint_commands_in_the_cli_use_placeholders():
         if re.search(r"""f["'].*book-memex [a-z-]+[^`"']*\{(?!CREATE_COMMAND)""", line)
     ]
     assert offenders == []
+
+
+def test_export_echo_hint_names_no_path(tmp_path):
+    """`export echo` suggested `longecho check <its output path>` with the
+    path pasted in (closure D13); the path is shown on its own line."""
+    lib_path = _new_library(tmp_path / "lib")
+    out = tmp_path / HOSTILE_ONE_LINE.replace("/", "_").replace("~", "home")
+    r = runner.invoke(app, ["export", "echo", str(lib_path), str(out)])
+    assert r.exit_code == 0, r.output
+    assert "Verify with `longecho check <output dir>`" in r.output
+    assert all("pwned" not in line for line in r.output.splitlines() if "longecho" in line)
+    _assert_no_value_in_commands(r.output, str(out))
