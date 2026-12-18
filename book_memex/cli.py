@@ -3788,8 +3788,12 @@ def export_html(
                         'book_ids': view_book_ids,
                         'builtin': v.get('builtin', False)
                     })
-            except Exception:
-                pass  # Skip views that fail to evaluate
+            except Exception as exc:
+                # A broken view must not stop the export, but leaving it out
+                # of the sidebar silently hid the reason (review B-R6).
+                err_console.print(
+                    f"[yellow]View '{v['name']}' left out of the sidebar: {exc}[/yellow]"
+                )
 
         export_to_html(books, output_file, include_stats=include_stats, base_url=base_url, views=views_data)
 

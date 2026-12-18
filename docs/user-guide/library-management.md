@@ -177,6 +177,12 @@ Built-in views are always available and their names are reserved: `all`,
 Use `--view NAME` on `query list` and on most `export` commands to work with one
 view.
 
+A `--sql` view runs its query on a read-only connection, one `SELECT` or
+`WITH` statement. Through the web API (`serve`) each such query gets 5 seconds;
+a slower one is an error there, so narrow it or use it from the CLI, which runs
+it to completion. `export html` leaves a view that fails out of the sidebar and
+says so on stderr.
+
 ## Personal metadata and the reading queue
 
 ```bash

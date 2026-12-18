@@ -255,3 +255,44 @@ def test_export_json_statement_count_is_constant(lib_factory, tmp_path):
     # Opening and migrating cost the same either way; per-book lazy loads
     # would add about 2 statements per book.
     assert counts[1] - counts[0] < 20, counts
+
+
+# --- {sql: ...} selector deadline (review B-R6) -----------------------------
+
+_SLOW_SQL = ("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n "
+             "WHERE i < 300000) SELECT i FROM n")
+
+
+def test_sql_selector_deadline_is_opt_in(lib_factory):
+    """Local callers run a {sql: ...} selector to completion; a caller that
+    sets a deadline (the REST API) gets an error when it is exceeded."""
+    lib = lib_factory(12)
+    definition = {"select": {"sql": _SLOW_SQL}}
+    everything = ViewEvaluator(lib.session).evaluate_ids({"select": "all"})
+    assert ViewEvaluator(lib.session).evaluate_ids(definition) == everything
+    assert ViewService(lib.session).evaluator.sql_deadline_s is None
+    with pytest.raises(ValueError, match="SQL"):
+        ViewEvaluator(lib.session, sql_deadline_s=0.0001).evaluate_ids(definition)
+
+
+def test_rest_bounds_sql_views_and_export_html_keeps_them(lib_factory, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from book_memex import server
+
+    lib = lib_factory(12)
+    svc = ViewService(lib.session)
+    svc.create("slow", definition={"select": {"sql": _SLOW_SQL}})
+    svc.create("broken", definition={"select": {"sql": "SELECT id FROM no_such_table"}})
+    monkeypatch.setattr(ViewEvaluator, "SQL_SELECTOR_DEADLINE_S", 0.0001)
+    server.set_library(lib)
+    r = TestClient(server.app).get("/api/views/slow/books?limit=5")
+    assert r.status_code == 404 and "SQL" in r.json()["detail"], r.text
+    path = lib.library_path
+    lib.close()
+
+    out = tmp_path / "site.html"
+    r = runner.invoke(cli_app, ["export", "html", str(path), str(out), "--no-files"])
+    assert r.exit_code == 0, r.output
+    html = out.read_text()
+    assert '"slow"' in html  # the CLI export has no deadline
+    assert "View 'broken' left out of the sidebar" in r.stderr

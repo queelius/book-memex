@@ -141,14 +141,19 @@ class ViewEvaluator:
     # Row cap for the {sql: ...} selector, which must return every matching
     # id (the result is a set of books, not a page).
     SQL_SELECTOR_MAX_ROWS = 10_000_000
-    # Wall-clock bound for the {sql: ...} selector (contract C12 default).
+    # Wall-clock bound for the {sql: ...} selector where a caller asks for one:
+    # the REST API passes this (contract C12 default). Local CLI commands and
+    # exports run without a deadline, as before (review B-R6).
     SQL_SELECTOR_DEADLINE_S = 5.0
 
     # Eager loads for the books a caller receives (REST rows, exporters).
     EAGER_OPTIONS = BOOK_LOAD_OPTIONS
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, sql_deadline_s: Optional[float] = None):
+        """``sql_deadline_s`` bounds each ``{sql: ...}`` selector's wall-clock
+        time; ``None`` (the default) runs it to completion."""
         self.session = session
+        self.sql_deadline_s = sql_deadline_s
         self._view_cache: Dict[str, Optional[View]] = {}
         self._evaluating_views: Set[str] = set()  # Cycle detection
 
@@ -410,8 +415,9 @@ class ViewEvaluator:
         bounded runner, :func:`arkiv.kit.sql.run_readonly`: a separate
         ``mode=ro`` connection built with ``Path.as_uri()`` (so ``#``, ``?``
         and ``%`` in the library path are safe), ``query_only``, an
-        authorizer that admits only reads, one statement, and a wall-clock
-        deadline.
+        authorizer that admits only reads, one statement, and the
+        evaluator's wall-clock deadline (``sql_deadline_s``; the REST API sets
+        one, local commands do not).
 
         Examples:
             {sql: "SELECT id FROM books WHERE language = 'en'"}
@@ -431,7 +437,7 @@ class ViewEvaluator:
                 default_limit=self.SQL_SELECTOR_MAX_ROWS,
                 max_limit=self.SQL_SELECTOR_MAX_ROWS,
                 max_bytes=None,
-                deadline_s=self.SQL_SELECTOR_DEADLINE_S,
+                deadline_s=self.sql_deadline_s,
             )
         except ReadOnlyQueryError as e:
             if e.code == 'multiple_statements':

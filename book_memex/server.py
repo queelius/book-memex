@@ -322,6 +322,16 @@ def init_library(library_path: Path):
     _library_path = _library.library_path
 
 
+def _rest_view_service(lib: Library):
+    """ViewService for a request. ``{sql: ...}`` selectors get the contract
+    C12 deadline here, so a heavy user view cannot hold a worker thread; the
+    CLI runs them unbounded (review B-R6)."""
+    from .views import ViewService
+    from .views.dsl import ViewEvaluator
+
+    return ViewService(lib.session, sql_deadline_s=ViewEvaluator.SQL_SELECTOR_DEADLINE_S)
+
+
 def set_library(library: Library):
     """Set the library instance directly (for testing)."""
     global _library, _library_path
@@ -1285,9 +1295,8 @@ def _book_to_response(book) -> dict:
 @app.get("/api/views", response_model=List[ViewResponse])
 def list_views():
     """List all views (builtin and user-defined)."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
     views = svc.list(include_builtin=True)
 
     return [
@@ -1306,10 +1315,9 @@ def list_views():
 @app.get("/api/views/{view_name}", response_model=ViewDetailResponse)
 def get_view(view_name: str):
     """Get view details including definition."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view, get_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         defn = get_builtin_view(view_name)
@@ -1342,9 +1350,8 @@ def get_view_books(
     offset: int = Query(0, ge=0)
 ):
     """Get books in a view with pagination (LIMIT/OFFSET run in SQL, book-B-P2)."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
         page, total = svc.evaluate_page(view_name, limit=limit, offset=offset)
@@ -1364,9 +1371,8 @@ def get_view_books(
 @app.post("/api/views", response_model=ViewDetailResponse)
 def create_view(request: ViewCreateRequest):
     """Create a new view."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
         # Build filter kwargs from shorthand options
@@ -1401,10 +1407,9 @@ def create_view(request: ViewCreateRequest):
 @app.patch("/api/views/{view_name}", response_model=ViewDetailResponse)
 def update_view(view_name: str, request: ViewUpdateRequest):
     """Update a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1430,10 +1435,9 @@ def update_view(view_name: str, request: ViewUpdateRequest):
 @app.delete("/api/views/{view_name}")
 def delete_view(view_name: str):
     """Delete a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot delete builtin views")
@@ -1447,10 +1451,9 @@ def delete_view(view_name: str):
 @app.post("/api/views/{view_name}/books/{book_id}")
 def add_book_to_view(view_name: str, book_id: int):
     """Add a book to a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1465,10 +1468,9 @@ def add_book_to_view(view_name: str, book_id: int):
 @app.delete("/api/views/{view_name}/books/{book_id}")
 def remove_book_from_view(view_name: str, book_id: int):
     """Remove a book from a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1483,10 +1485,9 @@ def remove_book_from_view(view_name: str, book_id: int):
 @app.put("/api/views/{view_name}/overrides/{book_id}")
 def set_view_override(view_name: str, book_id: int, request: ViewOverrideRequest):
     """Set metadata overrides for a book within a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1507,10 +1508,9 @@ def set_view_override(view_name: str, book_id: int, request: ViewOverrideRequest
 @app.delete("/api/views/{view_name}/overrides/{book_id}")
 def remove_view_override(view_name: str, book_id: int, field: Optional[str] = None):
     """Remove overrides for a book within a view."""
-    from .views import ViewService
     from .views.dsl import is_builtin_view
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     if is_builtin_view(view_name):
         raise HTTPException(status_code=400, detail="Cannot modify builtin views")
@@ -1527,9 +1527,8 @@ def remove_view_override(view_name: str, book_id: int, field: Optional[str] = No
 @app.get("/api/views/{view_name}/yaml")
 def export_view_yaml(view_name: str):
     """Export a view definition as YAML."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
         yaml_content = svc.export_yaml(view_name)
@@ -1544,9 +1543,8 @@ def export_view_yaml(view_name: str):
 @app.post("/api/views/import")
 def import_view_yaml(yaml_content: str = Form(...), overwrite: bool = Form(False)):
     """Import a view from YAML."""
-    from .views import ViewService
     lib = get_library()
-    svc = ViewService(lib.session)
+    svc = _rest_view_service(lib)
 
     try:
         view = svc.import_yaml(yaml_content, overwrite=overwrite)

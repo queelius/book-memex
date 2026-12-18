@@ -29,9 +29,12 @@ class ViewService:
     - Override management (set/unset metadata)
     """
 
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, *, sql_deadline_s: Optional[float] = None):
+        """``sql_deadline_s`` bounds ``{sql: ...}`` selectors (see
+        :class:`ViewEvaluator`); the REST API passes
+        ``ViewEvaluator.SQL_SELECTOR_DEADLINE_S``."""
         self.session = session
-        self.evaluator = ViewEvaluator(session)
+        self.evaluator = ViewEvaluator(session, sql_deadline_s=sql_deadline_s)
 
     # =========================================================================
     # CRUD Operations
