@@ -182,8 +182,8 @@ def search_content(
     """Run an already-sanitized FTS5 query (see ``core.fts.safe_fts_query``)
     over book segments and return ranked hits.
 
-    Each hit: ``content_id, book_id, book_uri, segment_type, segment_index,
-    title, anchor, fragment, snippet, rank``. Archived books, files and
+    Each hit: ``content_id, book_id, book_uri, uri`` (``book_uri#fragment``),
+    ``segment_type, segment_index, title, anchor, fragment, snippet, rank``. Archived books, files and
     segments are excluded unless ``include_archived``.
     """
     native = fts_has_content_column(session)

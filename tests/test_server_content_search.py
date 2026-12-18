@@ -138,16 +138,19 @@ def test_rest_search_escapes_hostile_segment(client_with_indexed_book):
     """A segment whose text carries markup comes back escaped over REST."""
     from sqlalchemy import text
 
+    from book_memex.services.content_search import fts_has_content_column
+
     client, book, lib = client_with_indexed_book
     row = lib.session.execute(text(
         "SELECT bc.id FROM book_content bc JOIN files f ON f.id = bc.file_id "
         "WHERE f.book_id = :b ORDER BY bc.id LIMIT 1"), {"b": book.id}).first()
     hostile = 'zzhostile <script>alert(1)</script> <img src=x onerror="x()">'
+    # A new library has the native FTS shape (heavy step
+    # book_content_fts_columns runs at creation), whose update trigger
+    # re-indexes the segment, so the snippet comes from FTS5 snippet().
+    assert fts_has_content_column(lib.session)
     lib.session.execute(text("UPDATE book_content SET content = :c WHERE id = :i"),
                         {"c": hostile, "i": row[0]})
-    lib.session.execute(text(
-        "INSERT INTO book_content_fts(rowid, text, title) VALUES (:i, :c, NULL)"),
-        {"i": row[0], "c": hostile})
     lib.session.commit()
     hits = client.get("/api/search/content?q=zzhostile").json()
     assert hits

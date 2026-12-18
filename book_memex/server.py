@@ -280,6 +280,7 @@ class ContentSearchHit(BaseModel):
     content_id: int
     book_id: int
     book_uri: str
+    uri: str  # book_uri plus the position fragment (the hit's own address)
     segment_type: str
     segment_index: int
     title: Optional[str]
