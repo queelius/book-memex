@@ -26,6 +26,7 @@ from .db.models import PersonalMetadata
 from .core.fts import safe_fts_query
 from .exports.html_safety import json_for_script
 from .eager import preload_books
+from .request_session import RequestSessionRoute, release_thread_session
 from . import remote_import
 from .web_security import GuardConfig, LocalRequestGuard, LOOPBACK_NAMES, is_loopback_host
 from . import opds
@@ -294,9 +295,14 @@ _library_path: Optional[Path] = None
 
 
 def get_library() -> Library:
-    """Get the current library instance."""
+    """The library, with a fresh session for this request.
+
+    Every route calls this once, first, on its own thread; see
+    :mod:`book_memex.request_session` (book-B-B20).
+    """
     if _library is None:
         raise HTTPException(status_code=500, detail="Library not initialized")
+    release_thread_session()
     return _library
 
 
@@ -378,6 +384,8 @@ app = FastAPI(
     description="Web interface for managing ebook libraries",
     version="1.0.0"
 )
+# Each handler gets a fresh session and closes it on return (book-B-B20).
+app.router.route_class = RequestSessionRoute
 
 # The API is same-origin only. The web UI and the reader are served by this
 # app, OPDS clients are not browsers, and no other frontend exists, so there is
@@ -428,7 +436,7 @@ def _safe_json_for_script(obj) -> str:
 
 
 @app.get("/read/{book_id}")
-async def read_book(request: Request, book_id: int):
+def read_book(request: Request, book_id: int):
     """Serve the browser reader for a book."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -467,7 +475,7 @@ async def read_book(request: Request, book_id: int):
 
 
 @app.get("/read/{book_id}/file")
-async def reader_file(book_id: int):
+def reader_file(book_id: int):
     """Stream the book's primary file for the reader."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -505,7 +513,7 @@ SPA_CSP = (
 
 
 @app.get("/", response_class=HTMLResponse)
-async def root():
+def root():
     """Serve the main web interface."""
     return HTMLResponse(
         get_web_interface(),
@@ -518,7 +526,7 @@ async def root():
 
 
 @app.get("/api/books", response_model=PaginatedBooksResponse)
-async def list_books(
+def list_books(
     limit: int = Query(50, ge=1, le=1000),
     offset: int = Query(0, ge=0),
     search: Optional[str] = None,
@@ -580,7 +588,7 @@ async def list_books(
 
 
 @app.get("/api/books/{book_id}", response_model=BookResponse)
-async def get_book(book_id: int):
+def get_book(book_id: int):
     """Get a specific book by ID."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -592,7 +600,7 @@ async def get_book(book_id: int):
 
 
 @app.patch("/api/books/{book_id}")
-async def update_book(book_id: int, update: BookUpdateRequest):
+def update_book(book_id: int, update: BookUpdateRequest):
     """Update book metadata."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -645,7 +653,7 @@ async def update_book(book_id: int, update: BookUpdateRequest):
 
 
 @app.delete("/api/books/{book_id}")
-async def delete_book(
+def delete_book(
     book_id: int,
     hard: bool = Query(False),
     delete_files: bool = Query(False),
@@ -690,7 +698,7 @@ def restore_book(book_id: int):
 
 
 @app.post("/api/books/import")
-async def import_book(
+def import_book(
     file: UploadFile = File(...),
     extract_text: bool = Form(True),
     extract_cover: bool = Form(True)
@@ -716,7 +724,7 @@ async def import_book(
 
 
 @app.post("/api/books/import/folder")
-async def import_folder(request: FolderImportRequest):
+def import_folder(request: FolderImportRequest):
     """Import books from a folder."""
     lib = get_library()
     folder_path = Path(request.folder_path)
@@ -775,7 +783,7 @@ async def import_folder(request: FolderImportRequest):
 
 
 @app.post("/api/books/import/calibre")
-async def import_calibre(request: CalibreImportRequest):
+def import_calibre(request: CalibreImportRequest):
     """Import books from a Calibre library."""
     from .calibre_import import import_calibre_library
 
@@ -991,7 +999,7 @@ async def import_from_isbn(request: ISBNImportRequest):
 
 
 @app.get("/api/books/{book_id}/files/{file_format}")
-async def download_file(book_id: int, file_format: str):
+def download_file(book_id: int, file_format: str):
     """Download a book file."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -1018,7 +1026,7 @@ async def download_file(book_id: int, file_format: str):
 
 
 @app.get("/api/books/{book_id}/cover")
-async def get_cover(book_id: int):
+def get_cover(book_id: int):
     """Get the cover image for a book."""
     lib = get_library()
     book = lib.get_book(book_id)
@@ -1048,7 +1056,7 @@ async def get_cover(book_id: int):
 
 
 @app.get("/api/stats", response_model=LibraryStats)
-async def get_stats():
+def get_stats():
     """Get library statistics."""
     lib = get_library()
     stats = lib.stats()
@@ -1082,7 +1090,7 @@ async def get_stats():
 
 
 @app.get("/api/search")
-async def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
+def search_books(q: str, limit: int = Query(50, ge=1, le=1000)):
     """Full-text search across books."""
     lib = get_library()
     results = lib.search(q, limit=limit)
@@ -1217,7 +1225,7 @@ def _book_to_response(book) -> dict:
 # =========================================================================
 
 @app.get("/api/views", response_model=List[ViewResponse])
-async def list_views():
+def list_views():
     """List all views (builtin and user-defined)."""
     from .views import ViewService
     lib = get_library()
@@ -1238,7 +1246,7 @@ async def list_views():
 
 
 @app.get("/api/views/{view_name}", response_model=ViewDetailResponse)
-async def get_view(view_name: str):
+def get_view(view_name: str):
     """Get view details including definition."""
     from .views import ViewService
     from .views.dsl import is_builtin_view, get_builtin_view
@@ -1270,7 +1278,7 @@ async def get_view(view_name: str):
 
 
 @app.get("/api/views/{view_name}/books", response_model=PaginatedBooksResponse)
-async def get_view_books(
+def get_view_books(
     view_name: str,
     limit: int = Query(50, ge=1, le=1000),
     offset: int = Query(0, ge=0)
@@ -1296,7 +1304,7 @@ async def get_view_books(
 
 
 @app.post("/api/views", response_model=ViewDetailResponse)
-async def create_view(request: ViewCreateRequest):
+def create_view(request: ViewCreateRequest):
     """Create a new view."""
     from .views import ViewService
     lib = get_library()
@@ -1333,7 +1341,7 @@ async def create_view(request: ViewCreateRequest):
 
 
 @app.patch("/api/views/{view_name}", response_model=ViewDetailResponse)
-async def update_view(view_name: str, request: ViewUpdateRequest):
+def update_view(view_name: str, request: ViewUpdateRequest):
     """Update a view."""
     from .views import ViewService
     from .views.dsl import is_builtin_view
@@ -1362,7 +1370,7 @@ async def update_view(view_name: str, request: ViewUpdateRequest):
 
 
 @app.delete("/api/views/{view_name}")
-async def delete_view(view_name: str):
+def delete_view(view_name: str):
     """Delete a view."""
     from .views import ViewService
     from .views.dsl import is_builtin_view
@@ -1379,7 +1387,7 @@ async def delete_view(view_name: str):
 
 
 @app.post("/api/views/{view_name}/books/{book_id}")
-async def add_book_to_view(view_name: str, book_id: int):
+def add_book_to_view(view_name: str, book_id: int):
     """Add a book to a view."""
     from .views import ViewService
     from .views.dsl import is_builtin_view
@@ -1397,7 +1405,7 @@ async def add_book_to_view(view_name: str, book_id: int):
 
 
 @app.delete("/api/views/{view_name}/books/{book_id}")
-async def remove_book_from_view(view_name: str, book_id: int):
+def remove_book_from_view(view_name: str, book_id: int):
     """Remove a book from a view."""
     from .views import ViewService
     from .views.dsl import is_builtin_view
@@ -1415,7 +1423,7 @@ async def remove_book_from_view(view_name: str, book_id: int):
 
 
 @app.put("/api/views/{view_name}/overrides/{book_id}")
-async def set_view_override(view_name: str, book_id: int, request: ViewOverrideRequest):
+def set_view_override(view_name: str, book_id: int, request: ViewOverrideRequest):
     """Set metadata overrides for a book within a view."""
     from .views import ViewService
     from .views.dsl import is_builtin_view
@@ -1439,7 +1447,7 @@ async def set_view_override(view_name: str, book_id: int, request: ViewOverrideR
 
 
 @app.delete("/api/views/{view_name}/overrides/{book_id}")
-async def remove_view_override(view_name: str, book_id: int, field: Optional[str] = None):
+def remove_view_override(view_name: str, book_id: int, field: Optional[str] = None):
     """Remove overrides for a book within a view."""
     from .views import ViewService
     from .views.dsl import is_builtin_view
@@ -1459,7 +1467,7 @@ async def remove_view_override(view_name: str, book_id: int, field: Optional[str
 
 
 @app.get("/api/views/{view_name}/yaml")
-async def export_view_yaml(view_name: str):
+def export_view_yaml(view_name: str):
     """Export a view definition as YAML."""
     from .views import ViewService
     lib = get_library()
@@ -1476,7 +1484,7 @@ async def export_view_yaml(view_name: str):
 
 
 @app.post("/api/views/import")
-async def import_view_yaml(yaml_content: str = Form(...), overwrite: bool = Form(False)):
+def import_view_yaml(yaml_content: str = Form(...), overwrite: bool = Form(False)):
     """Import a view from YAML."""
     from .views import ViewService
     lib = get_library()

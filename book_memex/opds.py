@@ -22,9 +22,11 @@ from fastapi.responses import Response, FileResponse
 
 from .library_db import Library
 from .db.models import Book
+from .request_session import RequestSessionRoute, release_thread_session
 
 
-router = APIRouter(prefix="/opds", tags=["OPDS"])
+# Each handler gets a fresh session and closes it on return (book-B-B20).
+router = APIRouter(prefix="/opds", tags=["OPDS"], route_class=RequestSessionRoute)
 
 # MIME types
 OPDS_MIME = "application/atom+xml;profile=opds-catalog;kind=navigation"
@@ -217,9 +219,10 @@ def set_library(lib: Library):
 
 
 def get_library() -> Library:
-    """Get the current library instance."""
+    """The library, with a fresh session for this request (book-B-B20)."""
     if _library is None:
         raise HTTPException(status_code=500, detail="Library not initialized")
+    release_thread_session()
     return _library
 
 
@@ -229,7 +232,7 @@ def get_base_url(request: Request) -> str:
 
 
 @router.get("/", response_class=Response)
-async def opds_root(request: Request):
+def opds_root(request: Request):
     """
     OPDS root catalog - navigation feed with links to browse the library.
     """
@@ -290,7 +293,7 @@ async def opds_root(request: Request):
 
 
 @router.get("/opensearch.xml", response_class=Response)
-async def opensearch_description(request: Request):
+def opensearch_description(request: Request):
     """OpenSearch description document for search integration."""
     base_url = get_base_url(request)
 
@@ -308,7 +311,7 @@ async def opensearch_description(request: Request):
 
 
 @router.get("/all", response_class=Response)
-async def opds_all_books(
+def opds_all_books(
     request: Request,
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=100),
@@ -345,7 +348,7 @@ async def opds_all_books(
 
 
 @router.get("/recent", response_class=Response)
-async def opds_recent(
+def opds_recent(
     request: Request,
     limit: int = Query(50, ge=1, le=100),
 ):
@@ -368,7 +371,7 @@ async def opds_recent(
 
 
 @router.get("/search", response_class=Response)
-async def opds_search(
+def opds_search(
     request: Request,
     q: str = Query(..., min_length=1),
     page: int = Query(1, ge=1),
@@ -404,7 +407,7 @@ async def opds_search(
 
 
 @router.get("/authors", response_class=Response)
-async def opds_authors(
+def opds_authors(
     request: Request,
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=100),
@@ -462,7 +465,7 @@ async def opds_authors(
 
 
 @router.get("/author/{author_id}", response_class=Response)
-async def opds_author_books(
+def opds_author_books(
     request: Request,
     author_id: int,
     page: int = Query(1, ge=1),
@@ -507,7 +510,7 @@ async def opds_author_books(
 
 
 @router.get("/subjects", response_class=Response)
-async def opds_subjects(
+def opds_subjects(
     request: Request,
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=100),
@@ -563,7 +566,7 @@ async def opds_subjects(
 
 
 @router.get("/subject/{subject_id}", response_class=Response)
-async def opds_subject_books(
+def opds_subject_books(
     request: Request,
     subject_id: int,
     page: int = Query(1, ge=1),
@@ -608,7 +611,7 @@ async def opds_subject_books(
 
 
 @router.get("/languages", response_class=Response)
-async def opds_languages(request: Request):
+def opds_languages(request: Request):
     """List all languages - navigation feed."""
     base_url = get_base_url(request)
     lib = get_library()
@@ -647,7 +650,7 @@ async def opds_languages(request: Request):
 
 
 @router.get("/language/{lang}", response_class=Response)
-async def opds_language_books(
+def opds_language_books(
     request: Request,
     lang: str,
     page: int = Query(1, ge=1),
@@ -685,7 +688,7 @@ async def opds_language_books(
 
 
 @router.get("/book/{book_id}", response_class=Response)
-async def opds_book_detail(request: Request, book_id: int):
+def opds_book_detail(request: Request, book_id: int):
     """Single book detail - acquisition feed."""
     base_url = get_base_url(request)
     lib = get_library()
@@ -707,7 +710,7 @@ async def opds_book_detail(request: Request, book_id: int):
 
 
 @router.get("/download/{book_id}/{format}")
-async def opds_download(book_id: int, format: str):
+def opds_download(book_id: int, format: str):
     """Download a book file."""
     lib = get_library()
 
@@ -742,7 +745,7 @@ async def opds_download(book_id: int, format: str):
 
 
 @router.get("/cover/{book_id}")
-async def opds_cover(book_id: int):
+def opds_cover(book_id: int):
     """Get book cover image."""
     lib = get_library()
 
