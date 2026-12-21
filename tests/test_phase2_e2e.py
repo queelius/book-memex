@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from book_memex.library_db import Library
 from book_memex.server import app, set_library
 from book_memex.mcp.tools import (
-    search_library_content_impl, get_segments_impl,
+    search_content_impl, get_segments_impl,
 )
 
 
@@ -35,7 +35,7 @@ def test_import_indexes_content_and_search(e2e_env):
     client, book, lib = e2e_env
 
     # 1. Content was indexed on import.
-    segs = get_segments_impl(lib.session, book_id=book.id)["segments"]
+    segs = get_segments_impl(lib.session, book_uri=book.uri)["segments"]
     assert len(segs) == 3
     assert segs[0]["segment_type"] == "chapter"
 
@@ -46,6 +46,6 @@ def test_import_indexes_content_and_search(e2e_env):
     assert any("Bayesian" in (h.get("title") or "") or "Bayesian" in h["snippet"] for h in hits)
 
     # 3. Cross-library search via MCP finds the same content.
-    lib_hits = search_library_content_impl(lib.session, query="Bayesian")
+    lib_hits = search_content_impl(lib.session, query="Bayesian")["hits"]
     assert len(lib_hits) >= 1
     assert lib_hits[0]["book_id"] == book.id

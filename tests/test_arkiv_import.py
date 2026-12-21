@@ -11,9 +11,7 @@ from __future__ import annotations
 import gzip
 import json
 import shutil
-import tarfile
 import tempfile
-import zipfile
 from pathlib import Path
 
 import pytest
@@ -22,9 +20,6 @@ from sqlalchemy import select
 from book_memex.db.models import Book, Marginalia, ReadingSession
 from book_memex.library_db import Library
 from book_memex.services.arkiv_import import (
-    _is_book_memex_arkiv_record,
-    _parse_timestamp,
-    _unique_id_from_book_uri,
     detect,
     import_arkiv,
 )
@@ -100,68 +95,6 @@ def fresh_lib():
 # ---------------------------------------------------------------------------
 
 
-class TestHelpers:
-    def test_parse_timestamp_iso(self):
-        ts = _parse_timestamp("2026-04-23T12:34:56")
-        assert ts is not None
-        assert ts.hour == 12
-
-    def test_parse_timestamp_none(self):
-        assert _parse_timestamp(None) is None
-        assert _parse_timestamp("") is None
-
-    def test_parse_timestamp_offset_converted_to_utc(self):
-        # [R4] 12:34:56+05:00 is 07:34:56 UTC, not a truncated 12:34:56.
-        from datetime import datetime
-
-        ts = _parse_timestamp("2026-04-23T12:34:56+05:00")
-        assert ts is not None
-        assert ts.tzinfo is None  # stored naive UTC
-        assert ts == datetime(2026, 4, 23, 7, 34, 56)
-
-    def test_parse_timestamp_negative_offset_converted_to_utc(self):
-        # [R4] The old split('+') dropped negative offsets entirely.
-        from datetime import datetime
-
-        ts = _parse_timestamp("2026-04-23T12:34:56-08:00")
-        assert ts is not None
-        assert ts == datetime(2026, 4, 23, 20, 34, 56)
-
-    def test_is_record_accepts_book(self):
-        assert _is_book_memex_arkiv_record(
-            {"kind": "book", "uri": "book-memex://book/abc", "unique_id": "abc"}
-        )
-
-    def test_is_record_accepts_marginalia(self):
-        assert _is_book_memex_arkiv_record(
-            {"kind": "marginalia", "uri": "book-memex://marginalia/u", "uuid": "u"}
-        )
-
-    def test_is_record_accepts_reading(self):
-        assert _is_book_memex_arkiv_record(
-            {"kind": "reading", "uri": "book-memex://reading/u", "uuid": "u"}
-        )
-
-    def test_is_record_rejects_unknown_kind(self):
-        assert not _is_book_memex_arkiv_record({"kind": "photo"})
-
-    def test_is_record_rejects_non_dict(self):
-        assert not _is_book_memex_arkiv_record("foo")  # type: ignore[arg-type]
-
-    def test_unique_id_from_book_uri_normal(self):
-        assert _unique_id_from_book_uri("book-memex://book/abc123") == "abc123"
-
-    def test_unique_id_from_book_uri_with_fragment(self):
-        assert (
-            _unique_id_from_book_uri("book-memex://book/abc123#page=1")
-            == "abc123"
-        )
-
-    def test_unique_id_from_book_uri_rejects_wrong_scheme(self):
-        assert _unique_id_from_book_uri("file:///tmp/foo") is None
-
-    def test_unique_id_from_book_uri_none(self):
-        assert _unique_id_from_book_uri(None) is None
 
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from book_memex.library_db import Library
 from book_memex.server import app, set_library
 from book_memex.mcp.tools import (
-    list_marginalia_impl, get_marginalia_impl,
+    list_marginalia_impl, get_record_impl,
     list_reading_sessions_impl, get_reading_progress_impl,
 )
 from book_memex.core.uri import parse_uri
@@ -52,7 +52,7 @@ def test_marginalia_roundtrip_rest_and_mcp(e2e_env):
     assert parsed.id == uuid
 
     # Fetchable via MCP
-    via_mcp = get_marginalia_impl(lib.session, uuid=uuid)
+    via_mcp = get_record_impl(lib.session, uri=uri)
     assert via_mcp["uri"] == uri
     assert via_mcp["scope"] == "highlight"
 
@@ -61,12 +61,12 @@ def test_marginalia_roundtrip_rest_and_mcp(e2e_env):
     assert r.status_code == 204
 
     # Hidden from default MCP list
-    rows = list_marginalia_impl(lib.session, book_id=book.id)["marginalia"]
+    rows = list_marginalia_impl(lib.session, target_uri=book.uri)["marginalia"]
     assert uuid not in {m["uuid"] for m in rows}
 
     # Visible with include_archived
     rows = list_marginalia_impl(
-        lib.session, book_id=book.id, include_archived=True
+        lib.session, target_uri=book.uri, include_archived=True
     )["marginalia"]
     assert uuid in {m["uuid"] for m in rows}
 
@@ -75,7 +75,7 @@ def test_marginalia_roundtrip_rest_and_mcp(e2e_env):
     assert r.status_code == 200
 
     # Visible again
-    rows = list_marginalia_impl(lib.session, book_id=book.id)["marginalia"]
+    rows = list_marginalia_impl(lib.session, target_uri=book.uri)["marginalia"]
     assert uuid in {m["uuid"] for m in rows}
 
     # Hard-delete via REST
@@ -83,9 +83,7 @@ def test_marginalia_roundtrip_rest_and_mcp(e2e_env):
     assert r.status_code == 204
 
     # Gone from MCP
-    import pytest as _pt
-    with _pt.raises(LookupError):
-        get_marginalia_impl(lib.session, uuid=uuid)
+    assert get_record_impl(lib.session, uri=uri) == {"status": "not_found", "uri": uri}
 
 
 def test_reading_session_and_progress_roundtrip(e2e_env):
@@ -108,10 +106,10 @@ def test_reading_session_and_progress_roundtrip(e2e_env):
     assert r.status_code == 200
 
     # Fetchable via MCP
-    sessions = list_reading_sessions_impl(lib.session, book_id=book.id)["reading_sessions"]
+    sessions = list_reading_sessions_impl(lib.session, book_uri=book.uri)["reading_sessions"]
     assert rs_uuid in {s["uuid"] for s in sessions}
 
-    prog = get_reading_progress_impl(lib.session, book_id=book.id)
+    prog = get_reading_progress_impl(lib.session, book_uri=book.uri)
     assert prog["anchor"] == {"cfi": "epubcfi(/6/4!/6)"}
     assert prog["percentage"] == 30
 
@@ -123,7 +121,7 @@ def test_reading_session_and_progress_roundtrip(e2e_env):
     assert r.json()["end_time"] is not None
 
     # Session is now complete in MCP
-    s = next(s for s in list_reading_sessions_impl(lib.session, book_id=book.id)["reading_sessions"]
+    s = next(s for s in list_reading_sessions_impl(lib.session, book_uri=book.uri)["reading_sessions"]
              if s["uuid"] == rs_uuid)
     assert s["end_time"] is not None
     assert s["end_anchor"] == {"cfi": "epubcfi(/6/4!/8)"}

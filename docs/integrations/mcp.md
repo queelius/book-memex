@@ -64,13 +64,13 @@ script inside your virtual environment (for example
 
 | Variable | Effect |
 |----------|--------|
-| `BOOK_MEMEX_MCP_HARD_DELETE=1` | Allows `hard=true` on `archive_record` (and the deprecated `delete_*` tools). Off by default. |
+| `BOOK_MEMEX_MCP_HARD_DELETE=1` | Allows `hard=true` on `archive_record`. Off by default. |
 | `BOOK_MEMEX_SQL_DEFAULT_LIMIT`, `BOOK_MEMEX_SQL_MAX_LIMIT` | `execute_sql` row bounds (500 and 5000). |
 | `BOOK_MEMEX_SQL_MAX_BYTES`, `BOOK_MEMEX_SQL_DEADLINE_S` | `execute_sql` result size (256 KiB) and time (5 s) bounds. |
 
 ## Tools
 
-The server registers 21 tools, plus 8 deprecated aliases kept for one release.
+The server registers 21 canonical contract-v2 tools.
 Every tool sets `readOnlyHint`, and the write tools set `destructiveHint`
 (true when they overwrite or delete authored data). The server's
 `serverInfo.version` is the book-memex package version, and its
@@ -99,7 +99,7 @@ book URI: `#page=<n>`, `#epubcfi(...)`, `#offset=<o>,length=<n>`.
 | Tool | Parameters | Returns |
 |------|------------|---------|
 | `get_schema` | none | Tables and views with DDL, columns (type, time zone, soft delete, change cursor, enums), FTS5 tables and query tips. FTS5 shadow tables and legacy tables are hidden. Call it before `execute_sql`. |
-| `execute_sql` | `sql`, `params=None` (a list for `?`, an object for `:name`), `limit=None` | One read-only statement (`SELECT`, `WITH`, `VALUES` or a read `PRAGMA`), through the shared bounded runner (`arkiv.kit.sql.run_readonly`): 500 rows unless `limit` (clamped to 1..5000), 256 KiB of JSON, 5 s. `{columns, rows: [{col: value}], row_count, truncated, reason}`; `truncated: true` means there is more. `PRAGMA database_list` is refused (it returns host paths). `query` and `max_rows` are deprecated aliases of `sql` and `limit`. |
+| `execute_sql` | `sql`, `params=None` (a list for `?`, an object for `:name`), `limit=None` | One read-only statement (`SELECT`, `WITH`, `VALUES` or a read `PRAGMA`), through the shared bounded runner (`arkiv.kit.sql.run_readonly`): 500 rows unless `limit` (clamped to 1..5000), 256 KiB of JSON, 5 s. `{columns, rows: [{col: value}], row_count, truncated, reason}`; `truncated: true` means there is more. `PRAGMA database_list` is refused (it returns host paths). |
 
 ### Records and lifecycle
 
@@ -123,7 +123,7 @@ results; `include_archived=true` shows them.
 |------|------------|---------|
 | `search_books` | `query`, `author`, `subject`, `language`, `format`, `reading_status`, `favorite`, `raw_fts=False`, `include_archived=False`, `limit=20` (1..100), `offset=0` | `{books, has_more, next_offset}`. With no query and no filter it lists the library by title. |
 | `search_content` | `query`, `book_uri=None`, `raw_fts=False`, `prefix=False`, `include_archived=False`, `limit=20` (1..100), `offset=0` | `{hits, has_more, next_offset}`. Each hit has a snippet and a `uri` with the passage fragment for `get_record`. |
-| `get_segments` | `book_uri`, `segment_type=None`, `start_index=None`, `limit=10` (1..50), `offset=0`, `max_chars=60000` (1000..200000), `text_offset=0`, `include_archived=False` | A book's text segment by segment (EPUB chapters, PDF pages, a TXT file). A cut segment has `truncated: true`; `next_offset` / `next_text_offset` say where to continue. `book_id` is a deprecated alias of `book_uri`. |
+| `get_segments` | `book_uri`, `segment_type=None`, `start_index=None`, `limit=10` (1..50), `offset=0`, `max_chars=60000` (1000..200000), `text_offset=0`, `include_archived=False` | A book's text segment by segment (EPUB chapters, PDF pages, a TXT file). A cut segment has `truncated: true`; `next_offset` / `next_text_offset` say where to continue. |
 | `recent_activity` | `since=None`, `kinds=None` (`book`, `marginalia`, `reading`), `include_archived=False`, `limit=50` (1..200), `offset=0` | `{events, has_more, next_offset}`, newest first. |
 | `library_stats` | none | Counts of live and archived books, files by format, languages, reading status, notes by scope and sessions, and text-index coverage. |
 
@@ -131,9 +131,9 @@ results; `include_archived=true` shows them.
 
 | Tool | Parameters | Notes |
 |------|------------|-------|
-| `add_marginalia` | `target_uris` (0 or more book URIs), `body`, `highlighted_text`, `page_number`, `position`, `category`, `color`, `pinned` | No target: a collection note; one book with `page_number` or `position`: a highlight; one book without: a book note; several: a cross-book note. Returns the note with its `id` and `uri`. `book_uris` and `content` are deprecated aliases. |
-| `list_marginalia` | `target_uri=None`, `since=None`, `scope=None`, `include_archived=False`, `limit=50` (1..200), `offset=0` | One book's notes in reading order, or all notes, most recently changed first (before contract v2 a call without a target listed collection notes only; that is now `scope=collection_note`). `book_id` is a deprecated alias of `target_uri`. |
-| `update_marginalia` | `id_or_uri`, `body`, `highlighted_text`, `category`, `color`, `pinned`, `page_number`, `position`, `target_uris` | Only the fields given change; `target_uris` replaces the linked books. `uuid` and `content` are deprecated aliases. |
+| `add_marginalia` | `target_uris` (0 or more book URIs), `body`, `highlighted_text`, `page_number`, `position`, `category`, `color`, `pinned` | No target: a collection note; one book with `page_number` or `position`: a highlight; one book without: a book note; several: a cross-book note. Returns the note with its `id` and `uri`. |
+| `list_marginalia` | `target_uri=None`, `since=None`, `scope=None`, `include_archived=False`, `limit=50` (1..200), `offset=0` | One book's notes in reading order, or all notes, most recently changed first (use `scope=collection_note` for unattached notes). |
+| `update_marginalia` | `id_or_uri`, `body`, `highlighted_text`, `category`, `color`, `pinned`, `page_number`, `position`, `target_uris` | Only the fields given change; `target_uris` replaces the linked books. |
 
 Notes are archived, restored and hard-deleted through `archive_record` and
 `restore_record`.
@@ -146,9 +146,7 @@ Notes are archived, restored and hard-deleted through `archive_record` and
 | `end_reading_session` | `uuid` (or URI), `end_anchor=None` | Idempotent. |
 | `list_reading_sessions` | `book_uri=None`, `since=None`, `include_archived=False`, `limit=50` (1..200), `offset=0` | Newest first; one book's or all. |
 | `get_reading_progress` | `book_uri` | Anchor and percentage, or nulls. |
-| `set_reading_progress` | `anchor`, `book_uri`, `percentage=None`, `force=False` | Refuses to go backwards unless `force=true`. |
-
-`book_id` is a deprecated alias of `book_uri` on all five.
+| `set_reading_progress` | `book_uri`, `anchor`, `percentage=None`, `force=False` | Refuses to go backwards unless `force=true`. |
 
 ### Book metadata
 
@@ -178,22 +176,6 @@ Returns `{"updated": [...], "errors": {key: "message"}}`, keyed as the caller
 keyed them. Each book's changes run in their own savepoint: a book is listed
 under `updated` only once its changes were written, and a failing book is
 rolled back without affecting the others.
-
-### Deprecated aliases
-
-Kept for one release; each logs a deprecation once per process and its
-description names the replacement.
-
-| Alias | Use instead |
-|-------|-------------|
-| `get_marginalia` | `get_record` |
-| `delete_marginalia` | `archive_record` |
-| `restore_marginalia` | `restore_record` |
-| `delete_reading_session` | `archive_record` |
-| `restore_reading_session` | `restore_record` |
-| `search_book_content` | `search_content(book_uri=...)` |
-| `search_library_content` | `search_content` |
-| `get_segment` | `get_segments` |
 
 ## Architecture
 

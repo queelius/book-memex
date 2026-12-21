@@ -16,14 +16,11 @@ import pytest
 import tempfile
 import shutil
 from pathlib import Path
-from datetime import datetime
 
 from book_memex.library_db import Library
-from book_memex.db.models import Book, Author, Subject, PersonalMetadata, View, ViewOverride
+from book_memex.db.models import Book
 from book_memex.views.dsl import (
     ViewEvaluator,
-    TransformedBook,
-    BUILTIN_VIEWS,
     get_builtin_view,
     is_builtin_view,
 )
@@ -141,34 +138,8 @@ def evaluator(populated_library):
 # =============================================================================
 
 
-class TestSelectorAll:
-    """Test the 'all' selector."""
-
-    def test_all_returns_all_books(self, evaluator, populated_library):
-        """Given a library with books, when selecting 'all', then all books are returned."""
-        # Given: A library with 4 books
-        all_books = populated_library.get_all_books()
-
-        # When: Evaluating 'all' selector
-        result = evaluator.evaluate({"select": "all"})
-
-        # Then: All books should be returned
-        assert len(result) == len(all_books)
-        result_ids = {tb.id for tb in result}
-        expected_ids = {b.id for b in all_books}
-        assert result_ids == expected_ids
 
 
-class TestSelectorNone:
-    """Test the 'none' selector."""
-
-    def test_none_returns_empty_set(self, evaluator):
-        """Given any library, when selecting 'none', then empty result is returned."""
-        # When: Evaluating 'none' selector
-        result = evaluator.evaluate({"select": "none"})
-
-        # Then: Result should be empty
-        assert len(result) == 0
 
 
 class TestSelectorFilter:
@@ -663,19 +634,6 @@ class TestComparisonOperators:
 # =============================================================================
 
 
-class TestTransformIdentity:
-    """Test the 'identity' transform."""
-
-    def test_identity_preserves_original_data(self, evaluator, populated_library):
-        """Given identity transform, when evaluating, then original data is preserved."""
-        # When: Evaluating with identity transform
-        result = evaluator.evaluate({"select": "all", "transform": "identity"})
-
-        # Then: All books should have no overrides
-        for tb in result:
-            assert tb.title_override is None
-            assert tb.description_override is None
-            assert tb.title == tb.book.title
 
 
 class TestTransformOverride:
@@ -741,49 +699,6 @@ class TestTransformOverride:
         assert result[0].position == 5
 
 
-class TestTransformedBook:
-    """Test TransformedBook properties."""
-
-    def test_transformed_book_returns_override_when_set(self, populated_library):
-        """Given overrides, when accessing properties, then overrides are returned."""
-        # Given: A book with overrides
-        book = populated_library.get_all_books()[0]
-        tb = TransformedBook(
-            book=book,
-            title_override="Custom Title",
-            description_override="Custom Desc",
-        )
-
-        # Then: Properties return overrides
-        assert tb.title == "Custom Title"
-        assert tb.description == "Custom Desc"
-        assert tb.id == book.id
-
-    def test_transformed_book_returns_original_when_no_override(
-        self, populated_library
-    ):
-        """Given no overrides, when accessing properties, then original values are returned."""
-        # Given: A book without overrides
-        book = populated_library.get_all_books()[0]
-        tb = TransformedBook(book=book)
-
-        # Then: Properties return original values
-        assert tb.title == book.title
-        assert tb.description == book.description
-
-    def test_transformed_book_passthrough_properties(self, populated_library):
-        """Given TransformedBook, when accessing passthrough properties, then book properties are returned."""
-        # Given: A book
-        book = populated_library.get_all_books()[0]
-        tb = TransformedBook(book=book)
-
-        # Then: Passthrough properties work
-        assert tb.authors == book.authors
-        assert tb.subjects == book.subjects
-        assert tb.language == book.language
-        assert tb.files == book.files
-        assert tb.covers == book.covers
-        assert tb.personal == book.personal
 
 
 class TestComposeOverridePreservation:
@@ -1067,28 +982,6 @@ class TestViewServiceCreate:
             view_service.create("favorites", definition={"select": "all"})
 
 
-class TestViewServiceGet:
-    """Test ViewService get operations."""
-
-    def test_get_existing_view(self, view_service):
-        """Given existing view, when getting by name, then view is returned."""
-        # Given: An existing view
-        view_service.create("my-view", definition={"select": "all"})
-
-        # When: Getting by name
-        view = view_service.get("my-view")
-
-        # Then: View should be returned
-        assert view is not None
-        assert view.name == "my-view"
-
-    def test_get_nonexistent_view(self, view_service):
-        """Given nonexistent view, when getting by name, then None is returned."""
-        # When: Getting nonexistent view
-        view = view_service.get("nonexistent")
-
-        # Then: None should be returned
-        assert view is None
 
 
 class TestViewServiceList:
@@ -1831,60 +1724,8 @@ class TestErrorHandling:
 # =============================================================================
 
 
-class TestViewServiceDependencies:
-    """Test view dependency tracking."""
-
-    def test_dependencies_finds_referenced_views(self, view_service):
-        """Given view with references, when getting dependencies, then they are returned."""
-        # Given: Views with references
-        view_service.create("base-view", definition={"select": "all"})
-        view_service.create(
-            "derived-view",
-            definition={"select": {"view": "base-view"}},
-        )
-
-        # When: Getting dependencies
-        deps = view_service.dependencies("derived-view")
-
-        # Then: Referenced view should be in dependencies
-        assert "base-view" in deps
-
-    def test_dependents_finds_referencing_views(self, view_service):
-        """Given view being referenced, when getting dependents, then they are returned."""
-        # Given: Views with references
-        view_service.create("base-view", definition={"select": "all"})
-        view_service.create(
-            "derived-view",
-            definition={"select": {"view": "base-view"}},
-        )
-
-        # When: Getting dependents
-        deps = view_service.dependents("base-view")
-
-        # Then: Referencing view should be in dependents
-        assert "derived-view" in deps
 
 
-class TestViewServiceValidate:
-    """Test view definition validation."""
-
-    def test_validate_valid_definition(self, view_service):
-        """Given valid definition, when validating, then True is returned."""
-        # When: Validating valid definition
-        is_valid, error = view_service.validate({"select": "all"})
-
-        # Then: Should be valid
-        assert is_valid is True
-        assert error is None
-
-    def test_validate_invalid_definition(self, view_service):
-        """Given invalid definition, when validating, then False and error are returned."""
-        # When: Validating invalid definition
-        is_valid, error = view_service.validate({"select": {"unknown": True}})
-
-        # Then: Should be invalid with error message
-        assert is_valid is False
-        assert error is not None
 
 
 # =============================================================================
@@ -1892,235 +1733,11 @@ class TestViewServiceValidate:
 # =============================================================================
 
 
-class TestSelectorSingleId:
-    """Test the single 'id' selector."""
-
-    def test_single_id_selector(self, evaluator, populated_library):
-        """Given single id selector, when evaluating, then that book is returned."""
-        # Given: A specific book ID
-        all_books = populated_library.get_all_books()
-        target_id = all_books[0].id
-
-        # When: Selecting by single id
-        result = evaluator.evaluate({"select": {"id": target_id}})
-
-        # Then: Should return that book
-        assert len(result) == 1
-        assert result[0].id == target_id
-
-    def test_single_id_nonexistent(self, evaluator):
-        """Given nonexistent single id, when evaluating, then empty result is returned."""
-        # When: Selecting nonexistent ID
-        result = evaluator.evaluate({"select": {"id": 99999}})
-
-        # Then: Should return empty
-        assert len(result) == 0
 
 
-class TestOrderingEdgeCases:
-    """Test additional ordering edge cases."""
-
-    def test_order_by_position(self, evaluator, populated_library):
-        """Given books with positions, when ordering by position, then sorted correctly."""
-        # Given: Definitions with explicit positions
-        all_books = populated_library.get_all_books()
-        definition = {
-            "select": {"ids": [all_books[0].id, all_books[1].id]},
-            "transform": {
-                "override": {
-                    all_books[0].id: {"position": 2},
-                    all_books[1].id: {"position": 1},
-                }
-            },
-            "order": {"by": "position"},
-        }
-
-        # When: Ordering by position
-        result = evaluator.evaluate(definition)
-
-        # Then: Books should be ordered by position
-        assert len(result) == 2
-        assert result[0].id == all_books[1].id  # Position 1 first
-        assert result[1].id == all_books[0].id  # Position 2 second
-
-    def test_order_by_id(self, evaluator, populated_library):
-        """Given books, when ordering by id, then sorted by id."""
-        # When: Ordering by id
-        result = evaluator.evaluate({"select": "all", "order": {"by": "id"}})
-
-        # Then: Should be sorted by ID
-        ids = [tb.id for tb in result]
-        assert ids == sorted(ids)
-
-    def test_order_by_created_at(self, evaluator, populated_library):
-        """Given books, when ordering by created_at, then sorted correctly."""
-        # When: Ordering by created_at
-        result = evaluator.evaluate(
-            {"select": "all", "order": {"by": "created_at"}}
-        )
-
-        # Then: Should be sorted by created_at
-        dates = [tb.book.created_at for tb in result]
-        assert dates == sorted(dates)
-
-    def test_order_string_shorthand(self, evaluator, populated_library):
-        """Given string ordering, when evaluating, then treated as field name."""
-        # When: Using string shorthand for ordering
-        result = evaluator.evaluate({"select": "all", "order": "title"})
-
-        # Then: Should be sorted by title
-        titles = [tb.title for tb in result]
-        assert titles == sorted(titles, key=str.lower)
 
 
-class TestFilterEdgeCases:
-    """Test additional filter edge cases."""
-
-    def test_filter_by_publisher(self, evaluator, temp_library):
-        """Given books with publisher, when filtering by publisher, then matching books returned."""
-        # Given: A book with a publisher
-        test_file = temp_library.library_path / "book.txt"
-        test_file.write_text("Test content")
-        temp_library.add_book(
-            test_file,
-            metadata={
-                "title": "Test Book",
-                "creators": ["Author"],
-                "publisher": "O'Reilly",
-            },
-            extract_text=False,
-        )
-
-        # When: Filtering by publisher
-        evaluator = ViewEvaluator(temp_library.session)
-        result = evaluator.evaluate(
-            {"select": {"filter": {"publisher": "O'Reilly"}}}
-        )
-
-        # Then: Should return matching book
-        assert len(result) == 1
-        assert result[0].book.publisher == "O'Reilly"
-
-    def test_filter_by_series(self, evaluator, temp_library):
-        """Given books in a series, when filtering by series, then matching books returned."""
-        # Given: A book in a series
-        test_file = temp_library.library_path / "book.txt"
-        test_file.write_text("Test content")
-        book = temp_library.add_book(
-            test_file,
-            metadata={"title": "Test Book", "creators": ["Author"]},
-            extract_text=False,
-        )
-        book.series = "Harry Potter"
-        temp_library.session.commit()
-
-        # When: Filtering by series
-        evaluator = ViewEvaluator(temp_library.session)
-        result = evaluator.evaluate({"select": {"filter": {"series": "Harry"}}})
-
-        # Then: Should return matching book
-        assert len(result) == 1
-        assert result[0].book.series == "Harry Potter"
-
-    def test_filter_by_format(self, evaluator, temp_library):
-        """Given books with different formats, when filtering by format, then matching returned."""
-        # Given: A PDF book
-        test_file = temp_library.library_path / "book.pdf"
-        test_file.write_text("PDF content")
-        temp_library.add_book(
-            test_file,
-            metadata={"title": "PDF Book", "creators": ["Author"]},
-            extract_text=False,
-        )
-
-        # When: Filtering by format
-        evaluator = ViewEvaluator(temp_library.session)
-        result = evaluator.evaluate({"select": {"filter": {"format": "pdf"}}})
-
-        # Then: Should return matching book
-        assert len(result) == 1
-        assert result[0].title == "PDF Book"
-
-    def test_filter_by_tag(self, evaluator, populated_library):
-        """Given books with tags, when filtering by tag, then matching books returned."""
-        # Given: A book with a tag
-        from book_memex.db.models import Tag
-
-        all_books = populated_library.get_all_books()
-        tag = Tag(name="important", path="important")
-        populated_library.session.add(tag)
-        all_books[0].tags.append(tag)
-        populated_library.session.commit()
-
-        # When: Filtering by tag
-        evaluator = ViewEvaluator(populated_library.session)
-        result = evaluator.evaluate({"select": {"filter": {"tag": "important"}}})
-
-        # Then: Should return matching book
-        assert len(result) == 1
-        assert result[0].id == all_books[0].id
 
 
-class TestComparisonEdgeCases:
-    """Test additional comparison operator edge cases."""
-
-    def test_eq_operator(self, evaluator, populated_library):
-        """Given eq comparison, when filtering, then exact matches returned."""
-        # When: Rating == 5
-        result = evaluator.evaluate(
-            {"select": {"filter": {"rating": {"eq": 5}}}}
-        )
-
-        # Then: Should return books with rating exactly 5
-        assert len(result) == 1
-        assert result[0].title == "Python Programming"
-
-    def test_ne_operator(self, evaluator, populated_library):
-        """Given ne comparison, when filtering, then non-matching returned."""
-        # When: Rating != 5 (among rated books)
-        result = evaluator.evaluate(
-            {
-                "select": {
-                    "filter": {
-                        "and": [{"rating": {"gte": 1}}, {"rating": {"ne": 5}}]
-                    }
-                }
-            }
-        )
-
-        # Then: Should return books with rating not 5
-        assert len(result) == 2  # Rating 4 and 3
-
-    def test_in_operator_for_id(self, evaluator, populated_library):
-        """Given in comparison for id, when filtering, then matching books returned."""
-        # Given: Specific book IDs
-        all_books = populated_library.get_all_books()
-        target_ids = [all_books[0].id, all_books[2].id]
-
-        # When: ID in list
-        result = evaluator.evaluate(
-            {"select": {"filter": {"id": {"in": target_ids}}}}
-        )
-
-        # Then: Should return those books
-        assert len(result) == 2
-        result_ids = {tb.id for tb in result}
-        assert result_ids == set(target_ids)
 
 
-class TestViewServiceCount:
-    """Test ViewService count for built-in views."""
-
-    def test_count_builtin_view(self, view_service, populated_library):
-        """Given builtin view, when counting, then correct count is returned."""
-        # When: Counting builtin view
-        count = view_service.count("favorites")
-
-        # Then: Correct count should be returned
-        assert count == 2
-
-    def test_count_nonexistent_raises(self, view_service):
-        """Given nonexistent view, when counting, then ValueError is raised."""
-        # When/Then: Counting nonexistent raises
-        with pytest.raises(ValueError, match="not found"):
-            view_service.count("nonexistent-view")

@@ -47,14 +47,14 @@ def _uris(hits):
 def test_library_search_hides_soft_deleted_book(lib_two_books):
     lib, live, gone = lib_two_books
     s = lib.session
-    assert _uris(T.search_library_content_impl(s, query=SENTINEL)) == [
+    assert _uris(T.search_content_impl(s, query=SENTINEL)["hits"]) == [
         "book-memex://book/gone", "book-memex://book/live",
     ]
 
     lib.delete_book(gone)  # soft
 
-    assert _uris(T.search_library_content_impl(s, query=SENTINEL)) == ["book-memex://book/live"]
-    assert _uris(T.search_library_content_impl(s, query=SENTINEL, include_archived=True)) == [
+    assert _uris(T.search_content_impl(s, query=SENTINEL)["hits"]) == ["book-memex://book/live"]
+    assert _uris(T.search_content_impl(s, query=SENTINEL, include_archived=True)["hits"]) == [
         "book-memex://book/gone", "book-memex://book/live",
     ]
 
@@ -62,23 +62,19 @@ def test_library_search_hides_soft_deleted_book(lib_two_books):
 def test_book_search_and_segments_hide_soft_deleted_book(lib_two_books):
     lib, live, gone = lib_two_books
     s = lib.session
+    live_uri, gone_uri = "book-memex://book/live", "book-memex://book/gone"
     lib.delete_book(gone)
 
-    assert T.search_book_content_impl(s, book_id=gone, query=SENTINEL) == []
-    assert T.get_segments_impl(s, book_id=gone)["segments"] == []
-    with pytest.raises(LookupError):
-        T.get_segment_impl(s, book_id=gone, segment_type="page", segment_index=0)
+    assert T.search_content_impl(s, book_uri=gone_uri, query=SENTINEL)["hits"] == []
+    assert T.get_segments_impl(s, book_uri=gone_uri)["segments"] == []
 
     # Opt-in still reaches it (the record itself keeps resolving).
-    assert len(T.search_book_content_impl(s, book_id=gone, query=SENTINEL, include_archived=True)) == 1
-    assert len(T.get_segments_impl(s, book_id=gone, include_archived=True)["segments"]) == 1
-    seg = T.get_segment_impl(
-        s, book_id=gone, segment_type="page", segment_index=0, include_archived=True,
-    )
-    assert SENTINEL in seg["text"]
+    assert len(T.search_content_impl(s, book_uri=gone_uri, query=SENTINEL, include_archived=True)["hits"]) == 1
+    segs = T.get_segments_impl(s, book_uri=gone_uri, include_archived=True)["segments"]
+    assert len(segs) == 1 and SENTINEL in segs[0]["text"]
 
     # The live book is unaffected.
-    assert len(T.get_segments_impl(s, book_id=live)["segments"]) == 1
+    assert len(T.get_segments_impl(s, book_uri=live_uri)["segments"]) == 1
 
 
 def test_soft_deleted_file_is_hidden(lib_two_books):
@@ -89,8 +85,8 @@ def test_soft_deleted_file_is_hidden(lib_two_books):
     archive(s, f)
     s.commit()
 
-    assert _uris(T.search_library_content_impl(s, query=SENTINEL)) == ["book-memex://book/live"]
-    assert T.get_segments_impl(s, book_id=gone)["segments"] == []
+    assert _uris(T.search_content_impl(s, query=SENTINEL)["hits"]) == ["book-memex://book/live"]
+    assert T.get_segments_impl(s, book_uri="book-memex://book/gone")["segments"] == []
 
 
 def test_shared_sql_carries_the_active_predicate():

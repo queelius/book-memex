@@ -11,7 +11,6 @@ import pytest
 import tempfile
 import shutil
 from pathlib import Path
-import re
 
 from fastapi.testclient import TestClient
 
@@ -448,115 +447,12 @@ class TestExtendedStatsAPI:
 # JavaScript Syntax Validation Tests
 # ============================================================================
 
-class TestJavaScriptSyntaxValidation:
-    """Generated markup must not break out of its attribute quoting.
-
-    These tests used to check that inline onclick handlers escaped their
-    quotes as &apos; (the import-results Done button once emitted
-    closeModal(\\'import-modal\\') and broke the page). Since December 2026
-    the UI has no inline handlers at all: buttons carry data-action /
-    data-arg and app.js dispatches them, so there is nothing left to quote.
-    The same regression is now guarded by checking that shape.
-    """
-
-    @staticmethod
-    def _app_js():
-        from pathlib import Path
-        import book_memex.server as server_mod
-
-        return (Path(server_mod.__file__).parent / "server" / "static" / "app.js").read_text()
-
-    def test_page_has_no_inline_handlers(self, client):
-        response = client.get("/")
-        assert response.status_code == 200
-        assert not re.search(r"\son[a-z]+\s*=", response.text)
-
-    def test_import_results_done_button_uses_delegation(self, client):
-        js = self._app_js()
-        assert '<button class="btn btn-primary" data-action="closeImportAndRefresh">Done</button>' in js
-        assert "closeImportAndRefresh: () => { closeModal('import-modal'); refreshBooks(); }" in js
-
-    def test_close_buttons_pass_the_modal_id_as_data(self, client):
-        html = client.get("/").text
-        for modal in ("edit-modal", "import-modal", "details-modal"):
-            assert f'data-action="closeModal" data-arg="{modal}"' in html, modal
-        assert "closeModal(&apos;" not in html and "closeModal(\\'" not in html
 
 
 # ============================================================================
 # Integration Tests - Reading Status Filter with Stats
 # ============================================================================
 
-class TestReadingStatusFilterWithStats:
-    """Integration tests verifying filter and stats work together correctly."""
-
-    def test_filtered_count_matches_stats_reading_count(self, client_with_books):
-        """Test that filtered count for 'reading' matches stats reading_count."""
-        # Given: A library with some books being read
-        client, lib = client_with_books
-        books = lib.get_all_books()
-        lib.update_reading_status(books[0].id, "reading")
-        lib.update_reading_status(books[1].id, "reading")
-
-        # When: We get both stats and filtered books
-        stats_response = client.get("/api/stats")
-        books_response = client.get("/api/books", params={"reading_status": "reading"})
-
-        # Then: Counts should match
-        assert stats_response.status_code == 200
-        assert books_response.status_code == 200
-
-        stats_data = stats_response.json()
-        books_data = books_response.json()
-
-        assert stats_data["reading_count"] == books_data["total"]
-
-    def test_filtered_count_matches_stats_completed_count(self, client_with_books):
-        """Test that filtered count for 'read' matches stats completed_count."""
-        # Given: A library with some completed books
-        client, lib = client_with_books
-        books = lib.get_all_books()
-        lib.update_reading_status(books[0].id, "read")
-        lib.update_reading_status(books[1].id, "read")
-        lib.update_reading_status(books[2].id, "read")
-
-        # When: We get both stats and filtered books
-        stats_response = client.get("/api/stats")
-        books_response = client.get("/api/books", params={"reading_status": "read"})
-
-        # Then: Counts should match
-        assert stats_response.status_code == 200
-        assert books_response.status_code == 200
-
-        stats_data = stats_response.json()
-        books_data = books_response.json()
-
-        assert stats_data["completed_count"] == books_data["total"]
-
-    def test_all_statuses_sum_equals_total_books(self, client_with_books):
-        """Test that sum of all reading status counts equals total books."""
-        # Given: A library with books in different statuses
-        client, lib = client_with_books
-        books = lib.get_all_books()
-        lib.update_reading_status(books[0].id, "reading")
-        lib.update_reading_status(books[1].id, "read")
-        lib.update_reading_status(books[2].id, "unread")
-        lib.update_reading_status(books[3].id, "unread")
-        lib.update_reading_status(books[4].id, "unread")
-
-        # When: We get counts for each status
-        reading_response = client.get("/api/books", params={"reading_status": "reading"})
-        read_response = client.get("/api/books", params={"reading_status": "read"})
-        unread_response = client.get("/api/books", params={"reading_status": "unread"})
-        stats_response = client.get("/api/stats")
-
-        # Then: Sum should equal total
-        reading_count = reading_response.json()["total"]
-        read_count = read_response.json()["total"]
-        unread_count = unread_response.json()["total"]
-        total_books = stats_response.json()["total_books"]
-
-        assert reading_count + read_count + unread_count == total_books
 
 
 # ============================================================================

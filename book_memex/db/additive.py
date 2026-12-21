@@ -56,6 +56,10 @@ ADDITIVE_INDEXES: List[Tuple[str, str, str]] = [
     ("idx_book_changed", "books", "changed_at"),
     ("idx_marginalia_changed", "marginalia", "changed_at"),
     ("idx_reading_session_changed", "reading_sessions", "changed_at"),
+    ("idx_book_archived", "books", "archived_at"),
+    ("idx_file_book", "files", "book_id"),
+    ("idx_reading_session_book", "reading_sessions", "book_id"),
+    ("idx_cover_book", "covers", "book_id"),
 ]
 
 

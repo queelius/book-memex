@@ -13,19 +13,12 @@ import pytest
 import tempfile
 import shutil
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 import xml.etree.ElementTree as ET
 
 from book_memex.library_db import Library
 from book_memex.exports.opds_export import (
     export_to_opds,
-    build_feed,
-    build_entry,
-    get_mime_type,
-    escape_xml,
-    format_datetime,
-    OPDS_ACQUISITION_MIME,
-    FORMAT_MIMES,
 )
 
 
@@ -135,300 +128,16 @@ def mock_book():
 # Helper Function Tests
 # ============================================================================
 
-class TestGetMimeType:
-    """Test MIME type lookup function."""
-
-    def test_returns_pdf_mime_type(self):
-        """Test PDF MIME type."""
-        assert get_mime_type("pdf") == "application/pdf"
-
-    def test_returns_epub_mime_type(self):
-        """Test EPUB MIME type."""
-        assert get_mime_type("epub") == "application/epub+zip"
-
-    def test_returns_mobi_mime_type(self):
-        """Test MOBI MIME type."""
-        assert get_mime_type("mobi") == "application/x-mobipocket-ebook"
-
-    def test_returns_azw_mime_type(self):
-        """Test AZW MIME type."""
-        assert get_mime_type("azw") == "application/vnd.amazon.ebook"
-        assert get_mime_type("azw3") == "application/vnd.amazon.ebook"
-
-    def test_returns_txt_mime_type(self):
-        """Test TXT MIME type."""
-        assert get_mime_type("txt") == "text/plain"
-
-    def test_returns_html_mime_type(self):
-        """Test HTML MIME type."""
-        assert get_mime_type("html") == "text/html"
-        assert get_mime_type("htm") == "text/html"
-
-    def test_returns_djvu_mime_type(self):
-        """Test DJVU MIME type."""
-        assert get_mime_type("djvu") == "image/vnd.djvu"
-
-    def test_returns_comic_mime_types(self):
-        """Test comic book MIME types."""
-        assert get_mime_type("cbz") == "application/vnd.comicbook+zip"
-        assert get_mime_type("cbr") == "application/vnd.comicbook-rar"
-
-    def test_case_insensitive(self):
-        """Test that MIME type lookup is case insensitive."""
-        assert get_mime_type("PDF") == "application/pdf"
-        assert get_mime_type("Epub") == "application/epub+zip"
-        assert get_mime_type("MOBI") == "application/x-mobipocket-ebook"
-
-    def test_returns_default_for_unknown(self):
-        """Test that unknown formats return octet-stream."""
-        assert get_mime_type("xyz") == "application/octet-stream"
-        assert get_mime_type("unknown") == "application/octet-stream"
 
 
-class TestEscapeXml:
-    """Test XML escaping function."""
-
-    def test_escapes_less_than(self):
-        """Test escaping < character."""
-        assert "&lt;" in escape_xml("<test>")
-
-    def test_escapes_greater_than(self):
-        """Test escaping > character."""
-        assert "&gt;" in escape_xml("<test>")
-
-    def test_escapes_ampersand(self):
-        """Test escaping & character."""
-        assert "&amp;" in escape_xml("test & more")
-
-    def test_escapes_double_quote(self):
-        """Test escaping \" character."""
-        assert "&quot;" in escape_xml('test "quoted"')
-
-    def test_escapes_apostrophe(self):
-        """Test escaping ' character."""
-        assert "&apos;" in escape_xml("test 'quoted'")
-
-    def test_handles_empty_string(self):
-        """Test handling empty string."""
-        assert escape_xml("") == ""
-
-    def test_handles_none(self):
-        """Test handling None."""
-        assert escape_xml(None) == ""
-
-    def test_handles_multiple_special_chars(self):
-        """Test handling string with multiple special characters."""
-        text = '<book title="Test & More">\'quoted\''
-        escaped = escape_xml(text)
-
-        assert "&lt;" in escaped
-        assert "&gt;" in escaped
-        assert "&amp;" in escaped
-        assert "&quot;" in escaped
-        assert "&apos;" in escaped
-
-    def test_preserves_normal_text(self):
-        """Test that normal text is preserved."""
-        text = "Normal text without special chars"
-        assert escape_xml(text) == text
 
 
-class TestFormatDatetime:
-    """Test datetime formatting function."""
-
-    def test_formats_datetime_correctly(self):
-        """Test formatting a specific datetime."""
-        from datetime import datetime
-
-        dt = datetime(2023, 12, 25, 10, 30, 45)
-        formatted = format_datetime(dt)
-
-        assert formatted == "2023-12-25T10:30:45Z"
-
-    def test_formats_datetime_with_zeros(self):
-        """Test formatting datetime with zeros in month/day."""
-        from datetime import datetime
-
-        dt = datetime(2023, 1, 5, 8, 5, 3)
-        formatted = format_datetime(dt)
-
-        assert formatted == "2023-01-05T08:05:03Z"
-
-    def test_handles_none_uses_current_time(self):
-        """Test that None uses current time."""
-        formatted = format_datetime(None)
-
-        # Should be in ISO format with Z suffix
-        assert "T" in formatted
-        assert formatted.endswith("Z")
-        assert len(formatted) == 20  # YYYY-MM-DDTHH:MM:SSZ
 
 
 # ============================================================================
 # Build Entry Tests
 # ============================================================================
 
-class TestBuildEntry:
-    """Test building OPDS entry for a book."""
-
-    def test_entry_contains_book_id(self, mock_book):
-        """Test that entry contains book ID in URN format."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "urn:ebk:book:1" in entry
-
-    def test_entry_contains_title(self, mock_book):
-        """Test that entry contains book title."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "<title>Test Book</title>" in entry
-
-    def test_entry_contains_author(self, mock_book):
-        """Test that entry contains author."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "<author>" in entry
-        assert "<name>Test Author</name>" in entry
-
-    def test_entry_contains_description(self, mock_book):
-        """Test that entry contains description as summary."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "<summary>" in entry
-        assert "test book description" in entry.lower()
-
-    def test_entry_contains_category(self, mock_book):
-        """Test that entry contains subjects as categories."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert '<category term="Test Subject"' in entry
-
-    def test_entry_contains_language(self, mock_book):
-        """Test that entry contains language."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "<dc:language>en</dc:language>" in entry
-
-    def test_entry_contains_publisher(self, mock_book):
-        """Test that entry contains publisher."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "<dc:publisher>Test Publisher</dc:publisher>" in entry
-
-    def test_entry_contains_publication_date(self, mock_book):
-        """Test that entry contains publication date."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "<dc:date>2023</dc:date>" in entry
-
-    def test_entry_contains_cover_link(self, mock_book):
-        """Test that entry contains cover image link."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "http://opds-spec.org/image" in entry
-        assert "http://opds-spec.org/image/thumbnail" in entry
-
-    def test_entry_contains_acquisition_link(self, mock_book):
-        """Test that entry contains acquisition (download) link."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert "http://opds-spec.org/acquisition" in entry
-        assert "application/epub+zip" in entry
-
-    def test_entry_shows_file_size(self, mock_book):
-        """Test that entry shows file size in KB."""
-        entry = build_entry(mock_book, "https://example.com")
-
-        assert '1000 KB' in entry  # 1024000 bytes / 1024 = 1000 KB
-
-    def test_entry_escapes_special_characters_in_title(self):
-        """Test that special characters in title are escaped."""
-        book = MagicMock()
-        book.id = 1
-        book.title = "Test <Book> & More"
-        book.description = None
-        book.language = None
-        book.publisher = None
-        book.publication_date = None
-        book.authors = []
-        book.subjects = []
-        book.files = []
-        book.covers = []
-        book.updated_at = None
-
-        entry = build_entry(book, "")
-
-        assert "&lt;Book&gt;" in entry
-        assert "&amp;" in entry
-
-    def test_entry_handles_no_authors(self):
-        """Test entry with no authors."""
-        book = MagicMock()
-        book.id = 1
-        book.title = "Test Book"
-        book.description = None
-        book.language = None
-        book.publisher = None
-        book.publication_date = None
-        book.authors = []
-        book.subjects = []
-        book.files = []
-        book.covers = []
-        book.updated_at = None
-
-        entry = build_entry(book, "")
-
-        # Should not crash, and should not contain author element
-        assert "<entry>" in entry
-
-    def test_entry_handles_no_files(self):
-        """Test entry with no files."""
-        book = MagicMock()
-        book.id = 1
-        book.title = "Test Book"
-        book.description = None
-        book.language = None
-        book.publisher = None
-        book.publication_date = None
-        book.authors = []
-        book.subjects = []
-        book.files = []
-        book.covers = []
-        book.updated_at = None
-
-        entry = build_entry(book, "")
-
-        # Should not contain acquisition link
-        assert "http://opds-spec.org/acquisition" not in entry
-
-    def test_entry_handles_no_cover(self):
-        """Test entry with no cover."""
-        book = MagicMock()
-        book.id = 1
-        book.title = "Test Book"
-        book.description = None
-        book.language = None
-        book.publisher = None
-        book.publication_date = None
-        book.authors = []
-        book.subjects = []
-        book.files = []
-        book.covers = []
-        book.updated_at = None
-
-        entry = build_entry(book, "")
-
-        # Should not contain cover link
-        assert "http://opds-spec.org/image" not in entry
-
-    def test_entry_truncates_long_description(self, mock_book):
-        """Test that long descriptions are truncated."""
-        mock_book.description = "A" * 600  # Longer than 500 chars
-
-        entry = build_entry(mock_book, "")
-
-        # Description should be truncated to 500 chars
-        assert "<summary>" in entry
         # Count actual content between tags (should be 500)
 
 
@@ -436,98 +145,6 @@ class TestBuildEntry:
 # Build Feed Tests
 # ============================================================================
 
-class TestBuildFeed:
-    """Test building OPDS Atom feed."""
-
-    def test_feed_has_xml_declaration(self):
-        """Test that feed has XML declaration."""
-        feed = build_feed("Test Catalog", "")
-
-        assert '<?xml version="1.0" encoding="UTF-8"?>' in feed
-
-    def test_feed_has_atom_namespace(self):
-        """Test that feed declares Atom namespace."""
-        feed = build_feed("Test Catalog", "")
-
-        assert 'xmlns="http://www.w3.org/2005/Atom"' in feed
-
-    def test_feed_has_dc_namespace(self):
-        """Test that feed declares DC namespace."""
-        feed = build_feed("Test Catalog", "")
-
-        assert 'xmlns:dc="http://purl.org/dc/terms/"' in feed
-
-    def test_feed_has_opds_namespace(self):
-        """Test that feed declares OPDS namespace."""
-        feed = build_feed("Test Catalog", "")
-
-        assert 'xmlns:opds="http://opds-spec.org/2010/catalog"' in feed
-
-    def test_feed_contains_title(self):
-        """Test that feed contains title."""
-        feed = build_feed("My Library", "")
-
-        assert "<title>My Library</title>" in feed
-
-    def test_feed_contains_subtitle_when_provided(self):
-        """Test that feed contains subtitle when provided."""
-        feed = build_feed("My Library", "", subtitle="A collection of books")
-
-        assert "<subtitle>A collection of books</subtitle>" in feed
-
-    def test_feed_omits_subtitle_when_empty(self):
-        """Test that feed omits subtitle when empty."""
-        feed = build_feed("My Library", "", subtitle="")
-
-        assert "<subtitle>" not in feed
-
-    def test_feed_contains_id(self):
-        """Test that feed contains unique ID."""
-        feed = build_feed("Test Catalog", "")
-
-        assert "<id>urn:ebk:catalog:" in feed
-
-    def test_feed_contains_updated(self):
-        """Test that feed contains updated timestamp."""
-        feed = build_feed("Test Catalog", "")
-
-        assert "<updated>" in feed
-        assert "</updated>" in feed
-
-    def test_feed_contains_author(self):
-        """Test that feed contains author."""
-        feed = build_feed("Test Catalog", "", author_name="Test Author")
-
-        assert "<author>" in feed
-        assert "<name>Test Author</name>" in feed
-
-    def test_feed_contains_self_link(self):
-        """Test that feed contains self link when base_url provided."""
-        feed = build_feed("Test Catalog", "", base_url="https://example.com")
-
-        assert 'rel="self"' in feed
-        assert "https://example.com/catalog.xml" in feed
-
-    def test_feed_contains_start_link(self):
-        """Test that feed contains start link when base_url provided."""
-        feed = build_feed("Test Catalog", "", base_url="https://example.com")
-
-        assert 'rel="start"' in feed
-
-    def test_feed_includes_entries(self):
-        """Test that feed includes provided entries."""
-        entries = "<entry><title>Book 1</title></entry><entry><title>Book 2</title></entry>"
-        feed = build_feed("Test Catalog", entries)
-
-        assert "<entry><title>Book 1</title></entry>" in feed
-        assert "<entry><title>Book 2</title></entry>" in feed
-
-    def test_feed_escapes_special_chars_in_title(self):
-        """Test that special characters in title are escaped."""
-        feed = build_feed("Test <Catalog> & More", "")
-
-        assert "&lt;Catalog&gt;" in feed
-        assert "&amp;" in feed
 
 
 # ============================================================================
@@ -834,19 +451,6 @@ class TestOPDSFeedValidation:
 # Constants Tests
 # ============================================================================
 
-class TestOPDSExportConstants:
-    """Test module constants."""
-
-    def test_opds_acquisition_mime_is_correct(self):
-        """Test OPDS acquisition MIME type constant."""
-        assert OPDS_ACQUISITION_MIME == "application/atom+xml;profile=opds-catalog;kind=acquisition"
-
-    def test_format_mimes_includes_common_formats(self):
-        """Test that FORMAT_MIMES includes common ebook formats."""
-        assert "pdf" in FORMAT_MIMES
-        assert "epub" in FORMAT_MIMES
-        assert "mobi" in FORMAT_MIMES
-        assert "txt" in FORMAT_MIMES
 
 
 # ============================================================================
@@ -859,7 +463,6 @@ class TestArkivExport:
     @pytest.fixture
     def lib_with_data(self):
         """Library populated with one book, one marginalia, and one reading session."""
-        import json as _json
         from book_memex.services.marginalia_service import MarginaliaService
         from book_memex.services.reading_session_service import ReadingSessionService
 

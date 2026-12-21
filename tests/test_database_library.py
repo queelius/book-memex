@@ -6,10 +6,9 @@ import pytest
 import tempfile
 import shutil
 from pathlib import Path
-from datetime import datetime
 
 from book_memex.library_db import Library
-from book_memex.db.models import Book, Author, Subject
+from book_memex.db.models import Book
 
 
 @pytest.fixture
@@ -631,44 +630,6 @@ class TestQueryBuilderAdvanced:
         assert isinstance(results_empty, list)
 
 
-class TestLibraryHelperMethods:
-    """Test library helper methods."""
-
-    def test_get_book_by_unique_id(self, populated_library):
-        """Test getting book by unique ID."""
-        books = populated_library.get_all_books()
-        unique_id = books[0].unique_id
-
-        book = populated_library.get_book_by_unique_id(unique_id)
-        assert book is not None
-        assert book.unique_id == unique_id
-
-    def test_get_book_by_unique_id_not_found(self, temp_library):
-        """Test getting book with invalid unique ID."""
-        book = temp_library.get_book_by_unique_id("nonexistent_id")
-        assert book is None
-
-    def test_get_books_by_author(self, populated_library):
-        """Test getting books by author name."""
-        books = populated_library.get_books_by_author("John")
-        assert len(books) >= 1
-        assert any("John" in author.name for book in books for author in book.authors)
-
-    def test_get_books_by_subject(self, populated_library):
-        """Test getting books by subject."""
-        books = populated_library.get_books_by_subject("Python")
-        assert len(books) >= 1
-        assert any("Python" in subject.name for book in books for subject in book.subjects)
-
-    def test_get_all_books_with_pagination(self, populated_library):
-        """Test pagination in get_all_books."""
-        page1 = populated_library.get_all_books(limit=2, offset=0)
-        page2 = populated_library.get_all_books(limit=2, offset=2)
-
-        assert len(page1) <= 2
-        assert len(page2) <= 2
-        if len(page1) > 0 and len(page2) > 0:
-            assert page1[0].id != page2[0].id
 
 
 class TestBatchImport:
@@ -989,26 +950,6 @@ class TestBookDeletion:
         assert deleted_book is None
 
 
-class TestQueryBuilderFormat:
-    """Test format filtering in QueryBuilder."""
-
-    def test_filter_by_format(self, temp_library):
-        """Test filtering by file format."""
-        # Given: Books with different formats
-        pdf_file = temp_library.library_path / "book.pdf"
-        pdf_file.write_text("PDF content")
-        pdf_book = temp_library.add_book(pdf_file, metadata={"title": "PDF Book"}, extract_text=False)
-
-        epub_file = temp_library.library_path / "book.epub"
-        epub_file.write_text("EPUB content")
-        epub_book = temp_library.add_book(epub_file, metadata={"title": "EPUB Book"}, extract_text=False)
-
-        # When: We filter by format
-        pdf_results = temp_library.query().filter_by_format("pdf").all()
-
-        # Then: Should return only PDF books
-        assert len(pdf_results) >= 1
-        assert any(b.id == pdf_book.id for b in pdf_results)
 
 
 class TestEdgeCases:

@@ -67,9 +67,8 @@ class Wire:
             if set(data) == {"result"}:  # a list-returning tool
                 return False, data["result"]
             return False, data
-        # A tool annotated ``-> list`` sends one text block per item.
         items = [json.loads(c.text) for c in result.content]
-        return False, items if name in LIST_TOOLS else items[0]
+        return False, items[0]
 
     def ok(self, name, **args):
         is_error, payload = self.call(name, **args)
@@ -130,8 +129,6 @@ def uris(library):
     return library[1]
 
 
-LIST_TOOLS = {"search_book_content", "search_library_content"}
-
 CANONICAL = {
     "get_schema", "execute_sql", "get_record", "get_record_kinds", "list_changes",
     "archive_record", "restore_record", "search_books", "search_content",
@@ -140,22 +137,11 @@ CANONICAL = {
     "end_reading_session", "list_reading_sessions", "get_reading_progress",
     "set_reading_progress", "update_books",
 }
-ALIASES = {
-    "get_marginalia": "get_record",
-    "delete_marginalia": "archive_record",
-    "restore_marginalia": "restore_record",
-    "delete_reading_session": "archive_record",
-    "restore_reading_session": "restore_record",
-    "search_book_content": "search_content",
-    "search_library_content": "search_content",
-    "get_segment": "get_segments",
-}
 READ_ONLY = {
     "get_schema", "execute_sql", "get_record", "get_record_kinds", "list_changes",
     "search_books", "search_content", "get_segments", "recent_activity",
     "library_stats", "list_marginalia", "list_reading_sessions",
-    "get_reading_progress", "get_marginalia", "search_book_content",
-    "search_library_content", "get_segment",
+    "get_reading_progress",
 }
 
 
@@ -179,16 +165,13 @@ def test_tool_list_annotations_and_descriptions(wire):
     async def go(client, _init):
         return (await client.list_tools()).tools
     tools = {t.name: t for t in wire.run(go)}
-    assert set(tools) == CANONICAL | set(ALIASES)
+    assert set(tools) == CANONICAL
     for name, t in tools.items():
         assert t.description and t.description.strip(), name
         assert t.annotations is not None, name
         assert t.annotations.readOnlyHint is (name in READ_ONLY), name
         if name not in READ_ONLY:
             assert t.annotations.destructiveHint is not None, name
-    for old, new in ALIASES.items():
-        assert tools[old].description.startswith("Deprecated alias of "), old
-        assert new.split("(")[0] in tools[old].description, old
     # Schema prose lives in get_schema, not in tool descriptions (C14).
     assert len(tools["execute_sql"].description) < 600
     assert "CREATE TABLE" not in tools["execute_sql"].description
@@ -210,7 +193,7 @@ def test_execute_sql_envelope_and_cte(wire):
     assert out["truncated"] is False and out["reason"] is None
 
 
-def test_execute_sql_limits_clamp_and_aliases(library):
+def test_execute_sql_limits_clamp(library):
     lib, _ = library
     w = Wire(create_mcp_server(lib, sql_bounds=SqlBounds(default_limit=5, max_limit=7)))
     ten = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 10) SELECT x FROM c"
@@ -218,10 +201,7 @@ def test_execute_sql_limits_clamp_and_aliases(library):
     assert out["row_count"] == 5 and out["truncated"] and out["reason"] == "row_limit"
     assert w.ok("execute_sql", sql=ten, limit=100)["row_count"] == 7
     assert w.ok("execute_sql", sql=ten, limit=2)["row_count"] == 2
-    # Deprecated names: query= for sql=, max_rows= for limit=.
-    assert w.ok("execute_sql", query=ten, max_rows=3)["row_count"] == 3
-    assert "deprecated alias" in w.err("execute_sql", sql=ten, query="SELECT 1")
-    assert "required" in w.err("execute_sql")
+    w.err("execute_sql")
 
 
 def test_execute_sql_params_blob_and_refusals(wire, tmp_path):
@@ -412,12 +392,12 @@ def test_archive_and_restore_note_and_session(wire, uris):
 
 def test_hard_delete_is_refused_by_default(wire, uris):
     msg = wire.err("archive_record", uri=uris["txt"], hard=True)
-    assert "book-memex book delete" in msg and "BOOK_MEMEX_MCP_HARD_DELETE=1" in msg
+    assert "BOOK_MEMEX_MCP_HARD_DELETE=1" in msg
     assert wire.ok("get_record", uri=uris["txt"])["kind"] == "book"
     note = wire.ok("add_marginalia", target_uris=[uris["txt"]], body="keep me")
-    assert "BOOK_MEMEX_MCP_HARD_DELETE" in wire.err("delete_marginalia", uuid=note["id"], hard=True)
+    assert "BOOK_MEMEX_MCP_HARD_DELETE" in wire.err("archive_record", uri=note["uri"], hard=True)
     rs = wire.ok("start_reading_session", book_uri=uris["txt"])
-    assert "BOOK_MEMEX_MCP_HARD_DELETE" in wire.err("delete_reading_session", uuid=rs["id"], hard=True)
+    assert "BOOK_MEMEX_MCP_HARD_DELETE" in wire.err("archive_record", uri=rs["uri"], hard=True)
     assert wire.ok("get_record", uri=note["uri"])["archived_at"] is None
     assert wire.ok("get_record", uri=rs["uri"])["archived_at"] is None
 
@@ -547,13 +527,12 @@ def test_recent_activity_and_library_stats(wire, uris):
 # ---------------------------------------------------------------------------
 
 
-def test_marginalia_contract_names_and_aliases(wire, uris):
+def test_marginalia_contract_names(wire, uris):
     note = wire.ok("add_marginalia", target_uris=[uris["epub"]], body="first", page_number=4)
     assert note["uri"] == f"book-memex://marginalia/{note['id']}"
     assert note["body"] == "first" and note["target_uris"] == [uris["epub"]]
-    legacy = wire.ok("add_marginalia", book_uris=[uris["txt"]], content="second")
-    assert legacy["body"] == "second" and legacy["target_uris"] == [uris["txt"]]
-    assert "deprecated alias" in wire.err("add_marginalia", body="a", content="b")
+    second = wire.ok("add_marginalia", target_uris=[uris["txt"]], body="second")
+    assert second["body"] == "second" and second["target_uris"] == [uris["txt"]]
     missing = "book-memex://book/nope"
     assert wire.ok("add_marginalia", target_uris=[missing], body="x") == {
         "status": "not_found", "uri": missing}
@@ -571,23 +550,17 @@ def test_marginalia_contract_names_and_aliases(wire, uris):
     assert edited["body"] == "revised"
     assert sorted(edited["target_uris"]) == sorted([uris["epub"], uris["txt"]])
     assert edited["updated_at"] >= note["updated_at"]
-    assert wire.ok("update_marginalia", uuid=note["id"], content="again")["body"] == "again"
     gone = "book-memex://marginalia/nope"
     assert wire.ok("update_marginalia", id_or_uri=gone, body="x") == {"status": "not_found", "uri": gone}
     assert wire.ok("update_marginalia", id_or_uri="nope", body="x") == {"status": "not_found", "uri": gone}
-
-    # Deprecated single-purpose tools keep their old shapes.
-    assert wire.ok("get_marginalia", uuid=note["id"])["uuid"] == note["id"]
-    assert wire.ok("delete_marginalia", uuid=note["id"]) == {"status": "ok", "uuid": note["id"], "hard": False}
-    assert wire.ok("restore_marginalia", uuid=note["uri"])["archived_at"] is None
 
 
 def test_reading_tools_take_book_uris(wire, uris):
     rs = wire.ok("start_reading_session", book_uri=uris["txt"])
     assert rs["kind"] == "reading" and rs["book_uri"] == uris["txt"]
-    legacy = wire.ok("start_reading_session", book_id=wire.ok("get_record", uri=uris["txt"])["id"])
+    rs2 = wire.ok("start_reading_session", book_uri=uris["txt"])
     listed = wire.ok("list_reading_sessions", book_uri=uris["txt"])
-    assert {s["id"] for s in listed["reading_sessions"]} == {rs["id"], legacy["id"]}
+    assert {s["id"] for s in listed["reading_sessions"]} == {rs["id"], rs2["id"]}
     assert listed["has_more"] is False
     assert wire.ok("list_reading_sessions", limit=1)["has_more"] is True
     ended = wire.ok("end_reading_session", uuid=rs["uri"])
@@ -597,12 +570,6 @@ def test_reading_tools_take_book_uris(wire, uris):
     assert wire.ok("get_reading_progress", book_uri=uris["txt"])["anchor"] == {"offset": 5}
     assert "0 to 100" in wire.err("set_reading_progress", book_uri=uris["txt"], anchor={}, percentage=150)
     assert wire.ok("get_reading_progress", book_uri="book-memex://book/nope")["status"] == "not_found"
-    # The deprecated integer form keeps its old answer for an unknown book
-    # (review F6): nulls, not an error.
-    assert wire.ok("get_reading_progress", book_id=987654) == {
-        "book_id": 987654, "book_uri": None, "anchor": None, "percentage": None}
-    assert wire.ok("delete_reading_session", uuid=rs["id"])["hard"] is False
-    assert wire.ok("restore_reading_session", uuid=rs["id"])["archived_at"] is None
 
 
 def test_update_books_accepts_uris_and_validates(wire, uris):
@@ -618,17 +585,6 @@ def test_update_books_accepts_uris_and_validates(wire, uris):
     assert "rating" in bad["errors"][uris["pdf"]]
     assert "not found" in bad["errors"]["book-memex://book/nope"]
     assert [b["uri"] for b in wire.ok("search_books", reading_status="read")["books"]] == [uris["txt"]]
-
-
-def test_deprecated_content_tools_keep_shapes(wire, uris):
-    pdf_id = wire.ok("get_record", uri=uris["pdf"])["id"]
-    hits = wire.ok("search_book_content", book_id=pdf_id, query="Bayesian")
-    assert isinstance(hits, list) and hits[0]["fragment"] == "page=2"
-    assert isinstance(wire.ok("search_library_content", query="Bayesian"), list)
-    seg = wire.ok("get_segment", book_id=pdf_id, segment_type="page", segment_index=1)
-    assert "Bayesian" in seg["text"]
-    via_id = wire.ok("get_segments", book_id=pdf_id, limit=1)
-    assert via_id["segments"][0]["segment_index"] == 0
 
 
 # ---------------------------------------------------------------------------

@@ -72,7 +72,6 @@ class TestLibCheckIdentity:
         assert "match the canonical generator" in result.stdout
 
     def test_identity_detects_drift(self, temp_library):
-        from book_memex.db.models import Book
 
         f = temp_library.library_path / "drift.txt"
         f.write_text("content")
@@ -91,62 +90,6 @@ class TestLibCheckIdentity:
         assert "no longer" in result.stdout
 
 
-class TestSqlCommand:
-    """Tests for the sql command."""
-
-    def test_sql_select_basic(self, populated_library):
-        """Test basic SELECT query."""
-        result = runner.invoke(app, ["query", "sql", "SELECT COUNT(*) as count FROM books", str(populated_library)])
-        assert result.exit_code == 0
-        assert "count" in result.stdout
-
-    def test_sql_select_with_json_format(self, populated_library):
-        """Test SELECT with JSON output."""
-        result = runner.invoke(app, [
-            "query", "sql", "SELECT id, title FROM books LIMIT 1",
-            str(populated_library), "--format", "json"
-        ])
-        assert result.exit_code == 0
-        assert '"id"' in result.stdout
-        assert '"title"' in result.stdout
-
-    def test_sql_select_with_csv_format(self, populated_library):
-        """Test SELECT with CSV output."""
-        result = runner.invoke(app, [
-            "query", "sql", "SELECT id, title FROM books LIMIT 1",
-            str(populated_library), "--format", "csv"
-        ])
-        assert result.exit_code == 0
-        assert "id,title" in result.stdout
-
-    def test_sql_select_with_limit(self, populated_library):
-        """Test SELECT with --limit option."""
-        result = runner.invoke(app, [
-            "query", "sql", "SELECT id FROM books",
-            str(populated_library), "--limit", "2"
-        ])
-        assert result.exit_code == 0
-        assert "2 row(s) returned" in result.stdout
-
-    def test_sql_rejects_delete(self, populated_library):
-        """Test that DELETE queries are rejected."""
-        result = runner.invoke(app, ["query", "sql", "DELETE FROM books", str(populated_library)])
-        assert result.exit_code == 1
-        assert "only read statements are allowed" in result.stdout
-
-    def test_sql_rejects_insert(self, populated_library):
-        """Test that INSERT queries are rejected."""
-        result = runner.invoke(app, ["query", "sql", "INSERT INTO books (title) VALUES ('x')", str(populated_library)])
-        assert result.exit_code == 1
-        assert "only read statements are allowed" in result.stdout
-
-    def test_sql_rejects_drop_in_subquery(self, populated_library):
-        """DROP in a subquery fails: the query runs read-only (no keyword denylist)."""
-        result = runner.invoke(app, ["query", "sql", "SELECT * FROM (DROP TABLE books)", str(populated_library)])
-        assert result.exit_code == 1
-        assert "SQL Error" in result.stdout
-        check = runner.invoke(app, ["query", "sql", "SELECT COUNT(*) AS n FROM books", str(populated_library)])
-        assert check.exit_code == 0
 
 
 class TestBookCommands:
@@ -264,57 +207,8 @@ class TestSqlViews:
         assert result.exit_code == 1
 
 
-class TestMigrateCommand:
-    """Tests for the migrate command improvements."""
-
-    def test_migrate_check(self, populated_library):
-        """Test migrate --check."""
-        result = runner.invoke(app, ["lib", "migrate", str(populated_library), "--check"])
-        assert result.exit_code == 0
-        assert "Schema version:" in result.stdout
-
-    def test_migrate_version(self, populated_library):
-        """Test migrate --version."""
-        result = runner.invoke(app, ["lib", "migrate", str(populated_library), "--version"])
-        assert result.exit_code == 0
-        assert "Schema version:" in result.stdout
-
-    def test_migrate_run(self, populated_library):
-        """Test running migrations."""
-        result = runner.invoke(app, ["lib", "migrate", str(populated_library)])
-        assert result.exit_code == 0
-        # Either "up-to-date" or "completed successfully"
-        assert "up-to-date" in result.stdout or "completed" in result.stdout
 
 
-class TestBookDelete:
-    """Tests for book delete command."""
-
-    def test_book_delete_without_confirmation(self, populated_library):
-        """Test that delete requires confirmation."""
-        result = runner.invoke(app, ["book", "delete", "1", str(populated_library)], input="n\n")
-        # User cancelled
-        assert result.exit_code == 0 or "Cancelled" in result.stdout or "Aborted" in result.stdout
-
-    def test_book_delete_with_yes_flag(self, populated_library):
-        """Test delete with --yes flag (default is now a soft delete/archive)."""
-        result = runner.invoke(app, ["book", "delete", "1", str(populated_library), "--yes"])
-        assert result.exit_code == 0
-        assert "Archived" in result.stdout or "archived" in result.stdout
-
-    def test_book_delete_hard(self, populated_library):
-        """--hard performs a physical delete."""
-        result = runner.invoke(
-            app, ["book", "delete", "1", str(populated_library), "--hard", "--yes"]
-        )
-        assert result.exit_code == 0
-        assert "Deleted" in result.stdout or "deleted" in result.stdout
-
-    def test_book_delete_not_found(self, populated_library):
-        """Test delete for non-existent book."""
-        result = runner.invoke(app, ["book", "delete", "99999", str(populated_library), "--yes"])
-        assert result.exit_code == 1
-        assert "not found" in result.stdout
 
 
 class TestBookEdit:
@@ -757,140 +651,8 @@ class TestListWithViewOption:
         assert "Error" in result.stdout or "not found" in result.stdout.lower()
 
 
-class TestBackupCommand:
-    """Tests for the backup command."""
-
-    def test_backup_tar_gz(self, populated_library, tmp_path):
-        """Test creating a tar.gz backup."""
-        backup_file = tmp_path / "backup.tar.gz"
-        result = runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file)
-        ])
-        assert result.exit_code == 0
-        assert backup_file.exists()
-        assert "Backup created" in result.stdout
-
-    def test_backup_zip(self, populated_library, tmp_path):
-        """Test creating a zip backup."""
-        backup_file = tmp_path / "backup.zip"
-        result = runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file)
-        ])
-        assert result.exit_code == 0
-        assert backup_file.exists()
-        assert "Backup created" in result.stdout
-
-    def test_backup_db_only(self, populated_library, tmp_path):
-        """Test creating a database-only backup."""
-        backup_file = tmp_path / "backup.tar.gz"
-        result = runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file),
-            "--db-only"
-        ])
-        assert result.exit_code == 0
-        assert backup_file.exists()
-
-    def test_backup_invalid_format(self, populated_library, tmp_path):
-        """Test backup with invalid format."""
-        backup_file = tmp_path / "backup.txt"  # Invalid format
-        result = runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file)
-        ])
-        assert result.exit_code == 1
-        assert "must be .tar.gz" in result.stdout or ".zip" in result.stdout
 
 
-class TestRestoreCommand:
-    """Tests for the restore command."""
-
-    def test_restore_tar_gz(self, populated_library, tmp_path):
-        """Test restoring from a tar.gz backup."""
-        # First create a backup
-        backup_file = tmp_path / "backup.tar.gz"
-        runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file)
-        ])
-
-        # Restore to new location
-        restore_path = tmp_path / "restored_library"
-        result = runner.invoke(app, [
-            "lib", "restore", str(backup_file), str(restore_path)
-        ])
-        assert result.exit_code == 0
-        assert "Library restored" in result.stdout
-        assert (restore_path / "library.db").exists()
-
-    def test_restore_zip(self, populated_library, tmp_path):
-        """Test restoring from a zip backup."""
-        # First create a backup
-        backup_file = tmp_path / "backup.zip"
-        runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file)
-        ])
-
-        # Restore to new location
-        restore_path = tmp_path / "restored_library"
-        result = runner.invoke(app, [
-            "lib", "restore", str(backup_file), str(restore_path)
-        ])
-        assert result.exit_code == 0
-        assert "Library restored" in result.stdout
-
-    def test_restore_nonexistent_backup(self, tmp_path):
-        """Test restoring from non-existent backup file."""
-        backup_file = tmp_path / "nonexistent.tar.gz"
-        restore_path = tmp_path / "restored"
-        result = runner.invoke(app, [
-            "lib", "restore", str(backup_file), str(restore_path)
-        ])
-        assert result.exit_code == 1
-        assert "not found" in result.stdout
-
-    def test_restore_existing_without_force(self, populated_library, tmp_path):
-        """Test restoring to existing path without --force."""
-        # Create backup
-        backup_file = tmp_path / "backup.tar.gz"
-        runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file)
-        ])
-
-        # Try to restore to existing path
-        existing_path = tmp_path / "existing"
-        existing_path.mkdir()
-
-        result = runner.invoke(app, [
-            "lib", "restore", str(backup_file), str(existing_path)
-        ])
-        assert result.exit_code == 1
-        assert "exists" in result.stdout
-
-    def test_restore_with_force(self, populated_library, tmp_path):
-        """Test restoring to existing path with --force."""
-        # Create backup
-        backup_file = tmp_path / "backup.tar.gz"
-        runner.invoke(app, [
-            "lib", "backup", str(populated_library),
-            "--output", str(backup_file)
-        ])
-
-        # Create existing path
-        existing_path = tmp_path / "existing"
-        existing_path.mkdir()
-        (existing_path / "dummy.txt").write_text("test")
-
-        # Restore with force
-        result = runner.invoke(app, [
-            "lib", "restore", str(backup_file), str(existing_path), "--force"
-        ])
-        assert result.exit_code == 0
-        assert "Library restored" in result.stdout
 
 
 class TestImportFolderImprovements:

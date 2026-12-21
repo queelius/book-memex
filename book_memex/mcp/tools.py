@@ -26,11 +26,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import DateTime, inspect as sa_inspect, text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from arkiv.kit.uri import not_found
 
-from book_memex.core.fts import fts_query, safe_fts_query
+from book_memex.core.fts import fts_query
 from book_memex.core.uri import InvalidUriError, build_uri, parse_uri
 from book_memex.db.models import (
     Book, Author, Subject, Tag, PersonalMetadata, Marginalia,
@@ -95,16 +95,12 @@ def _page(key: str, rows: List[Any], limit: int, offset: int) -> Dict[str, Any]:
 def _resolve_book_ref(
     session: Session,
     book_uri: Optional[str] = None,
-    book_id: Optional[int] = None,
     *,
     required: bool = True,
 ) -> Tuple[Optional[Book], Optional[Dict[str, str]]]:
     """``(book, None)``, or ``(None, not_found_payload)`` for a URI that names
-    no book. A malformed or non-book URI raises ValueError; an unknown
-    integer ``book_id`` (the deprecated form) raises LookupError. Archived
-    books resolve (callers filter them when they must)."""
-    if book_uri is not None and book_id is not None:
-        raise ValueError("pass book_uri or book_id, not both")
+    no book. A malformed or non-book URI raises ValueError. Archived books
+    resolve (callers filter them when they must)."""
     if book_uri is not None:
         try:
             parsed = parse_uri(book_uri)
@@ -115,13 +111,6 @@ def _resolve_book_ref(
         book = _lookup(session, "book", parsed.id)
         if book is None:
             return None, not_found(book_uri)
-        return book, None
-    if book_id is not None:
-        if isinstance(book_id, bool) or not isinstance(book_id, int):
-            raise ValueError("book_id must be an integer")
-        book = session.get(Book, book_id)
-        if book is None:
-            raise LookupError(f"Book {book_id} not found")
         return book, None
     if required:
         raise ValueError("book_uri is required")
@@ -372,7 +361,7 @@ def _merge_book(session: Session, source: Book, target_ref: Any):
     from book_memex.services.book_merge import merge_book_into
 
     if isinstance(target_ref, str) and not target_ref.lstrip("-").isdigit():
-        target, missing = _resolve_book_ref(session, target_ref, None)
+        target, missing = _resolve_book_ref(session, target_ref)
         if missing:
             raise ValueError(f"Target book {target_ref} not found")
     else:
@@ -809,13 +798,6 @@ def _targets_to_book_ids(
     return ids, None
 
 
-def _pick(new_name: str, new: Any, old_name: str, old: Any) -> Any:
-    """A C18 argument and its deprecated alias: either one, or both if equal."""
-    if new is not None and old is not None and new != old:
-        raise ValueError(f"{old_name} is a deprecated alias of {new_name}; pass one of them")
-    return new if new is not None else old
-
-
 def _extract_uuid(value: str, expected_kind: str) -> str:
     """Accept either a bare uuid or a full book-memex://<kind>/<uuid> URI.
 
@@ -850,24 +832,15 @@ def add_marginalia_impl(
     category: Optional[str] = None,
     color: Optional[str] = None,
     pinned: bool = False,
-    book_uris: Optional[List[str]] = None,
-    content: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Create a note linked to 0 or more books by URI (contract C18).
-
-    ``target_uris`` and ``body`` are the contract names; ``book_uris`` and
-    ``content`` are their deprecated aliases. No targets makes a collection
-    note. Returns the note as get_record would (it includes ``id`` and
-    ``uri``), or the not-found payload of a target URI that names no book.
-    """
-    targets = _pick("target_uris", target_uris, "book_uris", book_uris) or []
-    text_body = _pick("body", body, "content", content)
+    """Create a note linked to 0 or more books by URI (contract C18)."""
+    targets = target_uris or []
     book_ids, missing = _targets_to_book_ids(session, targets)
     if missing:
         return missing
     svc = MarginaliaService(session)
     m = svc.create(
-        content=text_body,
+        content=body,
         highlighted_text=highlighted_text,
         book_ids=book_ids,
         page_number=page_number,
@@ -891,21 +864,8 @@ def list_marginalia_impl(
     include_archived: bool = False,
     limit: Optional[int] = None,
     offset: Optional[int] = None,
-    book_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """List notes (contract C18, C23).
-
-    With ``target_uri`` (a book URI; ``book_id`` is the deprecated integer
-    form) only that book's notes, in reading order (pinned, page, newest);
-    without it every note, most recently changed first (before contract v2
-    the no-target call listed collection notes only: ``scope=
-    "collection_note"`` gives that list). Without a target and without
-    ``include_archived``, notes whose linked books are all archived are left
-    out with them. ``since`` keeps notes created or updated at or after that
-    ISO 8601 time. ``scope`` filters by highlight, book_note,
-    collection_note or cross_book_note.
-    Returns ``{"marginalia": [...], "has_more", "next_offset"?}``.
-    """
+    """List notes (contract C18, C23)."""
     from book_memex.services.activity import (
         marginalia_scope_sql, note_hidden_with_books_sql, parse_since,
     )
@@ -914,7 +874,7 @@ def list_marginalia_impl(
     off = _clamp_offset(offset)
     if scope is not None and scope not in _SCOPES:
         raise ValueError(f"scope must be one of {', '.join(_SCOPES)}, got {scope!r}")
-    book, missing = _resolve_book_ref(session, target_uri, book_id, required=False)
+    book, missing = _resolve_book_ref(session, target_uri, required=False)
     if missing:
         return missing
 
@@ -950,20 +910,10 @@ def list_marginalia_impl(
     return _page("marginalia", [_marginalia_to_dict(m) for m in rows], lim, off)
 
 
-def get_marginalia_impl(session: Session, *, uuid: str) -> Dict[str, Any]:
-    """Deprecated (use get_record): a note by uuid or by its full URI."""
-    lookup = _extract_uuid(uuid, "marginalia")
-    svc = MarginaliaService(session)
-    m = svc.get_by_uuid(lookup)
-    if m is None:
-        raise LookupError(f"Marginalia {uuid} not found")
-    return _marginalia_to_dict(m)
-
-
 def update_marginalia_impl(
     session: Session,
     *,
-    id_or_uri: Optional[str] = None,
+    id_or_uri: str,
     body: Optional[str] = None,
     highlighted_text: Optional[str] = None,
     category: Optional[str] = None,
@@ -972,30 +922,23 @@ def update_marginalia_impl(
     page_number: Optional[int] = None,
     position: Optional[Dict[str, Any]] = None,
     target_uris: Optional[List[str]] = None,
-    uuid: Optional[str] = None,
-    content: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Edit a note (contract C18). Fields left out (null) stay as they are;
-    ``target_uris`` replaces the linked books. ``uuid`` and ``content`` are
-    deprecated aliases of ``id_or_uri`` and ``body``. Returns the note as
-    get_record would, or the not-found payload for a missing note or
-    target."""
-    ref = _pick("id_or_uri", id_or_uri, "uuid", uuid)
-    if ref is None:
+    ``target_uris`` replaces the linked books."""
+    if not id_or_uri:
         raise ValueError("id_or_uri is required")
-    new_body = _pick("body", body, "content", content)
-    lookup = _extract_uuid(ref, "marginalia")
+    lookup = _extract_uuid(id_or_uri, "marginalia")
     svc = MarginaliaService(session)
     m = svc.get_by_uuid(lookup)
     if m is None:
-        return not_found(ref if "://" in ref else build_uri("marginalia", ref))
+        return not_found(id_or_uri if "://" in id_or_uri else build_uri("marginalia", id_or_uri))
     book_ids: Optional[List[int]] = None
     if target_uris is not None:
         book_ids, missing = _targets_to_book_ids(session, target_uris)
         if missing:
             return missing
-    if new_body is not None:
-        m.content = new_body
+    if body is not None:
+        m.content = body
     if highlighted_text is not None:
         m.highlighted_text = highlighted_text
     if category is not None:
@@ -1018,33 +961,6 @@ def update_marginalia_impl(
     return _marginalia_to_dict(m)
 
 
-def delete_marginalia_impl(
-    session: Session, *, uuid: str, hard: bool = False
-) -> Dict[str, Any]:
-    """Deprecated (use archive_record): archive or hard-delete a note."""
-    lookup = _extract_uuid(uuid, "marginalia")
-    svc = MarginaliaService(session)
-    m = svc.get_by_uuid(lookup)
-    if m is None:
-        raise LookupError(f"Marginalia {uuid} not found")
-    if hard:
-        svc.hard_delete(m)
-    else:
-        svc.archive(m)
-    return {"status": "ok", "uuid": m.uuid, "hard": hard}
-
-
-def restore_marginalia_impl(session: Session, *, uuid: str) -> Dict[str, Any]:
-    """Deprecated (use restore_record): restore an archived note."""
-    lookup = _extract_uuid(uuid, "marginalia")
-    svc = MarginaliaService(session)
-    m = svc.get_by_uuid(lookup)
-    if m is None:
-        raise LookupError(f"Marginalia {uuid} not found")
-    svc.restore(m)
-    return _marginalia_to_dict(m)
-
-
 # ---------------------------------------------------------------------------
 # Reading sessions and progress
 # ---------------------------------------------------------------------------
@@ -1053,13 +969,11 @@ def restore_marginalia_impl(session: Session, *, uuid: str) -> Dict[str, Any]:
 def start_reading_session_impl(
     session: Session,
     *,
-    book_id: Optional[int] = None,
-    book_uri: Optional[str] = None,
+    book_uri: str,
     start_anchor: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Start a reading session for a book (by URI, or the deprecated
-    integer id)."""
-    book, missing = _resolve_book_ref(session, book_uri, book_id)
+    """Start a reading session for a book by URI."""
+    book, missing = _resolve_book_ref(session, book_uri)
     if missing:
         return missing
     svc = ReadingSessionService(session)
@@ -1087,25 +1001,20 @@ def list_reading_sessions_impl(
     session: Session,
     *,
     book_uri: Optional[str] = None,
-    book_id: Optional[int] = None,
     since: Optional[str] = None,
     include_archived: bool = False,
     limit: Optional[int] = None,
     offset: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Reading sessions, newest first (contract C23). With ``book_uri`` (or
-    the deprecated ``book_id``) one book's; otherwise all, leaving out the
-    sessions of archived books unless ``include_archived``. ``since`` keeps
-    sessions started at or after that time. Returns
-    ``{"reading_sessions": [...], "has_more", "next_offset"?}``."""
+    """Reading sessions, newest first (contract C23)."""
     from book_memex.services.activity import parse_since
 
     lim = _clamp_limit(limit, "list_reading_sessions")
     off = _clamp_offset(offset)
-    book, missing = _resolve_book_ref(session, book_uri, book_id, required=False)
+    book, missing = _resolve_book_ref(session, book_uri, required=False)
     if missing:
         return missing
-    q = session.query(ReadingSession)
+    q = session.query(ReadingSession).options(selectinload(ReadingSession.book))
     if book is not None:
         q = q.filter(ReadingSession.book_id == book.id)
     if not include_archived:
@@ -1124,35 +1033,6 @@ def list_reading_sessions_impl(
     return _page("reading_sessions", [_reading_session_to_dict(r) for r in rows], lim, off)
 
 
-def delete_reading_session_impl(
-    session: Session, *, uuid: str, hard: bool = False,
-) -> Dict[str, Any]:
-    """Deprecated (use archive_record): archive or hard-delete a session."""
-    lookup = _extract_uuid(uuid, "reading")
-    svc = ReadingSessionService(session)
-    rs = svc.get_by_uuid(lookup)
-    if rs is None:
-        raise LookupError(f"ReadingSession {uuid} not found")
-    if hard:
-        svc.hard_delete(rs)
-    else:
-        svc.archive(rs)
-    return {"status": "ok", "uuid": rs.uuid, "hard": hard}
-
-
-def restore_reading_session_impl(
-    session: Session, *, uuid: str,
-) -> Dict[str, Any]:
-    """Deprecated (use restore_record): restore an archived session."""
-    lookup = _extract_uuid(uuid, "reading")
-    svc = ReadingSessionService(session)
-    rs = svc.get_by_uuid(lookup)
-    if rs is None:
-        raise LookupError(f"ReadingSession {uuid} not found")
-    svc.restore(rs)
-    return _reading_session_to_dict(rs)
-
-
 def _progress_dict(book: Book, pm: Optional[PersonalMetadata]) -> Dict[str, Any]:
     return {
         "book_id": book.id,
@@ -1166,18 +1046,12 @@ def _progress_dict(book: Book, pm: Optional[PersonalMetadata]) -> Dict[str, Any]
 
 
 def get_reading_progress_impl(
-    session: Session, *, book_id: Optional[int] = None, book_uri: Optional[str] = None,
+    session: Session, *, book_uri: str,
 ) -> Dict[str, Any]:
     """A book's current reading progress (anchor + percentage); nulls when
     nothing was recorded yet. An unknown book URI returns the not-found
-    payload. An unknown integer ``book_id`` (the deprecated form) returns
-    nulls with ``book_uri: null``, as that call always did (review F6)."""
-    if book_uri is None and book_id is not None:
-        if isinstance(book_id, bool) or not isinstance(book_id, int):
-            raise ValueError("book_id must be an integer")
-        if session.get(Book, book_id) is None:
-            return {"book_id": book_id, "book_uri": None, "anchor": None, "percentage": None}
-    book, missing = _resolve_book_ref(session, book_uri, book_id)
+    payload."""
+    book, missing = _resolve_book_ref(session, book_uri)
     if missing:
         return missing
     pm = session.query(PersonalMetadata).filter_by(book_id=book.id).first()
@@ -1187,26 +1061,23 @@ def get_reading_progress_impl(
 def set_reading_progress_impl(
     session: Session,
     *,
+    book_uri: str,
     anchor: Dict[str, Any],
-    book_id: Optional[int] = None,
-    book_uri: Optional[str] = None,
     percentage: Optional[float] = None,
     force: bool = False,
 ) -> Dict[str, Any]:
     """Set a book's reading progress.
 
     Rejects backward progress (new percentage < current) with a ValueError
-    unless force=True. Mirrors the POST/PATCH split in the REST API.
-    ``percentage`` must be 0-100. Raises LookupError for an unknown integer
-    ``book_id`` (instead of failing the PersonalMetadata insert on the
-    foreign key); an unknown ``book_uri`` returns the not-found payload.
+    unless force=True. ``percentage`` must be 0-100; an unknown ``book_uri``
+    returns the not-found payload.
     """
     if percentage is not None and (
         isinstance(percentage, bool) or not isinstance(percentage, (int, float))
         or not 0 <= percentage <= 100
     ):
         raise ValueError(f"percentage must be from 0 to 100, got {percentage!r}")
-    book, missing = _resolve_book_ref(session, book_uri, book_id)
+    book, missing = _resolve_book_ref(session, book_uri)
     if missing:
         return missing
     pm = session.query(PersonalMetadata).filter_by(book_id=book.id).first()
@@ -1333,8 +1204,7 @@ def _segment_dict(row: BookContent, fmt: str, book: Book) -> Dict[str, Any]:
 def get_segments_impl(
     session: Session,
     *,
-    book_uri: Optional[str] = None,
-    book_id: Optional[int] = None,
+    book_uri: str,
     segment_type: Optional[str] = None,
     start_index: Optional[int] = None,
     limit: Optional[int] = None,
@@ -1344,16 +1214,7 @@ def get_segments_impl(
     include_archived: bool = False,
 ) -> Dict[str, Any]:
     """A book's text, segment by segment (EPUB chapters, PDF pages, a
-    TXT file), in a stable order: file, segment type, segment index.
-
-    Bounded twice: ``limit`` segments and ``max_chars`` characters of text
-    per call. A segment longer than what is left of the budget ends the
-    page: it comes back cut (``truncated: true``) when it is the first one,
-    and ``next_offset`` plus ``next_text_offset`` say where to continue
-    (pass them back as ``offset`` and ``text_offset``). Empty for an
-    archived book unless ``include_archived``. Returns
-    ``{"segments": [...], "has_more", "next_offset"?, "next_text_offset"?}``.
-    """
+    TXT file), in a stable order: file, segment type, segment index."""
     lim = _clamp_limit(limit, "get_segments")
     off = _clamp_offset(offset)
     default_budget, low, high = SEGMENT_TEXT_BUDGET
@@ -1364,7 +1225,7 @@ def get_segments_impl(
     else:
         budget = max(low, min(max_chars, high))
     first_text_offset = _clamp_offset(text_offset)
-    book, missing = _resolve_book_ref(session, book_uri, book_id)
+    book, missing = _resolve_book_ref(session, book_uri)
     if missing:
         return missing
 
@@ -1417,112 +1278,10 @@ def get_segments_impl(
     return {"segments": out, **result}
 
 
-def _content_row_to_dict(row, *, include_text: bool = False) -> Dict[str, Any]:
-    """Shape a BookContent ORM row as a dict (deprecated get_segment)."""
-    book_uri = None
-    book_id = None
-    if row.file and row.file.book:
-        book = row.file.book
-        book_uri = book.uri
-        book_id = book.id
-    d: Dict[str, Any] = {
-        "content_id": row.id,
-        "book_id": book_id,
-        "book_uri": book_uri,
-        "segment_type": row.segment_type,
-        "segment_index": row.segment_index,
-        "title": row.title,
-        "anchor": row.anchor,
-        "start_page": row.start_page,
-        "end_page": row.end_page,
-        "extractor_version": row.extractor_version,
-        "extraction_status": row.extraction_status,
-    }
-    if include_text:
-        d["text"] = row.content
-    return d
-
-
-# Snippet and fragment helpers now live with the shared content search
-# (services/content_search.py); these names are kept for existing importers.
+# Snippet and fragment helpers live with the shared content search
+# (services/content_search.py); kept here for existing importers.
 _content_fragment = content_fragment
 _make_snippet_mcp = make_snippet
-
-
-def search_book_content_impl(
-    session: Session, *, book_id: int, query: str,
-    limit: int = 20, advanced: bool = False, include_archived: bool = False,
-) -> List[Dict[str, Any]]:
-    """Deprecated (use search_content with book_uri): FTS5 search within one
-    book, as a plain list. ``limit`` clamps to 1..100."""
-    if not query or not query.strip():
-        raise ValueError("query is required")
-    fts = safe_fts_query(query, advanced=advanced)
-    if not fts:
-        raise ValueError("query resolves to empty FTS5 expression")
-    return search_content(
-        session, fts, book_id=book_id,
-        limit=_clamp_limit(limit, "search_content"),
-        include_archived=include_archived,
-    )
-
-
-def search_library_content_impl(
-    session: Session, *, query: str, limit: int = 20, advanced: bool = False,
-    include_archived: bool = False,
-) -> List[Dict[str, Any]]:
-    """Deprecated (use search_content): FTS5 search across every live book,
-    as a plain list. ``limit`` clamps to 1..100."""
-    if not query or not query.strip():
-        raise ValueError("query is required")
-    fts = safe_fts_query(query, advanced=advanced)
-    if not fts:
-        raise ValueError("query resolves to empty FTS5 expression")
-    return search_content(
-        session, fts, book_id=None,
-        limit=_clamp_limit(limit, "search_content"),
-        include_archived=include_archived,
-    )
-
-
-def _segment_query(session: Session, book_id: int, include_archived: bool):
-    """BookContent rows of one book, hiding archived segments, files and
-    books unless ``include_archived``."""
-    q = (
-        session.query(BookContent)
-        .join(BookContent.file)
-        .join(File.book)
-        .filter(File.book_id == book_id)
-    )
-    if not include_archived:
-        q = q.filter(
-            BookContent.archived_at.is_(None),
-            File.archived_at.is_(None),
-            Book.archived_at.is_(None),
-        )
-    return q
-
-
-def get_segment_impl(
-    session: Session, *, book_id: int, segment_type: str, segment_index: int,
-    include_archived: bool = False,
-) -> Dict[str, Any]:
-    """Deprecated (use get_segments): one BookContent row by (book, type,
-    index). Raises LookupError, also for a soft-deleted book unless
-    ``include_archived``."""
-    row = (
-        _segment_query(session, book_id, include_archived)
-        .filter(
-            BookContent.segment_type == segment_type,
-            BookContent.segment_index == segment_index,
-        )
-        .first()
-    )
-    if row is None:
-        raise LookupError(
-            f"segment not found: book_id={book_id} type={segment_type} index={segment_index}"
-        )
-    return _content_row_to_dict(row, include_text=True)
 
 
 # ---------------------------------------------------------------------------

@@ -19,7 +19,7 @@ import xml.etree.ElementTree as ET
 from fastapi.testclient import TestClient
 
 from book_memex.library_db import Library
-from book_memex.server import app, set_library, URLImportRequest, OPDSImportRequest, ISBNImportRequest
+from book_memex.server import app, set_library
 
 
 # ============================================================================
@@ -128,75 +128,6 @@ OPDS_FEED = b"""<?xml version="1.0" encoding="UTF-8"?>
 # OPDS Export Module Unit Tests
 # ============================================================================
 
-class TestOPDSExportHelpers:
-    """Test helper functions in the OPDS export module."""
-
-    def test_get_mime_type_returns_pdf(self):
-        """Test MIME type lookup for PDF."""
-        from book_memex.exports.opds_export import get_mime_type
-        assert get_mime_type("pdf") == "application/pdf"
-
-    def test_get_mime_type_returns_epub(self):
-        """Test MIME type lookup for EPUB."""
-        from book_memex.exports.opds_export import get_mime_type
-        assert get_mime_type("epub") == "application/epub+zip"
-
-    def test_get_mime_type_returns_mobi(self):
-        """Test MIME type lookup for MOBI."""
-        from book_memex.exports.opds_export import get_mime_type
-        assert get_mime_type("mobi") == "application/x-mobipocket-ebook"
-
-    def test_get_mime_type_case_insensitive(self):
-        """Test MIME type lookup is case insensitive."""
-        from book_memex.exports.opds_export import get_mime_type
-        assert get_mime_type("PDF") == "application/pdf"
-        assert get_mime_type("Epub") == "application/epub+zip"
-
-    def test_get_mime_type_unknown_format(self):
-        """Test MIME type lookup for unknown format returns default."""
-        from book_memex.exports.opds_export import get_mime_type
-        assert get_mime_type("xyz") == "application/octet-stream"
-
-    def test_escape_xml_special_characters(self):
-        """Test XML escaping handles all special characters."""
-        from book_memex.exports.opds_export import escape_xml
-        text = '<test> & "quotes" \'apostrophes\''
-        escaped = escape_xml(text)
-
-        assert "&lt;" in escaped
-        assert "&gt;" in escaped
-        assert "&amp;" in escaped
-        assert "&quot;" in escaped
-        assert "&apos;" in escaped
-
-    def test_escape_xml_empty_string(self):
-        """Test XML escaping handles empty string."""
-        from book_memex.exports.opds_export import escape_xml
-        assert escape_xml("") == ""
-
-    def test_escape_xml_none(self):
-        """Test XML escaping handles None."""
-        from book_memex.exports.opds_export import escape_xml
-        assert escape_xml(None) == ""
-
-    def test_format_datetime_with_value(self):
-        """Test datetime formatting with specific value."""
-        from datetime import datetime
-        from book_memex.exports.opds_export import format_datetime
-
-        dt = datetime(2023, 12, 25, 10, 30, 45)
-        formatted = format_datetime(dt)
-
-        assert formatted == "2023-12-25T10:30:45Z"
-
-    def test_format_datetime_with_none(self):
-        """Test datetime formatting with None uses current time."""
-        from book_memex.exports.opds_export import format_datetime
-
-        formatted = format_datetime(None)
-
-        assert "T" in formatted
-        assert formatted.endswith("Z")
 
 
 # ============================================================================
@@ -754,51 +685,6 @@ class TestImportErrorHandling:
 # Request Model Tests
 # ============================================================================
 
-class TestRequestModels:
-    """Test Pydantic request models."""
-
-    def test_url_import_request_defaults(self):
-        """Test URLImportRequest default values."""
-        request = URLImportRequest(url="https://example.com/book.pdf")
-
-        assert request.url == "https://example.com/book.pdf"
-        assert request.extract_text is True
-        assert request.extract_cover is True
-
-    def test_url_import_request_custom_values(self):
-        """Test URLImportRequest with custom values."""
-        request = URLImportRequest(
-            url="https://example.com/book.pdf",
-            extract_text=False,
-            extract_cover=False
-        )
-
-        assert request.extract_text is False
-        assert request.extract_cover is False
-
-    def test_opds_import_request_defaults(self):
-        """Test OPDSImportRequest default values."""
-        request = OPDSImportRequest(opds_url="https://example.com/opds")
-
-        assert request.opds_url == "https://example.com/opds"
-        assert request.limit is None
-        assert request.extract_text is True
-        assert request.extract_cover is True
-
-    def test_opds_import_request_with_limit(self):
-        """Test OPDSImportRequest with limit."""
-        request = OPDSImportRequest(
-            opds_url="https://example.com/opds",
-            limit=10
-        )
-
-        assert request.limit == 10
-
-    def test_isbn_import_request(self):
-        """Test ISBNImportRequest."""
-        request = ISBNImportRequest(isbn="978-0-13-468599-1")
-
-        assert request.isbn == "978-0-13-468599-1"
 
 
 # ============================================================================

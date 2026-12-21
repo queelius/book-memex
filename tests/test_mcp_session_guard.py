@@ -59,15 +59,17 @@ def test_failed_flush_does_not_poison_later_calls(lib, monkeypatch):
     assert record["title"] == "One"
     # A write tool works too, and nothing from the failed call persisted.
     _call(server, "set_reading_progress",
-          {"book_id": record["id"], "anchor": {"page": 2}, "percentage": 10})
+          {"book_uri": record["uri"], "anchor": {"page": 2}, "percentage": 10})
     assert lib.session.query(PersonalMetadata).filter_by(book_id=9999).count() == 0
     assert lib.session.query(PersonalMetadata).count() == 1
 
 
 def test_set_reading_progress_unknown_book_is_not_found(lib):
     server = create_mcp_server(lib)
-    with pytest.raises(ToolError, match="not found"):
-        _call(server, "set_reading_progress", {"book_id": 9999, "anchor": {"page": 1}})
+    res = _payload(_call(server, "set_reading_progress", {
+        "book_uri": "book-memex://book/no-such-book", "anchor": {"page": 1},
+    }))
+    assert res == {"status": "not_found", "uri": "book-memex://book/no-such-book"}
     record = _payload(_call(server, "get_record", {"uri": "book-memex://book/u1"}))
     assert record["unique_id"] == "u1"
     assert lib.session.query(PersonalMetadata).count() == 0
@@ -91,7 +93,7 @@ def test_tool_signatures_survive_the_wrapper(lib):
     """The guard must not hide argument schemas from MCP clients."""
     server = create_mcp_server(lib)
     tools = {t.name: t for t in asyncio.run(server.list_tools())}
-    assert len(tools) == 29  # 21 contract-v2 tools (list_changes added) + 8 deprecated aliases
+    assert len(tools) == 21
     props = tools["set_reading_progress"].inputSchema["properties"]
-    assert {"book_uri", "book_id", "anchor", "percentage", "force"} <= set(props)
-    assert tools["set_reading_progress"].inputSchema["required"] == ["anchor"]
+    assert {"book_uri", "anchor", "percentage", "force"} == set(props)
+    assert set(tools["set_reading_progress"].inputSchema["required"]) == {"book_uri", "anchor"}

@@ -373,11 +373,9 @@ The MCP surface follows the memex archive contract v2 (`memex/docs/contract.md`)
   `BOOK_MEMEX_SQL_MAX_LIMIT`, `BOOK_MEMEX_SQL_MAX_BYTES` and
   `BOOK_MEMEX_SQL_DEADLINE_S` change the `execute_sql` bounds.
 
-The older tool names (`get_marginalia`, `delete_marginalia`,
-`restore_marginalia`, `delete_reading_session`, `restore_reading_session`,
-`search_book_content`, `search_library_content`, `get_segment`) remain for one
-release as deprecated aliases. Per the ecosystem contract, the archive exposes
-retrieval primitives and does not wrap LLM calls or compute embeddings.
+The MCP server exposes 21 canonical tools with no deprecated aliases. Per the
+ecosystem contract, the archive exposes retrieval primitives and does not wrap
+LLM calls or compute embeddings.
 
 ---
 
@@ -445,9 +443,9 @@ migration, `backups/`.
 ```bash
 make setup          # create venv and install all deps
 make install-dev    # dev deps only
-pytest              # run the test suite (1784 passed, 5 skipped on 2026-12-18)
-make lint           # flake8, mypy, pylint
-make format         # black, isort
+pytest              # run the test suite
+make lint           # ruff, mypy
+make format         # black, ruff
 ```
 
 ---

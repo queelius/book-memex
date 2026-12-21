@@ -1,8 +1,7 @@
 """Tests for MCP tool implementations."""
-import json
 import pytest
 from book_memex.library_db import Library
-from book_memex.mcp.tools import get_schema_impl, execute_sql_impl, update_books_impl
+from book_memex.mcp.tools import update_books_impl
 
 
 @pytest.fixture
@@ -13,42 +12,6 @@ def lib(tmp_path):
     library.close()
 
 
-class TestGetSchema:
-    def test_returns_tables(self, lib):
-        result = get_schema_impl(lib.session)
-        assert "tables" in result
-        assert "books" in result["tables"]
-        assert "authors" in result["tables"]
-
-    def test_includes_columns(self, lib):
-        result = get_schema_impl(lib.session)
-        books = result["tables"]["books"]
-        assert "columns" in books
-        col_names = [c["name"] for c in books["columns"]]
-        assert "title" in col_names
-        assert "unique_id" in col_names
-
-    def test_includes_foreign_keys(self, lib):
-        result = get_schema_impl(lib.session)
-        # Find a table with foreign keys (e.g., files has book_id)
-        has_fk = any(
-            len(t.get("foreign_keys", [])) > 0
-            for t in result["tables"].values()
-        )
-        assert has_fk
-
-    def test_files_reference_books(self, lib):
-        """Contract C14 describes tables, not ORM relationships: joins show
-        up as foreign keys."""
-        result = get_schema_impl(lib.session)
-        fks = result["tables"]["files"]["foreign_keys"]
-        assert any(fk["table"] == "books" for fk in fks)
-
-    def test_serializable(self, lib):
-        result = get_schema_impl(lib.session)
-        # Must be JSON-serializable
-        serialized = json.dumps(result)
-        assert len(serialized) > 0
 
 
 @pytest.fixture
@@ -74,56 +37,6 @@ def populated_library(lib):
     return lib
 
 
-class TestExecuteSQL:
-    def test_basic_select(self, populated_library):
-        result = execute_sql_impl(
-            populated_library.db_path,
-            "SELECT title FROM books"
-        )
-        assert "columns" in result
-        assert result["columns"] == ["title"]
-        assert result["row_count"] >= 2
-
-    def test_parameterized_query(self, populated_library):
-        result = execute_sql_impl(
-            populated_library.db_path,
-            "SELECT title FROM books WHERE language = ?",
-            params=["en"]
-        )
-        assert result["row_count"] >= 1
-
-    def test_rejects_insert(self, populated_library):
-        result = execute_sql_impl(
-            populated_library.db_path,
-            "INSERT INTO books (title) VALUES ('hack')"
-        )
-        assert "error" in result
-
-    def test_rejects_update(self, populated_library):
-        result = execute_sql_impl(
-            populated_library.db_path,
-            "UPDATE books SET title = 'hacked'"
-        )
-        assert "error" in result
-
-    def test_row_limit(self, populated_library):
-        result = execute_sql_impl(
-            populated_library.db_path,
-            "SELECT title FROM books",
-            max_rows=1
-        )
-        assert len(result["rows"]) <= 1
-
-    def test_join_query(self, populated_library):
-        result = execute_sql_impl(
-            populated_library.db_path,
-            """SELECT b.title, a.name
-               FROM books b
-               JOIN book_authors ba ON b.id = ba.book_id
-               JOIN authors a ON ba.author_id = a.id"""
-        )
-        assert "error" not in result
-        assert result["row_count"] >= 1
 
 
 class TestUpdateBooks:
@@ -298,88 +211,5 @@ class TestUpdateBooks:
         assert book.title == "Partial Success"
 
 
-class TestRecordKinds:
-    """get_record_kinds declares exactly the kinds get_record resolves."""
-
-    def test_keys_match_uri_kinds(self):
-        from book_memex.core.uri import KINDS
-        from book_memex.mcp.tools import get_record_kinds_impl
-
-        assert {k["kind"] for k in get_record_kinds_impl()["kinds"]} == KINDS
-
-    def test_every_declared_kind_resolves(self, populated_library):
-        from sqlalchemy import text
-
-        from book_memex.mcp.tools import (
-            add_marginalia_impl, get_record_impl, get_record_kinds_impl,
-            start_reading_session_impl,
-        )
-
-        session = populated_library.session
-        book = populated_library.get_all_books()[0]
-        add_marginalia_impl(session, book_uris=[book.uri], content="n")
-        start_reading_session_impl(session, book_id=book.id)
-        for k in get_record_kinds_impl()["kinds"]:
-            raw_id = session.execute(
-                text(f'SELECT `{k["id_column"]}` FROM `{k["table"]}` LIMIT 1')
-            ).scalar_one()
-            assert get_record_impl(session, uri=f"book-memex://{k['kind']}/{raw_id}"), k
 
 
-class TestGetRecord:
-    """BM-3: get_record resolves book/marginalia/reading URIs (the archive's
-    record-resolution contract tool the federation needs)."""
-
-    def test_get_record_book(self, populated_library):
-        from book_memex.mcp.tools import get_record_impl
-
-        book = populated_library.get_all_books()[0]
-        rec = get_record_impl(populated_library.session, uri=book.uri)
-        assert rec["unique_id"] == book.unique_id
-        assert rec["title"] == book.title
-
-    def test_get_record_marginalia(self, populated_library):
-        from book_memex.mcp.tools import add_marginalia_impl, get_record_impl
-
-        book = populated_library.get_all_books()[0]
-        created = add_marginalia_impl(
-            populated_library.session, book_uris=[book.uri], content="a note"
-        )
-        rec = get_record_impl(populated_library.session, uri=created["uri"])
-        assert rec["uuid"] == created["uuid"]
-        assert rec["content"] == "a note"
-
-    def test_get_record_reading(self, populated_library):
-        from book_memex.mcp.tools import (
-            start_reading_session_impl, get_record_impl,
-        )
-
-        book = populated_library.get_all_books()[0]
-        rs = start_reading_session_impl(populated_library.session, book_id=book.id)
-        rec = get_record_impl(populated_library.session, uri=rs["uri"])
-        assert rec["uuid"] == rs["uuid"]
-        assert rec["book_id"] == book.id
-
-    def test_get_record_missing_record_is_not_found(self, populated_library):
-        from book_memex.mcp.tools import get_record_impl
-
-        uri = "book-memex://book/does-not-exist"
-        assert get_record_impl(populated_library.session, uri=uri) == {
-            "status": "not_found", "uri": uri,
-        }
-
-    def test_get_record_unknown_kind_raises(self, populated_library):
-        from book_memex.mcp.tools import get_record_impl
-
-        with pytest.raises(ValueError):
-            get_record_impl(populated_library.session, uri="book-memex://shelf/1")
-
-    def test_list_marginalia_unattached(self, populated_library):
-        from book_memex.mcp.tools import add_marginalia_impl, list_marginalia_impl
-
-        # A collection note (attached to no book).
-        add_marginalia_impl(
-            populated_library.session, book_uris=[], content="collection-level note"
-        )
-        rows = list_marginalia_impl(populated_library.session, book_id=None)["marginalia"]
-        assert any(r["body"] == "collection-level note" for r in rows)

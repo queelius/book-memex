@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 HEAVY = ("sqlalchemy", "fitz", "pymupdf", "pypdf", "bs4", "book_memex.library_db",
-         "book_memex.services", "fastapi")
+         "book_memex.services", "fastapi", "rich")
 
 
 def _modules_after(code: str) -> set:

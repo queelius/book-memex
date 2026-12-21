@@ -3,60 +3,104 @@ import sys
 import json
 import csv
 from pathlib import Path
-import logging
-from typing import List, Optional
+from typing import Optional
 from datetime import datetime
 import click
 import typer
-from rich.console import Console
-from rich.progress import Progress
-from rich.prompt import Confirm
-from rich.table import Table
 
-from ._display import TerminalSafeRichHandler, clean_block, harden, safe
+from ._display import clean_block, safe
 
-# Every console below replaces C0, DEL and C1 controls in what it prints: a
-# backstop for the call sites, which pass archive values through safe()
-# (closure D15). Machine formats bypass the consoles through _emit.
 
-# Uncaught exceptions are printed here by run(), with bidi controls replaced
-# too: a traceback is never a body view (D15).
-_traceback_console = harden(Console(stderr=True), bidi=True)
+class _LazyConsole:
+    """Defer importing ``rich.console.Console`` until a command prints."""
 
-# Initialize Rich Console
-console = harden(Console())
-# Warnings that must not end up in redirected command output.
-err_console = harden(Console(stderr=True))
+    def __init__(self, *, stderr: bool = False, bidi: bool = False) -> None:
+        self._stderr = stderr
+        self._bidi = bidi
+        self._real = None
+
+    def _get(self):
+        if self._real is None:
+            from rich.console import Console
+            from ._display import harden
+            self._real = harden(Console(stderr=self._stderr), bidi=self._bidi)
+        return self._real
+
+    def __getattr__(self, name):
+        return getattr(self._get(), name)
+
+
+class _LazyRichAttr:
+    """Defer importing a rich class (Table, Progress, Confirm) until used."""
+
+    def __init__(self, module: str, attr: str) -> None:
+        self._module = module
+        self._attr = attr
+        self._cls = None
+
+    def _get(self):
+        if self._cls is None:
+            import importlib
+            self._cls = getattr(importlib.import_module(self._module), self._attr)
+        return self._cls
+
+    def __call__(self, *args, **kwargs):
+        return self._get()(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._get(), name)
+
+
+Progress = _LazyRichAttr("rich.progress", "Progress")
+Confirm = _LazyRichAttr("rich.prompt", "Confirm")
+Table = _LazyRichAttr("rich.table", "Table")
+
+# Every console below replaces C0, DEL and C1 controls in what it prints (D15).
+# Machine formats bypass the consoles through _emit.
+_traceback_console = _LazyConsole(stderr=True, bidi=True)
+console = _LazyConsole()
+err_console = _LazyConsole(stderr=True)
 
 
 def _print_unwrapped(message: object, *, style: str = "red", prefix: str = "Error: ",
-                     out: Optional[Console] = None) -> None:
-    """Print a message that names a path or a command, on lines rich leaves alone.
-
-    Rich wraps at the console width (80 columns when the stream is not a
-    terminal), which split the suggested ``book-memex lib migrate <path>``
-    inside the command and the path, so it could not be copied in one piece;
-    and it reads ``[...]`` in a path as markup. ``soft_wrap`` turns the
-    wrapping off, and ``safe`` keeps the text as written, on one line,
-    with no control character to drive the terminal (D15).
-    """
+                     out=None) -> None:
+    """Print a message that names a path or a command, on lines rich leaves alone."""
     text = prefix + safe(message)
     if style:
         text = f"[{style}]{text}[/{style}]"
     (err_console if out is None else out).print(text, soft_wrap=True)
 
-# Configure logging to use Rich's RichHandler. Logs go to stderr: stdout is
-# reserved for command output, and for `mcp-serve` it is the JSON-RPC channel,
-# where any stray log line corrupts the protocol.
-logging.basicConfig(
-    level=logging.INFO,  # Set to INFO by default, DEBUG if verbose
-    format="%(message)s",
-    datefmt="[%X]",
-    # Messages name files, titles and exception text: the handler cleans
-    # them, and its console cleans the tracebacks (D15).
-    handlers=[TerminalSafeRichHandler(console=harden(Console(stderr=True)), rich_tracebacks=True)]
-)
-logger = logging.getLogger(__name__)
+
+_logging_configured = False
+
+
+def _configure_logging(verbose: bool = False) -> None:
+    global _logging_configured
+    import logging
+
+    if not _logging_configured:
+        from rich.console import Console
+        from ._display import TerminalSafeRichHandler, harden
+
+        logging.basicConfig(
+            level=logging.DEBUG if verbose else logging.INFO,
+            format="%(message)s",
+            datefmt="[%X]",
+            handlers=[TerminalSafeRichHandler(console=harden(Console(stderr=True)), rich_tracebacks=True)],
+        )
+        _logging_configured = True
+    elif verbose:
+        logging.getLogger(__name__).setLevel(logging.DEBUG)
+
+
+class _LazyLogger:
+    def __getattr__(self, name):
+        import logging
+
+        return getattr(logging.getLogger(__name__), name)
+
+
+logger = _LazyLogger()
 
 
 def _on_terminal(stream) -> bool:
@@ -119,7 +163,7 @@ def _import_headline(outcome, book) -> str:
     return f"[green]✓ Imported: {title}[/green]"
 
 
-def resolve_library_path(library_path: Optional[Path], *, out: Optional[Console] = None) -> Path:
+def resolve_library_path(library_path: Optional[Path], *, out=None) -> Path:
     """
     Resolve library path with config fallback.
 
@@ -203,20 +247,20 @@ def open_library(library_path: Path, *, create: bool = False, echo: bool = False
         raise typer.Exit(code=1)
 
 
-# Main app
-app = typer.Typer()
+# Main app (rich_markup_mode=None keeps `book-memex --help` free of rich import overhead)
+app = typer.Typer(rich_markup_mode=None)
 
 # Command groups
-import_app = typer.Typer(help="Import books from various sources")
-export_app = typer.Typer(help="Export library data to various formats")
-book_app = typer.Typer(help="Book operations (info, read, rate, favorite, status, tag, purge)")
-review_app = typer.Typer(help="Manage book reviews")
-note_app = typer.Typer(help="Manage marginalia (notes, highlights, cross-book observations)")
-tag_app = typer.Typer(help="Manage hierarchical tags for organizing books")
-queue_app = typer.Typer(help="Manage reading queue")
-view_app = typer.Typer(help="Manage views (composable, named subsets of the library)")
-lib_app = typer.Typer(help="Library management (init, migrate, backup, restore, check)")
-query_app = typer.Typer(help="Query and discover books (search, list, stats, sql)")
+import_app = typer.Typer(help="Import books from various sources", rich_markup_mode=None)
+export_app = typer.Typer(help="Export library data to various formats", rich_markup_mode=None)
+book_app = typer.Typer(help="Book operations (info, read, rate, favorite, status, tag, purge)", rich_markup_mode=None)
+review_app = typer.Typer(help="Manage book reviews", rich_markup_mode=None)
+note_app = typer.Typer(help="Manage marginalia (notes, highlights, cross-book observations)", rich_markup_mode=None)
+tag_app = typer.Typer(help="Manage hierarchical tags for organizing books", rich_markup_mode=None)
+queue_app = typer.Typer(help="Manage reading queue", rich_markup_mode=None)
+view_app = typer.Typer(help="Manage views (composable, named subsets of the library)", rich_markup_mode=None)
+lib_app = typer.Typer(help="Library management (init, migrate, backup, restore, check)", rich_markup_mode=None)
+query_app = typer.Typer(help="Query and discover books (search, list, stats, sql)", rich_markup_mode=None)
 
 # Register command groups
 app.add_typer(import_app, name="import")
@@ -241,8 +285,8 @@ def main(
     Manage your ebook library with full-text search, automatic text extraction,
     and hash-based deduplication.
     """
+    _configure_logging(verbose=verbose)
     if verbose:
-        logger.setLevel(logging.DEBUG)
         console.print("[bold green]Verbose mode enabled.[/bold green]")
 
 
@@ -1910,7 +1954,6 @@ def sql(
     """
     import io
     import math
-    import sys
     from arkiv.kit.sql import ReadOnlyQueryError, run_readonly
 
     library_path = resolve_library_path(library_path)
@@ -4597,7 +4640,6 @@ def read_book(
     """
     import subprocess
     import platform
-    from .db.models import ExtractedText
 
     library_path = resolve_library_path(library_path)
 
@@ -4810,7 +4852,6 @@ def review_list(
         book-memex book review list 42 --format json
         book-memex book review list 42 --format markdown
     """
-    from rich.table import Table
     import json
 
     library_path = resolve_library_path(library_path)
@@ -5262,10 +5303,9 @@ def config(
         book-memex config --library-path ~/my-library --server-port 9000
     """
     from book_memex.config import (
-        load_config, save_config, ensure_config_exists,
+        load_config, ensure_config_exists,
         update_config, get_config_path
     )
-    import json
 
     # Handle --init
     if init:

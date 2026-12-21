@@ -63,6 +63,9 @@ def _on_connect(dbapi_conn, connection_record) -> None:
     try:
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+        cursor.execute("PRAGMA cache_size=-64000")
+        cursor.execute("PRAGMA temp_store=MEMORY")
+        cursor.execute("PRAGMA mmap_size=268435456")
         row = cursor.execute("PRAGMA journal_mode").fetchone()
         if row and str(row[0]).lower() == "wal":
             cursor.execute("PRAGMA synchronous=NORMAL")
