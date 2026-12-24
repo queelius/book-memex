@@ -35,6 +35,7 @@ that recommends the repair names it through :data:`REPAIR_COMMAND`.
 """
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 import logging
 import shutil
 from collections import Counter
@@ -43,11 +44,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from book_memex.db.models import Book, BookContent, File
 from book_memex.services.content_indexer import (
-    ContentIndexer, IndexResult, current_extractor_version, ordered_files,
+    ContentIndexer, IndexResult, current_extractor_version,
+    extract_file_payload, ordered_files,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,7 +104,7 @@ def legacy_chunk_rows(session: Session) -> int:
 
 
 def _live_files(session: Session, include_archived: bool) -> List[File]:
-    q = session.query(Book).order_by(Book.id)
+    q = session.query(Book).options(selectinload(Book.files)).order_by(Book.id)
     if not include_archived:
         q = q.filter(Book.archived_at.is_(None))
     files: List[File] = []
@@ -111,13 +113,19 @@ def _live_files(session: Session, include_archived: bool) -> List[File]:
     return files
 
 
-def _segment_version(session: Session, file_id: int) -> Optional[str]:
-    """The single extractor version of a file's segments, if they share one."""
+def _segment_versions(session: Session) -> Dict[int, str]:
+    """Map file_id -> single extractor_version for files whose segments share one."""
     rows = session.execute(
-        text("SELECT DISTINCT extractor_version FROM book_content WHERE file_id = :f LIMIT 2"),
-        {"f": file_id},
+        text(
+            "SELECT file_id, MIN(extractor_version), MAX(extractor_version) "
+            "FROM book_content GROUP BY file_id"
+        )
     ).all()
-    return rows[0][0] if len(rows) == 1 else None
+    return {
+        fid: lo
+        for fid, lo, hi in rows
+        if lo is not None and lo == hi
+    }
 
 
 def file_is_current(session: Session, file_row: File) -> bool:
@@ -134,9 +142,21 @@ def file_is_current(session: Session, file_row: File) -> bool:
 
 def pending_files(session: Session, *, include_archived: bool = False) -> List[File]:
     """Live files whose index is missing or from an older extractor."""
+    seg_versions = _segment_versions(session)
     return [f for f in _live_files(session, include_archived)
             if not file_is_current(session, f)
-            and _segment_version(session, f.id) != current_extractor_version(f.format)]
+            and seg_versions.get(f.id) != current_extractor_version(f.format)]
+
+
+def _record_index_result(report: RepairReport, file_row: File, result: IndexResult) -> None:
+    report.files_indexed += 1
+    report.segments_written += result.segments_written
+    report.by_status[result.status] += 1
+    if result.status in PROBLEM_STATUSES:
+        report.problems.append({
+            "file_id": file_row.id, "book_id": file_row.book_id,
+            "format": file_row.format, "status": result.status,
+        })
 
 
 def repair_content(
@@ -146,46 +166,116 @@ def repair_content(
     force: bool = False,
     include_archived: bool = False,
     limit: Optional[int] = None,
+    workers: int = 1,
     progress: Optional[Callable[[int, int, File, Optional[IndexResult]], None]] = None,
 ) -> RepairReport:
     """Index every live file whose index is not current; commit per file.
 
     ``limit`` stops after that many extractions (a bounded batch; run again
-    to continue). ``progress(done, total, file, result)`` is called per file
-    (``result`` is None for a skipped one).
+    to continue). ``workers > 1`` extracts files in parallel worker processes
+    while keeping SQLite writes single-threaded in this process.
+    ``progress(done, total, file, result)`` is called per file (``result``
+    is None for a skipped one).
     """
-    indexer = ContentIndexer(session, library_path=Path(library_path))
+    library_path = Path(library_path)
+    indexer = ContentIndexer(session, library_path=library_path)
     files = _live_files(session, include_archived)
+    seg_versions = {} if force else _segment_versions(session)
     report = RepairReport(files_total=len(files))
-    for n, file_row in enumerate(files, start=1):
-        result: Optional[IndexResult] = None
+
+    if workers <= 1:
+        for n, file_row in enumerate(files, start=1):
+            result: Optional[IndexResult] = None
+            current = current_extractor_version(file_row.format)
+            if not force and file_is_current(session, file_row):
+                report.files_skipped += 1
+                report.by_status[file_row.content_index_status] += 1
+            elif (not force and current is not None
+                  and file_row.content_index_status is None
+                  and seg_versions.get(file_row.id) == current):
+                # Indexed before the state column existed, by today's extractor.
+                file_row.content_index_version = current
+                file_row.content_index_status = "ok"
+                session.commit()
+                report.files_recorded += 1
+                report.by_status["ok"] += 1
+            elif limit is not None and report.files_indexed >= limit:
+                break
+            else:
+                result = indexer.index_file(file_row, commit=True)
+                _record_index_result(report, file_row, result)
+            if progress is not None:
+                progress(n, len(files), file_row, result)
+        return report
+
+    # Multi-worker path: skip/record fast in main process, extract pending files
+    # in parallel workers, write to SQLite atomically per file in main process.
+    to_extract: List[File] = []
+    done = 0
+    for file_row in files:
         current = current_extractor_version(file_row.format)
         if not force and file_is_current(session, file_row):
             report.files_skipped += 1
             report.by_status[file_row.content_index_status] += 1
+            done += 1
+            if progress is not None:
+                progress(done, len(files), file_row, None)
         elif (not force and current is not None
               and file_row.content_index_status is None
-              and _segment_version(session, file_row.id) == current):
-            # Indexed before the state column existed, by today's extractor.
+              and seg_versions.get(file_row.id) == current):
             file_row.content_index_version = current
             file_row.content_index_status = "ok"
             session.commit()
             report.files_recorded += 1
             report.by_status["ok"] += 1
-        elif limit is not None and report.files_indexed >= limit:
-            break
+            done += 1
+            if progress is not None:
+                progress(done, len(files), file_row, None)
         else:
-            result = indexer.index_file(file_row, commit=True)
-            report.files_indexed += 1
-            report.segments_written += result.segments_written
-            report.by_status[result.status] += 1
-            if result.status in PROBLEM_STATUSES:
-                report.problems.append({
-                    "file_id": file_row.id, "book_id": file_row.book_id,
-                    "format": file_row.format, "status": result.status,
-                })
-        if progress is not None:
-            progress(n, len(files), file_row, result)
+            if limit is not None and len(to_extract) >= limit:
+                break
+            to_extract.append(file_row)
+
+    if not to_extract:
+        return report
+
+    max_in_flight = max(workers * 3, 4)
+    it = iter(to_extract)
+    in_flight: Dict[Any, File] = {}
+
+    def _submit_next(pool: ProcessPoolExecutor) -> bool:
+        try:
+            f_row = next(it)
+        except StopIteration:
+            return False
+        resolved = indexer._resolve_path(f_row)
+        fut = pool.submit(extract_file_payload, f_row.format or "", resolved)
+        in_flight[fut] = f_row
+        return True
+
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        while len(in_flight) < max_in_flight and _submit_next(pool):
+            pass
+        while in_flight:
+            completed, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+            for fut in completed:
+                f_row = in_flight.pop(fut)
+                try:
+                    payload = fut.result()
+                except Exception as exc:
+                    from book_memex.services.content_indexer import ExtractedPayload
+                    payload = ExtractedPayload(
+                        status="extractor_error",
+                        extractor_version=current_extractor_version(f_row.format or ""),
+                        segments=[],
+                        detail=f"{type(exc).__name__}: {exc}",
+                    )
+                result = indexer.write_payload(f_row, payload, commit=True)
+                _record_index_result(report, f_row, result)
+                done += 1
+                if progress is not None:
+                    progress(done, len(files), f_row, result)
+                _submit_next(pool)
     return report
 
 
@@ -329,6 +419,7 @@ def run_repair_command(
     finalize: bool = False,
     force: bool = False,
     limit: Optional[int] = None,
+    workers: int = 1,
     include_archived: bool = False,
     open_library: Optional[Callable[[Path], Any]] = None,
     progress: Optional[Callable[[int, int, File, Optional[IndexResult]], None]] = None,
@@ -359,7 +450,8 @@ def run_repair_command(
             return coverage(lib.session, include_archived=include_archived)
         report = repair_content(
             lib.session, library_path, force=force,
-            include_archived=include_archived, limit=limit, progress=progress,
+            include_archived=include_archived, limit=limit, workers=workers,
+            progress=progress,
         )
         out = report.as_dict()
         out["pending"] = len(pending_files(lib.session, include_archived=include_archived))
@@ -398,6 +490,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="re-extract files that are already current")
     parser.add_argument("--limit", type=int, default=None,
                         help="stop after this many extractions (run again to continue)")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="parallel extraction worker processes (default 1)")
     parser.add_argument("--include-archived", action="store_true",
                         help="also index files of archived books")
     args = parser.parse_args(argv)
@@ -424,7 +518,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         out = run_repair_command(
             library_path, status=args.status, finalize=args.finalize,
-            force=args.force, limit=args.limit,
+            force=args.force, limit=args.limit, workers=max(1, args.workers),
             include_archived=args.include_archived, progress=progress,
         )
     except (RepairIncompleteError, InsufficientSpaceError) as exc:

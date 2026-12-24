@@ -56,12 +56,125 @@ class IndexResult:
     detail: Optional[str] = None
 
 
+@dataclass
+class ExtractedPayload:
+    """Pure extraction result produced without touching a DB session (safe for workers)."""
+    status: str  # "ok" | "unsupported_format" | "missing_file" | "extractor_error" | "no_text_layer" | "empty"
+    extractor_version: Optional[str]
+    segments: list[Segment]
+    detail: Optional[str] = None
+
+
+def _aggregate_status(statuses: set[str], segments_written: int) -> str:
+    if "ok" in statuses:
+        return "ok"
+    if statuses == {"no_text_layer"}:
+        return "no_text_layer"
+    if not segments_written:
+        return "empty"
+    return "ok"
+
+
+def extract_file_payload(book_format: str, file_path: Path) -> ExtractedPayload:
+    """Run the format extractor in isolation (no DB access; picklable for worker pools)."""
+    try:
+        extractor = get_extractor(book_format)
+    except ValueError as exc:
+        return ExtractedPayload(
+            status="unsupported_format",
+            extractor_version=None,
+            segments=[],
+            detail=str(exc),
+        )
+
+    if not file_path.is_file():
+        return ExtractedPayload(
+            status="missing_file",
+            extractor_version=extractor.version,
+            segments=[],
+            detail="file not found",
+        )
+
+    try:
+        segments = list(extractor.extract(file_path))
+    except Exception as exc:
+        return ExtractedPayload(
+            status="extractor_error",
+            extractor_version=extractor.version,
+            segments=[],
+            detail=f"{type(exc).__name__}: {exc}",
+        )
+
+    statuses = {seg.extraction_status for seg in segments}
+    return ExtractedPayload(
+        status=_aggregate_status(statuses, len(segments)),
+        extractor_version=extractor.version,
+        segments=segments,
+    )
+
+
 class ContentIndexer:
     """Extract + persist book segments for a File row."""
 
     def __init__(self, session: Session, library_path: Optional[Path] = None):
         self.session = session
         self.library_path = library_path
+
+    def write_payload(
+        self, file_row: File, payload: ExtractedPayload, *, commit: bool = True
+    ) -> IndexResult:
+        """Persist a pre-extracted :class:`ExtractedPayload` atomically for ``file_row``."""
+        if payload.status in ("unsupported_format", "missing_file", "extractor_error"):
+            if payload.status == "unsupported_format":
+                logger.info(
+                    "skip unsupported format %r for file_id=%s: %s",
+                    file_row.format, file_row.id, payload.detail,
+                )
+            elif payload.status == "missing_file":
+                logger.warning(
+                    "file_id=%s is missing on disk; previous segments kept",
+                    file_row.id,
+                )
+            else:
+                logger.warning(
+                    "content extraction failed for file_id=%s (%s); previous segments kept",
+                    file_row.id, payload.detail,
+                )
+            self._record_state(file_row, payload.extractor_version, payload.status, commit)
+            return IndexResult(
+                file_id=file_row.id,
+                status=payload.status,
+                segments_written=0,
+                extractor_version=payload.extractor_version,
+                detail=payload.detail,
+            )
+
+        with self.session.begin_nested():
+            self.session.query(BookContent).filter(
+                BookContent.file_id == file_row.id
+            ).delete(synchronize_session=False)
+            for seg in payload.segments:
+                self.session.add(BookContent(
+                    file_id=file_row.id,
+                    content=seg.text,
+                    segment_type=seg.segment_type,
+                    segment_index=seg.segment_index,
+                    title=seg.title,
+                    anchor=seg.anchor,
+                    start_page=seg.start_page,
+                    end_page=seg.end_page,
+                    extractor_version=payload.extractor_version,
+                    extraction_status=seg.extraction_status,
+                ))
+            self.session.flush()
+
+        self._record_state(file_row, payload.extractor_version, payload.status, commit)
+        return IndexResult(
+            file_id=file_row.id,
+            status=payload.status,
+            segments_written=len(payload.segments),
+            extractor_version=payload.extractor_version,
+        )
 
     def index_file(self, file_row: File, *, commit: bool = True) -> IndexResult:
         """Extract content from `file_row` and write BookContent rows.
@@ -150,17 +263,7 @@ class ContentIndexer:
                 detail=str(exc),
             )
 
-        # Aggregate status: if any segment was ok, treat result as ok; if all
-        # segments were no_text_layer, escalate that to the result. A file
-        # that yields no segment at all is "empty" (indexed, nothing to find).
-        if "ok" in statuses:
-            status = "ok"
-        elif statuses == {"no_text_layer"}:
-            status = "no_text_layer"
-        elif not segments_written:
-            status = "empty"
-        else:
-            status = "ok"
+        status = _aggregate_status(statuses, segments_written)
         self._record_state(file_row, extractor.version, status, commit)
 
         return IndexResult(

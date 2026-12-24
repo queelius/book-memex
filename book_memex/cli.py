@@ -487,6 +487,7 @@ def repair_content_cmd(
     library_path: Optional[Path] = typer.Argument(None, help="Path to library (uses config default if not specified)"),
     force: bool = typer.Option(False, "--force", help="Re-extract files that are already current"),
     limit: Optional[int] = typer.Option(None, "--limit", min=1, help="Stop after this many extractions (run again to continue)"),
+    workers: int = typer.Option(1, "--workers", min=1, help="Parallel extraction worker processes"),
     include_archived: bool = typer.Option(False, "--include-archived", help="Also index files of archived books"),
     finalize: bool = typer.Option(False, "--finalize", help="Drop the legacy text_chunks table and VACUUM (after every file is indexed; stop mcp/serve first)"),
     status_only: bool = typer.Option(False, "--status", help="Report coverage and pending files; change nothing"),
@@ -530,7 +531,7 @@ def repair_content_cmd(
     try:
         out = run_repair_command(
             library_path, status=status_only, finalize=finalize, force=force,
-            limit=limit, include_archived=include_archived,
+            limit=limit, workers=workers, include_archived=include_archived,
             open_library=opener, progress=progress,
         )
     except (RepairIncompleteError, InsufficientSpaceError) as exc:

@@ -371,3 +371,26 @@ def test_entry_point_rejects_a_missing_library(tmp_path, capsys):
 
     assert main([str(tmp_path / "nowhere")]) == 1
     assert "no library.db" in capsys.readouterr().err
+
+
+def test_repair_parallel_workers_matches_single_worker(lib, tmp_path):
+    one = _add_text_book(lib, tmp_path, "alpha", "alpha bravo charlie")
+    two = _add_text_book(lib, tmp_path, "delta", "delta echo foxtrot")
+    three = _add_text_book(lib, tmp_path, "golf", "golf hotel india")
+    file_ids = [f.id for b in (one, two, three) for f in b.files]
+    lib.session.commit()
+    path = lib.library_path
+    lib.close()
+    _make_legacy(path / "library.db", file_ids)
+
+    lib2 = Library.open(path)
+    try:
+        report = repair_content(lib2.session, path, workers=2)
+        assert report.files_indexed == 3
+        assert report.files_skipped == 0
+        assert pending_files(lib2.session) == []
+        assert len(search_content(lib2.session, '"bravo"')) == 1
+        assert len(search_content(lib2.session, '"echo"')) == 1
+        assert len(search_content(lib2.session, '"hotel"')) == 1
+    finally:
+        lib2.close()

@@ -135,6 +135,28 @@ def test_pdf_extractor_flags_no_text_layer(tmp_path):
     assert all(s.text == "" for s in segments)
 
 
+def test_pdf_extractor_extracts_text_and_anchors(tmp_path):
+    """PdfExtractor extracts per-page text and 1-based page anchors (via PyMuPDF)."""
+    fitz = pytest.importorskip("fitz")
+    from book_memex.services.content_extraction import get_extractor
+
+    pdf_path = tmp_path / "two_pages.pdf"
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "The quick brown fox jumps over page one.")
+    doc.new_page().insert_text((72, 72), "Bayesian priors appear on page two.")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    ex = get_extractor("pdf")
+    segments = list(ex.extract(pdf_path))
+    assert len(segments) == 2
+    assert [s.segment_type for s in segments] == ["page", "page"]
+    assert [s.anchor for s in segments] == [{"page": 1}, {"page": 2}]
+    assert all(s.extraction_status == "ok" for s in segments)
+    assert "quick brown fox" in segments[0].text
+    assert "Bayesian priors" in segments[1].text
+
+
 # --- TXT extractor tests (Task 8) ---
 
 
